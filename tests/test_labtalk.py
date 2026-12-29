@@ -294,14 +294,17 @@ def test_quoted_string_masking_and_multiline_exist_16_pass_guard() -> None:
 
 def test_all_script_builders_pass_static_guard_and_avoid_broken_syntax() -> None:
     inspect_script = build_inspect_graph_script("Graph1")
-    # C5, C7, C8, N3, N4: verify corrected Origin 2027 syntax directly.
+    # C5, C7, C8, N3, N4, live Origin 2027 verified syntax directly.
     assert "doc -e LB" not in inspect_script
     assert "doc -e G" in inspect_script
-    assert "%B.type == 2 || %B.type == 3" in inspect_script
+    assert "%B.type == 0 || %B.type == 2 || %B.type == 3" in inspect_script
     assert "$(%(%B)." not in inspect_script
     assert "%(xof(%C))" not in inspect_script
     assert "%A = xof(%C);" in inspect_script
-    assert "%C.GetSize()" in inspect_script
+    assert "range __ry = %C;" in inspect_script
+    assert "__ry.GetSize()" in inspect_script
+    assert "doc -e DY { __np++; }" in inspect_script
+    assert "layer.count" not in inspect_script
     assert 'win -a "' not in inspect_script
     assert "char(31)" not in inspect_script
     assert "<|OMCP|>" in inspect_script
@@ -313,7 +316,8 @@ def test_all_script_builders_pass_static_guard_and_avoid_broken_syntax() -> None
         long_name="Fe_DOS",
     )
     assert "%(col($(__ci))" not in import_script
-    assert "string __cl$ = col(__ci)[L]$;" in import_script
+    assert "string __cl$ = wks.col.lname$;" in import_script
+    assert 'pe_mkdir folder:="电输运" chk:=1 cd:=1;' in import_script
 
     scripts = [
         build_list_project_script(),

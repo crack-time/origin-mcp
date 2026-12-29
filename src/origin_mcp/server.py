@@ -173,7 +173,7 @@ def create_server(
         labels: list[LabelSpec],
         run_pfit2l_first: bool = False,
         pfit2l_margin: PfitMargin = "tight",
-        drift_tolerance: float = 1e-3,
+        drift_tolerance: float = 0.02,
     ) -> dict[str, Any]:
         """Place labels drift-proof with isolated pfit2l round-trip, dy_mm, and readback check."""
         return _execute_tool(

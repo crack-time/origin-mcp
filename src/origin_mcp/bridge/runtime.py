@@ -8,8 +8,11 @@ from __future__ import annotations
 import contextlib
 import importlib
 import time
-import uuid
 from typing import Any, Protocol
+
+# Origin 2027 native LabTalk redirection flag for in-memory `%Z` string register
+# (verified against Origin 2027 `sys_utils.c` `RDIR_REGISTER_Z = 0x00000800` and live Origin 10.40).
+_RDIR_REGISTER_Z = 2048
 
 
 class OriginRuntime(Protocol):
@@ -35,11 +38,11 @@ class OriginRuntime(Protocol):
 class EmbeddedOriginRuntime:
     """Adapter around Origin 2027's embedded ``originpro`` package.
 
-    Captures ``type`` log output reliably via a temporary hidden Notes window
-    (``type.redirection = 2``), hides it via ``notes_obj.show = False``, fails
-    explicitly if ``new_notes`` returns ``None``, restores ``type.redirection``
-    and ``type.notes$`` unconditionally in ``finally``, and preserves a clean
-    ``doc.modified == 0`` flag on ``read_only=True`` calls.
+    Captures ``type`` log output in memory via Origin's native ``type.redirection = 2048``
+    (``RDIR_REGISTER_Z`` -> ``%Z``):
+    - Zero temporary Notes windows created (zero UI flicker).
+    - Zero project dirty-flag mutation (safe for both clean and unsaved ``.opju`` projects).
+    - Restores ``type.redirection`` and previous ``%Z`` unconditionally in ``finally``.
     """
 
     def __init__(self, op_module: Any | None = None) -> None:
@@ -125,6 +128,7 @@ class EmbeddedOriginRuntime:
         capture_log: bool = True,
         read_only: bool = False,
     ) -> dict[str, Any]:
+        del read_only  # `%Z` capture never mutates project dirty state!
         op = self._get_op()
         start = time.monotonic()
 
@@ -141,69 +145,26 @@ class EmbeddedOriginRuntime:
                 "active_window": active_window,
             }
 
-        prev_window = ""
-        old_redir = 1
-        old_notes = ""
-        was_clean = False
-        notes_obj: Any = None
-        notes_name = f"OMCPlog{uuid.uuid4().hex[:8]}"
+        old_redir = _RDIR_REGISTER_Z
+        prev_z = ""
+        captured = ""
+        ok = False
 
         try:
             with contextlib.suppress(Exception):
-                prev_window = str(op.get_lt_str("%H") or "")
-            with contextlib.suppress(Exception):
                 old_redir = int(op.lt_int("type.redirection"))
             with contextlib.suppress(Exception):
-                old_notes = str(op.get_lt_str("type.notes$") or "")
-            if read_only:
-                try:
-                    op.lt_exec("int __omcp_mod = 1; doc -mg __omcp_mod;")
-                    was_clean = int(op.lt_int("__omcp_mod")) == 0
-                except Exception:
-                    was_clean = False
-                finally:
-                    with contextlib.suppress(Exception):
-                        op.lt_exec("del -v __omcp_mod;")
+                prev_z = str(op.get_lt_str("%Z") or "")
 
-            notes_obj = op.new_notes(notes_name)
-            if notes_obj is None:
-                raise RuntimeError(
-                    f"Origin op.new_notes({notes_name!r}) returned None; cannot capture log."
-                )
-
-            actual_notes_name = str(getattr(notes_obj, "name", notes_name) or notes_name)
-            # Hide using originpro's native `Notes.show = False` (NOT invalid `win -h 1 <name>`).
-            try:
-                notes_obj.show = False
-            except Exception:
-                with contextlib.suppress(Exception):
-                    op.lt_exec("win -h 1;")
-
-            if prev_window:
-                safe_prev = prev_window.replace('"', '""')
-                op.lt_exec(
-                    f'string __omcp_prev$ = "{safe_prev}"; '
-                    "win -a %(__omcp_prev$); "
-                    "del -vs __omcp_prev$;"
-                )
-
-            op.lt_exec(f'type.notes$ = "{actual_notes_name}"; type.redirection = 2;')
+            op.lt_exec(f'%Z = ""; type.redirection = {_RDIR_REGISTER_Z};')
             ok = bool(op.lt_exec(script))
-            captured = str(getattr(notes_obj, "text", "") or "")
+            with contextlib.suppress(Exception):
+                captured = str(op.get_lt_str("%Z") or "")
         finally:
             with contextlib.suppress(Exception):
-                safe_old_notes = old_notes.replace('"', '""')
-                op.lt_exec(f'type.redirection = {old_redir}; type.notes$ = "{safe_old_notes}";')
-            if notes_obj is not None:
-                try:
-                    notes_obj.destroy()
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        op.lt_exec(f"win -cn {getattr(notes_obj, 'name', notes_name)};")
-            if read_only and was_clean:
-                # Clear dirty flag caused solely by creating/destroying the temporary Notes window.
-                with contextlib.suppress(Exception):
-                    op.lt_exec("doc -s;")
+                op.lt_exec(f"type.redirection = {old_redir};")
+            with contextlib.suppress(Exception):
+                op.set_lt_str("%Z", prev_z)
 
         elapsed_ms = (time.monotonic() - start) * 1000.0
         active_window = ""

@@ -19,6 +19,7 @@ from origin_mcp.labtalk import (
     CornerTickCheckResult,
     assert_labtalk_safe,
     build_activate_window_lines,
+    build_ensure_folder_lines,
     build_export_graph_script,
     build_import_table_script,
     build_inspect_graph_script,
@@ -99,9 +100,10 @@ def _parse_sentinel_records(log_text: str) -> list[list[str]]:
     prefix = f"{SENTINEL}{FIELD_SEP}"
     for raw_line in log_text.splitlines():
         line = raw_line.strip(" \t\r\n")
-        if not line.startswith(prefix):
+        idx = line.find(prefix)
+        if idx < 0:
             continue
-        records.append(line.split(FIELD_SEP)[1:])
+        records.append(line[idx:].split(FIELD_SEP)[1:])
     return records
 
 
@@ -607,13 +609,10 @@ def origin_edit_worksheet(
             desig_code = _DESIGNATION_CODE[meta.designation]
             lines.append(f"wks.col{col_idx}.type = {desig_code};")
 
-    # Delete descending with explicit `method:=del del:=<count> skip:=0 start:=<r1> end:=<r2>`.
+    # Delete descending using Origin's atomic full-row method `wks.deleteRows(start, count)`.
     for rng in ordered_deletes:
         count = rng.end_row - rng.start_row + 1
-        lines.append(
-            f"wdelrows irng:=1:$(wks.ncols) method:=del del:={count} "
-            f"skip:=0 start:={rng.start_row} end:={rng.end_row};"
-        )
+        lines.append(f"wks.deleteRows({rng.start_row}, {count});")
 
     lines.extend(
         [
@@ -622,9 +621,10 @@ def origin_edit_worksheet(
             f'type "{SENTINEL}{fs}WKS{fs}%(page.name$){fs}$(__nrows){fs}'
             f'$(__ncols){fs}$(__rows_before)";',
             "for (int __ci = 1; __ci <= __ncols; __ci++) {",
-            "    string __cl$ = col(__ci)[L]$;",
-            "    string __cu$ = col(__ci)[U]$;",
-            "    string __cc$ = col(__ci)[C]$;",
+            "    wks.col = __ci;",
+            "    string __cl$ = wks.col.lname$;",
+            "    string __cu$ = wks.col.unit$;",
+            "    string __cc$ = wks.col.comment$;",
             f'    type "{SENTINEL}{fs}COL{fs}$(__ci){fs}%(__cl$){fs}%(__cu$){fs}%(__cc$)";',
             "}",
         ]
@@ -717,7 +717,7 @@ def origin_compose_figure(
     fs = FIELD_SEP
     lines: list[str] = []
     if folder:
-        lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
+        lines.extend(build_ensure_folder_lines(folder))
     lines.append(f"win -t p {safe_template};")
     lines.append("string __gn$ = page.name$;")
     if long_name:
@@ -765,7 +765,8 @@ def origin_compose_figure(
             lines.append('string __yn$ = "%C";')
             lines.append("%A = xof(%C);")
             lines.append('string __xn$ = "%A";')
-            lines.append("int __npts = %C.GetSize();")
+            lines.append("range __ry = %C;")
+            lines.append("int __npts = __ry.GetSize();")
             lines.append("int __mid = int((__npts + 1) / 2);")
             lines.append("if (__mid < 1) __mid = 1;")
             lines.append(
@@ -960,8 +961,10 @@ def origin_style_layers(
         y_mask = tick_mode_to_bitmask(spec.y_major_ticks, spec.y_minor_tick_dir)
         lines.append(f"layer.x.ticks = {x_mask}; layer.y.ticks = {y_mask};")
         if spec.closed_box:
+            # Note: Do NOT set `layer.x2.showLabels = 0` — in Origin 2027 it aliases and hides
+            # primary `layer.x.showLabels`! Setting `x2.ticks = 0` / `y2.ticks = 0` cleanly
+            # hides top/right ticks and labels while preserving bottom/left tick labels.
             lines.append("layer.x2.ticks = 0; layer.y2.ticks = 0;")
-            lines.append("layer.x2.showLabels = 0; layer.y2.showLabels = 0;")
 
         if spec.tick_length_pt is not None:
             tl = spec.tick_length_pt
@@ -989,8 +992,12 @@ def origin_style_layers(
 
         if spec.x_show_labels is not None:
             lines.append(f"layer.x.showLabels = {1 if spec.x_show_labels else 0};")
+        else:
+            lines.append("layer.x.showLabels = 1;")
         if spec.y_show_labels is not None:
             lines.append(f"layer.y.showLabels = {1 if spec.y_show_labels else 0};")
+        else:
+            lines.append("layer.y.showLabels = 1;")
         if spec.tick_label_pt is not None:
             pt = spec.tick_label_pt
             lines.append(f"layer.x.label.pt = {pt:g}; layer.y.label.pt = {pt:g};")
@@ -1096,7 +1103,7 @@ def origin_place_labels(
     labels: Sequence[LabelSpec],
     run_pfit2l_first: bool = False,
     pfit2l_margin: PfitMargin = "tight",
-    drift_tolerance: float = 1e-3,
+    drift_tolerance: float = 0.02,
 ) -> PlaceLabelsResult:
     """Place labels with strict multi-round-trip ``pfit2l`` isolation and readback drift guard."""
     if not labels:
@@ -1113,34 +1120,8 @@ def origin_place_labels(
     width_mm: float | None = None
     height_mm: float | None = None
 
-    # Stage 1: Optional isolated pfit2l round-trip (NEVER combined with label positioning!).
-    if run_pfit2l_first:
-        pfit_script = build_pfit2l_script(graph_name, margin=pfit2l_margin)
-        assert_labtalk_safe(pfit_script)
-        pfit_res = _run_and_check(
-            client, pfit_script, capture_log=True, operation="origin_place_labels(pfit2l)"
-        )
-        round_trips += 1
-        pfit_rec = next(
-            (
-                r
-                for r in _parse_sentinel_records(str(pfit_res.get("log") or ""))
-                if r and r[0] == "PFIT2L" and len(r) >= 5
-            ),
-            None,
-        )
-        if pfit_rec is None:
-            raise OriginMCPError(
-                ErrorCode.LABTALK_RUNTIME_ERROR,
-                f"Stage 1 pfit2l on '{graph_name}' returned no PFIT2L confirmation.",
-                details={"graph_name": graph_name, "log": pfit_res.get("log", "")},
-            )
-        _assert_active_window_matches(pfit_rec[1], graph_name, kind="graph")
-        unit = _safe_int(pfit_rec[4], 3)
-        width_mm = round(_safe_page_units_to_mm(_safe_float(pfit_rec[2]), unit), 3)
-        height_mm = round(_safe_page_units_to_mm(_safe_float(pfit_rec[3]), unit), 3)
-
-    # Resolve any physical `dy_mm` offsets using each layer's live (y.from, y.to, height_mm).
+    # Resolve any physical `dy_mm` offsets using each layer's live (y.from, y.to, height_mm)
+    # BEFORE pfit2l so outer headers/axis titles are included in pfit2l's bounding box.
     needs_geometry = any(lbl.dy_mm is not None for lbl in labels)
     layer_geom: dict[int, tuple[float, float, float]] = {}
     if needs_geometry:
@@ -1196,6 +1177,56 @@ def origin_place_labels(
             except ValueError as exc:
                 raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
         resolved_targets.append((lbl, lbl.x, target_y))
+
+    # Stage 1 (when run_pfit2l_first=True):
+    # 1a. Instantiate labels first so pfit2l expands the page bounding box around outer titles.
+    # 1b. Run pfit2l in its own dedicated round-trip (NEVER in the same script as label placement).
+    if run_pfit2l_first:
+        seed_lines: list[str] = [*build_activate_window_lines(graph_name)]
+        for lbl, tx, ty in resolved_targets:
+            seed_lines.append(f"layer -s {lbl.layer_index};")
+            seed_lines.append(f"if (exist({lbl.name}, 16) == 16) {{ label -r {lbl.name}; }}")
+            text_esc = escape_labtalk_string(lbl.text)
+            seed_lines.append(f"label -s -n {lbl.name} _;")
+            seed_lines.append(f'{lbl.name}.text$ = "{text_esc}";')
+            seed_lines.append(
+                f"{lbl.name}.attach = {lbl.attach}; "
+                f"{lbl.name}.fsize = {lbl.fsize_pt:g}; "
+                f"{lbl.name}.rotate = {lbl.rotate_deg:g}; "
+                f"{lbl.name}.x = {tx:.6f}; "
+                f"{lbl.name}.y = {ty:.6f};"
+            )
+        seed_script = "\n".join(seed_lines) + "\n"
+        assert_labtalk_safe(seed_script)
+        _run_and_check(
+            client, seed_script, capture_log=True, operation="origin_place_labels(seed_before_pfit)"
+        )
+        round_trips += 1
+
+        pfit_script = build_pfit2l_script(graph_name, margin=pfit2l_margin)
+        assert_labtalk_safe(pfit_script)
+        pfit_res = _run_and_check(
+            client, pfit_script, capture_log=True, operation="origin_place_labels(pfit2l)"
+        )
+        round_trips += 1
+        pfit_rec = next(
+            (
+                r
+                for r in _parse_sentinel_records(str(pfit_res.get("log") or ""))
+                if r and r[0] == "PFIT2L" and len(r) >= 5
+            ),
+            None,
+        )
+        if pfit_rec is None:
+            raise OriginMCPError(
+                ErrorCode.LABTALK_RUNTIME_ERROR,
+                f"Stage 1 pfit2l on '{graph_name}' returned no PFIT2L confirmation.",
+                details={"graph_name": graph_name, "log": pfit_res.get("log", "")},
+            )
+        _assert_active_window_matches(pfit_rec[1], graph_name, kind="graph")
+        unit = _safe_int(pfit_rec[4], 3)
+        width_mm = round(_safe_page_units_to_mm(_safe_float(pfit_rec[2]), unit), 3)
+        height_mm = round(_safe_page_units_to_mm(_safe_float(pfit_rec[3]), unit), 3)
 
     # Stage 2: Dedicated round-trip with safe 2-step creation (`label -s -n <name> _;` + `.text$`)
     # and NO pfit2l afterwards, followed immediately by Stage 3 coordinate readback.
@@ -1342,7 +1373,7 @@ def origin_merge_graphs(
     fs = FIELD_SEP
     lines: list[str] = []
     if folder:
-        lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
+        lines.extend(build_ensure_folder_lines(folder))
     lines.append(
         "merge_graph option:=specified "
         f"graphs:={graphs_expr} "

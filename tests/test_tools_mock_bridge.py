@@ -53,6 +53,11 @@ class StrictMockOriginRuntime:
             re.compile(r"\blabel\s+-s\s+-n\s+[A-Za-z_]\w*\s*;"),
         ),
         ("fragile char(31)$ non-printable separator", re.compile(r"char\s*\(\s*31\s*\)")),
+        ("invalid layer.count property in Origin 2027", re.compile(r"\blayer\.count\b")),
+        (
+            "layer.x2.showLabels = 0 aliases bottom X labels in Origin 2027",
+            re.compile(r"\blayer\.x2\.showLabels\s*=\s*0"),
+        ),
     )
 
     def __init__(self) -> None:
@@ -229,6 +234,9 @@ class StrictMockOriginRuntime:
         pe_match = re.search(r'pe_cd\s+"([^"]+)"', script)
         if pe_match:
             self.active_folder = pe_match.group(1)
+        elif "pe_cd /;" in script:
+            segs = re.findall(r'pe_mkdir\s+folder:="([^"]+)"', script)
+            self.active_folder = "/" + "/".join(segs) if segs else "/"
 
         # Safe window activation via string variable substitution (`win -a %(__omcp_win$);`)
         win_var = re.search(
@@ -405,12 +413,9 @@ class StrictMockOriginRuntime:
             for m in re.finditer(r"wks\.col\s*=\s*__nc;\s*wks\.col\.type\s*=\s*(\d+);", script):
                 book["cols"][-1]["type"] = int(m.group(1))
 
-            for m in re.finditer(
-                r"wdelrows\s+irng:=1:\$\(wks\.ncols\)\s+method:=del\s+del:=(\d+)\s+skip:=0\s+start:=(\d+)\s+end:=(\d+);",
-                script,
-            ):
-                _del_n, r1, r2 = int(m.group(1)), int(m.group(2)), int(m.group(3))
-                actual_end = min(r2, book["rows"])
+            for m in re.finditer(r"wks\.deleteRows\(\s*(\d+)\s*,\s*(\d+)\s*\);", script):
+                r1, count = int(m.group(1)), int(m.group(2))
+                actual_end = min(r1 + count - 1, book["rows"])
                 if r1 <= actual_end:
                     for c in book["cols"]:
                         del c["values"][r1 - 1 : actual_end]
@@ -649,7 +654,7 @@ class StrictMockOriginRuntime:
                             ]
                         )
                     )
-                allow_legend = "%B.type == 3" in script
+                allow_legend = "%B.type == 0" in script or "%B.type == 3" in script
                 for lname, lobj in ldata["labels"].items():
                     obj_type = int(lobj.get("type", 2))
                     if obj_type == 3 and not allow_legend:
@@ -986,10 +991,7 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     # H1: Disregard == 2, Label == 5
     assert runtime.workbooks["NiDOS1"]["cols"][2]["type"] == 2
     assert runtime.workbooks["NiDOS1"]["cols"][3]["type"] == 5
-    assert (
-        "wdelrows irng:=1:$(wks.ncols) method:=del del:=2 skip:=0 start:=2 end:=3;"
-        in runtime.executed_scripts[-1]
-    )
+    assert "wks.deleteRows(2, 2);" in runtime.executed_scripts[-1]
 
     # 6. origin_compose_figure including explicit non-default x_col="D" (C7)
     composed = impl.origin_compose_figure(
@@ -1081,10 +1083,13 @@ def test_all_12_tools_end_to_end_with_strict_mock(
         ],
     )
     assert placed.pfit2l_executed is True
-    assert placed.round_trips == 3
+    assert placed.round_trips == 4
     new_scripts = runtime.executed_scripts[scripts_before:]
-    assert "pfit2l margin:=tight;" in new_scripts[0]
-    assert "label -s" not in new_scripts[0]
+    assert "label -s -n xT1 _;" in new_scripts[1]
+    assert "pfit2l margin:=" not in new_scripts[1]
+    assert "pfit2l margin:=tight;" in new_scripts[2]
+    assert "label -s" not in new_scripts[2]
+    assert "pfit2l margin:=" not in new_scripts[-1]
     assert "label -s -n xT1 _;" in new_scripts[-1]
     assert 'xT1.text$ = "BCC Fe; -5 eV // run pfit2l later";' in new_scripts[-1]
 

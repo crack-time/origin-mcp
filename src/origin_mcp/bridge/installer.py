@@ -1,4 +1,4 @@
-"""Clean-room installer for Windows Origin 2027 App folders (Start & Stop) + OPXList.xml."""
+"""Clean-room installer for the single-toggle Windows Origin 2027 App ("Origin MCP Bridge")."""
 
 from __future__ import annotations
 
@@ -19,11 +19,12 @@ from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.wsl_path import is_windows_path, wsl_to_windows_path
 
+APP_NAME = "Origin MCP Bridge"
+APP_PKG_ID = 98700
+# Legacy two-app names cleaned up automatically on `--replace`
 START_APP_NAME = "Origin MCP Bridge Start"
 STOP_APP_NAME = "Origin MCP Bridge Stop"
-START_PKG_ID = 98701
-STOP_PKG_ID = 98702
-_BRIDGE_MODULES = ("__init__.py", "wire.py", "runtime.py", "dispatcher.py", "server.py")
+_BRIDGE_MODULES = ("__init__.py", "wire.py", "runtime.py", "dispatcher.py", "ux.py", "server.py")
 _DT_NS = "urn:schemas-microsoft-com:datatypes"
 
 
@@ -32,15 +33,14 @@ class InstallResult:
     """Summary of an Origin bridge App installation."""
 
     apps_dir: Path
-    start_app_dir: Path
-    stop_app_dir: Path
+    app_dir: Path
     opx_list_path: Path
     removed_paths: list[Path] = field(default_factory=list)
     created_files: list[Path] = field(default_factory=list)
 
 
 def _make_minimal_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
-    """Generate a valid solid-color RGB PNG icon using pure stdlib ``zlib`` + ``struct``."""
+    """Generate a valid solid-color RGB PNG using pure stdlib ``zlib`` + ``struct``."""
     r, g, b = rgb
     row = b"\x00" + bytes([r, g, b]) * width
     raw = row * height
@@ -75,6 +75,14 @@ def _encode_rgba_png(width: int, height: int, rgba_rows: list[bytes]) -> bytes:
     )
 
 
+def _wrap_png_as_ico(png_bytes: bytes, *, size: int = 32) -> bytes:
+    """Wrap a PNG-compressed RGBA image inside a standard Windows ``.ico`` container."""
+    dim = 0 if size >= 256 else size
+    icon_dir = struct.pack("<HHH", 0, 1, 1)  # reserved=0, type=1 (ICO), count=1
+    entry = struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png_bytes), 6 + 16)
+    return icon_dir + entry + png_bytes
+
+
 def _sdf_rounded_box(
     px: float, py: float, cx: float, cy: float, hx: float, hy: float, r: float
 ) -> float:
@@ -86,38 +94,13 @@ def _sdf_rounded_box(
     return outside + inside - r
 
 
-def _sdf_triangle(
-    px: float,
-    py: float,
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-    cx: float,
-    cy: float,
-) -> float:
-    """Exact signed distance to a 2D triangle (negative inside)."""
-    verts = ((ax, ay, bx, by), (bx, by, cx, cy), (cx, cy, ax, ay))
-    min_dist_sq = float("inf")
-    winding_sign = -1.0
-    # Compute signed area orientation so winding is consistent.
-    area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    orient = 1.0 if area >= 0.0 else -1.0
-    all_inside = True
-    for x0, y0, x1, y1 in verts:
-        ex, ey = x1 - x0, y1 - y0
-        wx, wy = px - x0, py - y0
-        denom = ex * ex + ey * ey
-        t = max(0.0, min(1.0, (wx * ex + wy * ey) / denom)) if denom > 0 else 0.0
-        dx, dy = wx - ex * t, wy - ey * t
-        dist_sq = dx * dx + dy * dy
-        if dist_sq < min_dist_sq:
-            min_dist_sq = dist_sq
-        cross = (ex * wy - ey * wx) * orient
-        if cross < 0.0:
-            all_inside = False
-    winding_sign = -1.0 if all_inside else 1.0
-    return winding_sign * math.sqrt(min_dist_sq)
+def _sdf_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    """Unsigned distance from point ``(px, py)`` to line segment ``AB``."""
+    ex, ey = bx - ax, by - ay
+    wx, wy = px - ax, py - ay
+    denom = ex * ex + ey * ey
+    t = max(0.0, min(1.0, (wx * ex + wy * ey) / denom)) if denom > 0 else 0.0
+    return math.hypot(wx - ex * t, wy - ey * t)
 
 
 def _blend_over(
@@ -125,7 +108,7 @@ def _blend_over(
     src_rgb: tuple[float, float, float],
     src_a: float,
 ) -> tuple[float, float, float, float]:
-    """Porter-Duff source-over alpha compositing in straight float channels (0..255, alpha 0..1)."""
+    """Porter-Duff source-over alpha compositing in straight float channels."""
     if src_a <= 0.0:
         return dst
     dr, dg, db, da = dst
@@ -139,21 +122,46 @@ def _blend_over(
     return (out_r, out_g, out_b, out_a)
 
 
-def _make_bridge_icon_png(kind: Literal["start", "stop"], *, size: int = 64) -> bytes:
-    """Render a 4x supersampled anti-aliased 64x64 RGBA PNG App icon using pure stdlib."""
+def _power_glyph_dist(gx: float, gy: float) -> float:
+    """Signed distance (64x64 normalized coords) to the centered power-toggle symbol."""
+    ring_cx, ring_cy = 32.0, 32.8
+    ring_r = 12.6
+    stroke_half = 2.35
+    gap_angle = 0.68  # radians (~39 deg half-gap at top)
+
+    d_stem = _sdf_segment(gx, gy, ring_cx, 16.4, ring_cx, 29.0) - stroke_half
+    ang = math.atan2(gy - ring_cy, gx - ring_cx)
+    delta_top = abs((ang + math.pi / 2.0 + math.pi) % (2.0 * math.pi) - math.pi)
+    if delta_top >= gap_angle:
+        d_arc = abs(math.hypot(gx - ring_cx, gy - ring_cy) - ring_r) - stroke_half
+    else:
+        ax1 = ring_cx + ring_r * math.sin(gap_angle)
+        ay1 = ring_cy - ring_r * math.cos(gap_angle)
+        ax2 = ring_cx - ring_r * math.sin(gap_angle)
+        ay2 = ring_cy - ring_r * math.cos(gap_angle)
+        d_arc = min(math.hypot(gx - ax1, gy - ay1), math.hypot(gx - ax2, gy - ay2)) - stroke_half
+    return min(d_stem, d_arc)
+
+
+def _make_bridge_icon_png(
+    kind: Literal["toggle", "tray_on"] = "toggle",
+    *,
+    size: int = 64,
+) -> bytes:
+    """Render a 4x supersampled anti-aliased RGBA PNG icon using pure stdlib.
+
+    - ``"toggle"``: Sleek 64x64 rounded blue-teal badge with scientific spectrum curve
+      motif and crisp centered white power-toggle symbol (for Origin Apps Gallery).
+    - ``"tray_on"``: Connected-state icon with bright emerald status dot in bottom-right
+      (for the Windows System Tray icon when the bridge is actively listening).
+    """
     ss = 4
     inv_ss = 1.0 / ss
     inv_samples = 1.0 / (ss * ss)
 
-    # Palette definitions (top_rgb -> bottom_rgb)
-    if kind == "start":
-        top_rgb = (21.0, 101.0, 192.0)  # #1565C0 scientific royal blue
-        bot_rgb = (13.0, 148.0, 136.0)  # #0D9488 scientific teal
-    else:
-        top_rgb = (198.0, 40.0, 40.0)  # #C62828 crimson red
-        bot_rgb = (229.0, 57.0, 53.0)  # #E53935 coral red
+    top_rgb = (21.0, 101.0, 192.0)  # #1565C0 scientific royal blue
+    bot_rgb = (13.0, 148.0, 136.0)  # #0D9488 scientific teal
 
-    # Badge geometry in 64x64 logical space
     scale = size / 64.0
     cx = 32.0 * scale
     cy = 31.2 * scale
@@ -170,7 +178,6 @@ def _make_bridge_icon_png(kind: Literal["start", "stop"], *, size: int = 64) -> 
             acc_a = 0.0
             for sy in range(ss):
                 py = y + (sy + 0.5) * inv_ss
-                # Normalize to 64x64 design coordinates
                 ny = py / scale
                 for sx in range(ss):
                     px = x + (sx + 0.5) * inv_ss
@@ -186,73 +193,59 @@ def _make_bridge_icon_png(kind: Literal["start", "stop"], *, size: int = 64) -> 
                         sh_a = max(0.0, min(1.0, (4.0 - d_shadow) / 4.5))
                         pixel = _blend_over(pixel, (10.0, 20.0, 35.0), 0.24 * sh_a * sh_a)
 
-                    # 2. Main rounded-square badge body with smooth gradient & top-left sheen
+                    # 2. Main rounded-square badge body with royal-blue -> teal gradient
                     d_badge = _sdf_rounded_box(px, py, cx, cy, half, half, radius) / scale
                     if d_badge <= 0.0:
                         t = max(0.0, min(1.0, (ny - 5.0) / 53.0))
-                        # Subtle diagonal shift for richness
                         t_diag = max(0.0, min(1.0, 0.78 * t + 0.22 * ((nx - 5.0) / 53.0)))
                         br = top_rgb[0] * (1.0 - t_diag) + bot_rgb[0] * t_diag
                         bg = top_rgb[1] * (1.0 - t_diag) + bot_rgb[1] * t_diag
                         bb = top_rgb[2] * (1.0 - t_diag) + bot_rgb[2] * t_diag
                         pixel = _blend_over(pixel, (br, bg, bb), 1.0)
 
-                        # Soft radial sheen in upper-left quadrant
+                        # Top-left soft specular sheen
                         dist_sheen = math.hypot((nx - 20.0) / 30.0, (ny - 15.0) / 24.0)
                         if dist_sheen < 1.0:
-                            sheen = (1.0 - dist_sheen) ** 2 * 0.16
-                            pixel = _blend_over(pixel, (255.0, 255.0, 255.0), sheen)
-
-                        # Subtle 1.2 px inner highlight rim
-                        if d_badge > -1.35:
-                            rim_a = 0.30 * (1.0 - 0.55 * t)
-                            pixel = _blend_over(pixel, (255.0, 255.0, 255.0), rim_a)
-
-                        # 3. Background scientific motif inside badge
-                        if kind == "start":
-                            # Subtle scientific spectrum curve + baseline across lower half
-                            if 11.5 <= nx <= 52.5:
-                                curve_y = (
-                                    47.5
-                                    - 9.5 * math.exp(-(((nx - 21.0) / 6.2) ** 2))
-                                    - 5.5 * math.exp(-(((nx - 42.5) / 5.5) ** 2))
-                                )
-                                if abs(ny - curve_y) < 1.15:
-                                    pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.30)
-                                elif abs(ny - 49.0) < 0.7:
-                                    pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.22)
-                        else:
-                            # Subtle translucent circular ring accent behind Stop square
-                            ring_d = abs(math.hypot(nx - 32.0, ny - 31.2) - 18.5)
-                            if ring_d < 1.1:
-                                pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.22)
-
-                        # 4. Crisp foreground symbol with subtle shadow
-                        if kind == "start":
-                            # Optically centered-right rounded Play triangle
-                            d_play_sh = (
-                                _sdf_triangle(nx, ny - 1.3, 24.5, 18.5, 24.5, 43.9, 46.2, 31.2)
-                                - 1.4
+                            pixel = _blend_over(
+                                pixel, (255.0, 255.0, 255.0), (1.0 - dist_sheen) ** 2 * 0.16
                             )
-                            if d_play_sh <= 1.2:
-                                sh = max(0.0, min(1.0, (1.2 - d_play_sh) / 2.2))
-                                pixel = _blend_over(pixel, (8.0, 35.0, 60.0), 0.28 * sh)
 
-                            d_play = _sdf_triangle(nx, ny, 24.5, 18.5, 24.5, 43.9, 46.2, 31.2) - 1.4
-                            if d_play <= 0.0:
-                                pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.98)
-                        else:
-                            # Centered crisp rounded Stop square
-                            d_sq_sh = _sdf_rounded_box(nx, ny - 1.3, 32.0, 31.2, 11.2, 11.2, 3.6)
-                            if d_sq_sh <= 1.2:
-                                sh = max(0.0, min(1.0, (1.2 - d_sq_sh) / 2.2))
-                                pixel = _blend_over(pixel, (80.0, 10.0, 10.0), 0.28 * sh)
+                        # Crisp 1.3 px inner highlight rim
+                        if d_badge > -1.35:
+                            pixel = _blend_over(
+                                pixel, (255.0, 255.0, 255.0), 0.30 * (1.0 - 0.55 * t)
+                            )
 
-                            d_sq = _sdf_rounded_box(nx, ny, 32.0, 31.2, 11.2, 11.2, 3.6)
-                            if d_sq <= 0.0:
-                                pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.98)
+                        # 3. Delicate scientific spectrum curve motif in lower band
+                        if 11.5 <= nx <= 52.5:
+                            curve_y = (
+                                48.0
+                                - 8.5 * math.exp(-(((nx - 20.5) / 5.8) ** 2))
+                                - 5.2 * math.exp(-(((nx - 43.0) / 5.2) ** 2))
+                            )
+                            if abs(ny - curve_y) < 1.1:
+                                pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.28)
+                            elif abs(ny - 49.5) < 0.65:
+                                pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.20)
 
-                    # Premultiply for accurate supersampled box filtering
+                        # 4. Crisp centered power-toggle glyph (open ring + top stem)
+                        d_sh = _power_glyph_dist(nx, ny - 1.3)
+                        if d_sh <= 1.2:
+                            sh = max(0.0, min(1.0, (1.2 - d_sh) / 2.2))
+                            pixel = _blend_over(pixel, (8.0, 35.0, 60.0), 0.28 * sh)
+
+                        d_fg = _power_glyph_dist(nx, ny)
+                        if d_fg <= 0.0:
+                            pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.98)
+
+                    # 5. Connected-state glowing green dot badge for Windows System Tray icon
+                    if kind == "tray_on":
+                        dot_d = math.hypot(nx - 49.0, ny - 49.0)
+                        if dot_d <= 10.5:
+                            pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.96)
+                        if dot_d <= 8.0:
+                            pixel = _blend_over(pixel, (34.0, 197.0, 94.0), 1.0)  # #22C55E
+
                     pa = pixel[3]
                     acc_r += pixel[0] * pa
                     acc_g += pixel[1] * pa
@@ -304,12 +297,8 @@ def _render_package_ini(*, pkg_id: int, name: str, description: str) -> bytes:
     return b"\xff\xfe" + content.encode("utf-16-le")
 
 
-def _render_start_ogs() -> str:
-    return f'[Main]\r\n    run -pyf "%@A{START_APP_NAME}\\start_bridge.py";\r\n'
-
-
-def _render_stop_ogs() -> str:
-    return f'[Main]\r\n    run -pyf "%@A{STOP_APP_NAME}\\stop_bridge.py";\r\n'
+def _render_toggle_ogs() -> str:
+    return f'[Main]\r\n    run -pyf "%@A{APP_NAME}\\toggle_bridge.py";\r\n'
 
 
 def _normalize_windows_handshake(handshake_path: str | None) -> str | None:
@@ -321,15 +310,24 @@ def _normalize_windows_handshake(handshake_path: str | None) -> str | None:
     return wsl_to_windows_path(handshake_path)
 
 
-def _render_start_script(*, port: int, windows_handshake_path: str | None) -> str:
+def _render_toggle_script(*, port: int, windows_handshake_path: str | None) -> str:
     hs_expr = f"Path({windows_handshake_path!r})" if windows_handshake_path else "None"
-    return f'''"""Launch script executed on Origin 2027's UI thread by {START_APP_NAME}."""
+    return f'''"""Single-toggle Origin 2027 App script for {APP_NAME}.
+
+ZERO print() calls so Origin's Script Window never pops open.
+All diagnostics are written to ``bridge.log``, and user feedback uses native
+Windows ``MessageBoxW`` + window title ``[MCP Bridge: ON]`` + system tray icon.
+"""
 
 from __future__ import annotations
 
 import importlib
+import json
 import os
+import socket
 import sys
+import traceback
+import uuid
 from pathlib import Path
 
 _APP_DIR = Path(__file__).resolve().parent
@@ -337,6 +335,14 @@ if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
 import origin_mcp_bridge.server as _srv  # noqa: E402
+from origin_mcp_bridge.ux import append_bridge_log, show_message_box  # noqa: E402
+from origin_mcp_bridge.wire import (  # noqa: E402
+    PROTOCOL_VERSION,
+    default_bridge_handshake_path,
+    recv_frame,
+    remove_handshake_safe,
+    send_frame,
+)
 
 
 def _maybe_reload_bridge() -> None:
@@ -347,6 +353,7 @@ def _maybe_reload_bridge() -> None:
         "origin_mcp_bridge.wire",
         "origin_mcp_bridge.runtime",
         "origin_mcp_bridge.dispatcher",
+        "origin_mcp_bridge.ux",
         "origin_mcp_bridge.server",
     ):
         mod = sys.modules.get(mod_name)
@@ -354,63 +361,13 @@ def _maybe_reload_bridge() -> None:
             importlib.reload(mod)
 
 
-def main() -> None:
-    _maybe_reload_bridge()
-    port = int(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}"))
-    handshake_override = os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE")
-    hs_path = Path(handshake_override) if handshake_override else {hs_expr}
-    info = _srv.start_bridge(port=port, handshake_path=hs_path)
-    print(
-        f"[origin-mcp] Bridge listening on {{info['host']}}:{{info['port']}} "
-        f"(pid={{info['pid']}}, Origin={{info['origin_version']}})"
-    )
-
-
-if __name__ == "__main__":
-    main()
-'''
-
-
-def _render_stop_script(*, windows_handshake_path: str | None) -> str:
-    hs_expr = (
-        f"Path({windows_handshake_path!r})"
-        if windows_handshake_path
-        else "default_bridge_handshake_path()"
-    )
-    return f'''"""Stop script executed by {STOP_APP_NAME} to cleanly release Origin."""
-
-from __future__ import annotations
-
-import json
-import os
-import socket
-import sys
-import uuid
-from pathlib import Path
-
-_APP_DIR = Path(__file__).resolve().parent
-_START_APP_DIR = _APP_DIR.parent / {START_APP_NAME!r}
-for _candidate in (_APP_DIR, _START_APP_DIR):
-    if _candidate.is_dir() and str(_candidate) not in sys.path:
-        sys.path.insert(0, str(_candidate))
-
-from origin_mcp_bridge.server import stop_bridge  # noqa: E402
-from origin_mcp_bridge.wire import (  # noqa: E402
-    PROTOCOL_VERSION,
-    default_bridge_handshake_path,
-    recv_frame,
-    remove_handshake_safe,
-    send_frame,
-)
-
-
 def _stop_via_rpc(hs_path: Path) -> bool:
     if not hs_path.is_file():
         return False
     try:
         info = json.loads(hs_path.read_text(encoding="utf-8"))
-        with socket.create_connection((info["host"], int(info["port"])), timeout=2.0) as sock:
-            sock.settimeout(2.0)
+        with socket.create_connection((info["host"], int(info["port"])), timeout=1.5) as sock:
+            sock.settimeout(1.5)
             send_frame(
                 sock,
                 {{
@@ -429,15 +386,56 @@ def _stop_via_rpc(hs_path: Path) -> bool:
 
 
 def main() -> None:
-    if stop_bridge():
-        print("[origin-mcp] Bridge stopped cleanly in-process.")
-        return
     hs_override = os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE")
     hs_path = Path(hs_override) if hs_override else {hs_expr}
-    if _stop_via_rpc(hs_path):
-        print("[origin-mcp] Bridge stopped cleanly via loopback RPC.")
-    else:
-        print("[origin-mcp] No active bridge found.")
+    effective_hs = hs_path if hs_path is not None else default_bridge_handshake_path()
+    tray_ico = _APP_DIR / "tray_connected.ico"
+
+    try:
+        # 1. If already running (in-process or via live loopback RPC), toggle OFF cleanly.
+        if _srv.get_active_bridge() is not None:
+            _srv.stop_bridge()
+            append_bridge_log("Bridge toggled OFF (in-process).")
+            show_message_box(
+                "{APP_NAME}",
+                "Origin MCP Bridge 已停止\\n\\n现在可以安全关闭 Origin。",
+            )
+            return
+
+        if _stop_via_rpc(effective_hs):
+            append_bridge_log("Bridge toggled OFF (loopback RPC).")
+            show_message_box(
+                "{APP_NAME}",
+                "Origin MCP Bridge 已停止\\n\\n现在可以安全关闭 Origin。",
+            )
+            return
+
+        # 2. Not running -> reload any updated modules and toggle ON!
+        _maybe_reload_bridge()
+        port = int(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}"))
+        info = _srv.start_bridge(
+            port=port,
+            handshake_path=hs_path,
+            tray_ico_path=tray_ico if tray_ico.is_file() else None,
+        )
+        bound_port = info["port"]
+        append_bridge_log(
+            f"Bridge toggled ON on {{info['host']}}:{{bound_port}} "
+            f"(pid={{info['pid']}}, Origin={{info['origin_version']}})."
+        )
+        show_message_box(
+            "{APP_NAME}",
+            f"Origin MCP Bridge 已启动（端口 {{bound_port}}）\\n\\n"
+            "• 当前处于在线监听状态（窗口标题显示 [MCP Bridge: ON]）\\n"
+            "• 再次点击 Origin MCP Bridge 图标即可停止并安全关闭 Origin",
+        )
+    except Exception as exc:
+        append_bridge_log(f"Toggle error: {{exc}}\\n{{traceback.format_exc()}}")
+        show_message_box(
+            "{APP_NAME} — Error",
+            f"Origin MCP Bridge 操作失败：\\n{{exc}}\\n\\n详见 bridge.log",
+            is_error=True,
+        )
 
 
 if __name__ == "__main__":
@@ -537,13 +535,8 @@ def _build_opx_package_element(
     return outer
 
 
-def _upsert_opx_list_xml(
-    apps_dir: Path,
-    *,
-    start_files: list[Path],
-    stop_files: list[Path],
-) -> Path:
-    """Atomically upsert Start & Stop App entries in ``OPXList.xml``."""
+def _upsert_opx_list_xml(apps_dir: Path, *, app_files: list[Path]) -> Path:
+    """Atomically upsert the single ``Origin MCP Bridge`` entry and remove legacy Start/Stop."""
     ET.register_namespace("dt", _DT_NS)
     opx_path = apps_dir / "OPXList.xml"
 
@@ -561,29 +554,20 @@ def _upsert_opx_list_xml(
         root = ET.Element("OriginStorage")
         tree = ET.ElementTree(root)
 
-    managed_labels = {START_APP_NAME, STOP_APP_NAME}
+    managed_labels = {APP_NAME, START_APP_NAME, STOP_APP_NAME}
     for existing in list(root.findall("Package")):
         if existing.attrib.get("Label") in managed_labels:
             root.remove(existing)
 
-    def _rel_win(files: list[Path]) -> list[str]:
-        rels = [str(f.relative_to(apps_dir)).replace("/", "\\") for f in files]
-        return sorted(rels)
-
+    rel_files = sorted(str(f.relative_to(apps_dir)).replace("/", "\\") for f in app_files)
     root.append(
         _build_opx_package_element(
-            pkg_id=START_PKG_ID,
-            name=START_APP_NAME,
-            description="Start the clean-room Origin MCP TCP bridge on Origin's UI thread.",
-            relative_files=_rel_win(start_files),
-        )
-    )
-    root.append(
-        _build_opx_package_element(
-            pkg_id=STOP_PKG_ID,
-            name=STOP_APP_NAME,
-            description="Stop the clean-room Origin MCP TCP bridge cleanly before closing Origin.",
-            relative_files=_rel_win(stop_files),
+            pkg_id=APP_PKG_ID,
+            name=APP_NAME,
+            description=(
+                "Toggle the clean-room Origin MCP TCP bridge ON/OFF on Origin's UI thread."
+            ),
+            relative_files=rel_files,
         )
     )
 
@@ -614,21 +598,23 @@ def install_bridge_apps(
     port: int = DEFAULT_BRIDGE_PORT,
     handshake_path: str | None = None,
 ) -> InstallResult:
-    """Install clean-room Origin 2027 Start/Stop App folders and update ``OPXList.xml``.
+    """Install the single-toggle ``Origin MCP Bridge`` App and update ``OPXList.xml``.
 
-    When ``replace=True``, removes any existing ``Origin MCP Bridge Start`` /
-    ``Origin MCP Bridge Stop`` directories and legacy ``.opx`` files inside *apps_dir*
-    before writing fresh self-contained files and atomically updating ``OPXList.xml``.
+    When ``replace=True``, cleans up any existing ``Origin MCP Bridge`` folder as well as
+    legacy ``Origin MCP Bridge Start`` / ``Origin MCP Bridge Stop`` folders and ``.opx`` files.
     """
     apps_dir.mkdir(parents=True, exist_ok=True)
-    start_dir = apps_dir / START_APP_NAME
-    stop_dir = apps_dir / STOP_APP_NAME
-    legacy_opx_files = [
+    app_dir = apps_dir / APP_NAME
+    candidates = [
+        app_dir,
+        apps_dir / f"{APP_NAME}.opx",
+        apps_dir / START_APP_NAME,
+        apps_dir / STOP_APP_NAME,
         apps_dir / f"{START_APP_NAME}.opx",
         apps_dir / f"{STOP_APP_NAME}.opx",
     ]
 
-    existing = [p for p in (start_dir, stop_dir, *legacy_opx_files) if p.exists()]
+    existing = [p for p in candidates if p.exists()]
     if existing and not replace:
         raise OriginMCPError(
             ErrorCode.PATH_STAGING_ERROR,
@@ -653,76 +639,53 @@ def install_bridge_apps(
             removed.append(path)
 
     bridge_src_dir = Path(__file__).resolve().parent
-    start_created: list[Path] = []
-    stop_created: list[Path] = []
+    created: list[Path] = []
 
-    def _write_bytes(path: Path, data: bytes, bucket: list[Path]) -> None:
+    def _write_bytes(path: Path, data: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-        bucket.append(path)
+        created.append(path)
 
-    def _write_text(path: Path, text: str, bucket: list[Path]) -> None:
+    def _write_text(path: Path, text: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="")
-        bucket.append(path)
+        created.append(path)
 
-    # 1. Install Origin MCP Bridge Start
-    start_dir.mkdir(parents=True, exist_ok=True)
+    app_dir.mkdir(parents=True, exist_ok=True)
     _write_bytes(
-        start_dir / "package.ini",
+        app_dir / "package.ini",
         _render_package_ini(
-            pkg_id=START_PKG_ID,
-            name=START_APP_NAME,
-            description="Start the clean-room Origin MCP TCP bridge on Origin's UI thread.",
+            pkg_id=APP_PKG_ID,
+            name=APP_NAME,
+            description=(
+                "Toggle the clean-room Origin MCP TCP bridge ON/OFF on Origin's UI thread."
+            ),
         ),
-        start_created,
     )
-    _write_text(start_dir / "Launch.ogs", _render_start_ogs(), start_created)
-    _write_bytes(start_dir / "AppIcon.png", _make_bridge_icon_png("start"), start_created)
+    _write_text(app_dir / "Launch.ogs", _render_toggle_ogs())
+    _write_bytes(app_dir / "AppIcon.png", _make_bridge_icon_png("toggle", size=64))
+    _write_bytes(
+        app_dir / "tray_connected.ico",
+        _wrap_png_as_ico(_make_bridge_icon_png("tray_on", size=32), size=32),
+    )
     _write_text(
-        start_dir / "start_bridge.py",
-        _render_start_script(port=port, windows_handshake_path=win_handshake),
-        start_created,
+        app_dir / "toggle_bridge.py",
+        _render_toggle_script(port=port, windows_handshake_path=win_handshake),
     )
 
-    pkg_dir = start_dir / "origin_mcp_bridge"
+    pkg_dir = app_dir / "origin_mcp_bridge"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     for mod_name in _BRIDGE_MODULES:
         src_file = bridge_src_dir / mod_name
         rewritten = _rewrite_bridge_imports(src_file.read_text(encoding="utf-8"))
-        _write_text(pkg_dir / mod_name, rewritten, start_created)
+        _write_text(pkg_dir / mod_name, rewritten)
 
-    # 2. Install Origin MCP Bridge Stop
-    stop_dir.mkdir(parents=True, exist_ok=True)
-    _write_bytes(
-        stop_dir / "package.ini",
-        _render_package_ini(
-            pkg_id=STOP_PKG_ID,
-            name=STOP_APP_NAME,
-            description="Stop the clean-room Origin MCP TCP bridge cleanly before closing Origin.",
-        ),
-        stop_created,
-    )
-    _write_text(stop_dir / "Launch.ogs", _render_stop_ogs(), stop_created)
-    _write_bytes(stop_dir / "AppIcon.png", _make_bridge_icon_png("stop"), stop_created)
-    _write_text(
-        stop_dir / "stop_bridge.py",
-        _render_stop_script(windows_handshake_path=win_handshake),
-        stop_created,
-    )
-
-    # 3. Atomically update OPXList.xml so Origin 2027 Apps Gallery discovers both Apps cleanly
-    opx_list_path = _upsert_opx_list_xml(
-        apps_dir,
-        start_files=start_created,
-        stop_files=stop_created,
-    )
+    opx_list_path = _upsert_opx_list_xml(apps_dir, app_files=created)
 
     return InstallResult(
         apps_dir=apps_dir,
-        start_app_dir=start_dir,
-        stop_app_dir=stop_dir,
+        app_dir=app_dir,
         opx_list_path=opx_list_path,
         removed_paths=removed,
-        created_files=[*start_created, *stop_created, opx_list_path],
+        created_files=[*created, opx_list_path],
     )

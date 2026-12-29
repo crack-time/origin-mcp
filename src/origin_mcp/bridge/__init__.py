@@ -21,8 +21,10 @@ from origin_mcp.bridge.server import (
     start_bridge,
     stop_bridge,
 )
+from origin_mcp.bridge.ux import BridgeStatusIndicator
 
 __all__ = [
+    "BridgeStatusIndicator",
     "EmbeddedOriginRuntime",
     "OriginBridgeServer",
     "OriginRuntime",

@@ -240,7 +240,8 @@ def test_win32_binds_all_signatures_and_same_thread_submit_fast_path(tmp_path: A
         assert elapsed < 1.0
         assert info["origin_version"] == "10.40"
         # M3: Excluded WS_EX_TOOLWINDOW and wrong-thread window; selected Origin main window!
-        assert disp._main_hwnd == env.main_hwnd
+        assert disp.main_hwnd == env.main_hwnd
+        assert disp.hwnd is not None and disp.hwnd > 0
         # C2: 64-bit HMODULE preserved without 32-bit truncation.
         assert disp._hinstance == env.hmodule_64bit
     finally:

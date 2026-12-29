@@ -23,6 +23,7 @@ from typing import Any
 
 from origin_mcp.bridge.dispatcher import UiDispatcher, create_default_dispatcher
 from origin_mcp.bridge.runtime import EmbeddedOriginRuntime, OriginRuntime
+from origin_mcp.bridge.ux import BridgeStatusIndicator
 from origin_mcp.bridge.wire import (
     BRIDGE_VERSION,
     DEFAULT_BRIDGE_HOST,
@@ -57,6 +58,8 @@ class OriginBridgeServer:
         token: str | None = None,
         ui_timeout_s: float = 30.0,
         max_connections: int = _MAX_CONCURRENT_CONNS,
+        status_indicator: BridgeStatusIndicator | None = None,
+        tray_ico_path: Path | None = None,
     ) -> None:
         self._runtime: OriginRuntime = runtime if runtime is not None else EmbeddedOriginRuntime()
         self._dispatcher: UiDispatcher = (
@@ -71,6 +74,11 @@ class OriginBridgeServer:
         self._token = token if token is not None else generate_token()
         self._ui_timeout_s = ui_timeout_s
         self._conn_sem = threading.BoundedSemaphore(max(1, max_connections))
+        self._indicator = (
+            status_indicator
+            if status_indicator is not None
+            else BridgeStatusIndicator(tray_ico_path=tray_ico_path)
+        )
 
         self._server_sock: socket.socket | None = None
         self._io_thread: threading.Thread | None = None
@@ -131,6 +139,14 @@ class OriginBridgeServer:
 
             payload = self.handshake_payload()
             write_handshake_atomic(self._handshake_path, payload)
+
+            # Activate live UX indicators (window title suffix + system tray icon).
+            with contextlib.suppress(Exception):
+                self._indicator.activate(
+                    port=self._bound_port,
+                    main_hwnd=getattr(self._dispatcher, "main_hwnd", None),
+                    tray_hwnd=getattr(self._dispatcher, "hwnd", None),
+                )
 
             self._io_thread = threading.Thread(
                 target=self._accept_loop,
@@ -209,6 +225,8 @@ class OriginBridgeServer:
             self._io_thread = None
 
             try:
+                with contextlib.suppress(Exception):
+                    self._indicator.deactivate()
                 self._dispatcher.stop()
             finally:
                 remove_handshake_safe(self._handshake_path)
@@ -474,6 +492,7 @@ def start_bridge(
     handshake_path: Path | None = None,
     runtime: OriginRuntime | None = None,
     dispatcher: UiDispatcher | None = None,
+    tray_ico_path: Path | None = None,
 ) -> dict[str, Any]:
     """Start (or return) the singleton Origin bridge server. Returns immediately to Origin."""
     global _ACTIVE_BRIDGE
@@ -486,6 +505,7 @@ def start_bridge(
             host=host,
             port=port,
             handshake_path=handshake_path,
+            tray_ico_path=tray_ico_path,
         )
         info = bridge.start()
         _ACTIVE_BRIDGE = bridge

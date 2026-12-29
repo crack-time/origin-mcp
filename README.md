@@ -66,16 +66,18 @@ Instead of exposing hundreds of thin wrappers or relying on fragile raw LabTalk 
 # 1. Install dependencies & package in editable/dev mode via uv
 uv sync --dev
 
-# 2. Install Windows Origin 2027 Start/Stop Apps (use --replace to cleanly replace prior installs)
+# 2. Install the single-toggle Windows Origin 2027 App ("Origin MCP Bridge")
 uv run origin-mcp install-bridge --replace
 
-# 3. Inside Origin 2027, click "Origin MCP Bridge Start" in the Apps Gallery
+# 3. Inside Origin 2027, click "Origin MCP Bridge" in the Apps Gallery to toggle ON
+#    - Window title displays `[MCP Bridge: ON]` and a Windows system tray icon appears
+#    - Click "Origin MCP Bridge" again (or run `origin-mcp status --stop`) to toggle OFF cleanly
 
 # 4. Run diagnostics from WSL
 uv run origin-mcp doctor
 uv run origin-mcp status
 
-# 5. Before closing Origin 2027, release the bridge cleanly (or click "Origin MCP Bridge Stop")
+# 5. Stop remotely from WSL if needed before closing Origin 2027
 uv run origin-mcp status --stop
 ```
 

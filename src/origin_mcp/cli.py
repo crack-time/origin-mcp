@@ -49,8 +49,7 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
     payload = {
         "ok": True,
         "apps_dir": str(result.apps_dir),
-        "start_app_dir": str(result.start_app_dir),
-        "stop_app_dir": str(result.stop_app_dir),
+        "app_dir": str(result.app_dir),
         "opx_list_path": str(result.opx_list_path),
         "removed_paths": [str(p) for p in result.removed_paths],
         "created_files_count": len(result.created_files),

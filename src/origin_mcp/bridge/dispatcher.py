@@ -300,6 +300,19 @@ class Win32MessagePumpDispatcher(UiDispatcher):
         self._user32: Any = None
         self._kernel32: Any = None
 
+    @property
+    def hwnd(self) -> int | None:
+        """Return the hidden message-only window handle used for UI dispatch and tray icon."""
+        with self._lock:
+            return self._hwnd
+
+    @property
+    def main_hwnd(self) -> int | None:
+        """Return Origin's top-level main window handle (lazily re-discovering if needed)."""
+        if self._main_hwnd is None and self._user32 is not None:
+            self._main_hwnd = self._find_origin_main_window()
+        return self._main_hwnd
+
     def _bind_win32_api(self, user32: Any, kernel32: Any) -> None:
         """Declare exact x64-safe ``argtypes`` and ``restype`` for every Win32 API used."""
         cb_factory = _win32_callback_factory()

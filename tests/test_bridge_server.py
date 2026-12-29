@@ -217,18 +217,8 @@ def test_stop_bridge_clears_active_singleton_before_deferred_teardown(tmp_path: 
         stop_bridge()
 
 
-def test_embedded_origin_runtime_dirty_check_pe_search_and_clean_doc() -> None:
-    """C8 + H8 + N1 + N5a: doc -mg __omcp_mod dirty guard, pe.search(), Notes.show=False."""
-
-    class _FakeNotes:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.text = ""
-            self.show = True
-            self.destroyed = False
-
-        def destroy(self) -> None:
-            self.destroyed = True
+def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
+    """Verify EmbeddedOriginRuntime uses in-memory %Z (type.redirection=2048) and pe.search()."""
 
     class _FakePE:
         def __init__(self, folder: str) -> None:
@@ -240,104 +230,78 @@ def test_embedded_origin_runtime_dirty_check_pe_search_and_clean_doc() -> None:
     class _FakeOriginPro:
         def __init__(self) -> None:
             self.commands: list[str] = []
-            self.notes_created: list[_FakeNotes] = []
             self.fail_on_user_script = False
-            self.return_none_notes = False
-            self.project_is_dirty = False
             self.pe: _FakePE | None = _FakePE("/ResultsPE")
-            self._vars: dict[str, int] = {}
+            self._z_buf = "previous_z"
+            self._redir = 1
 
         def lt_float(self, expr: str) -> float:
             return 10.40 if expr == "@V" else 0.0
 
         def lt_int(self, expr: str) -> int:
-            assert expr != "doc.modified", "N1 regression: doc.modified does not exist in Origin!"
+            assert expr != "doc.modified", "doc.modified does not exist in Origin!"
             if expr == "type.redirection":
-                return 1
-            if expr == "__omcp_mod":
-                return self._vars.get("__omcp_mod", 1)
+                return self._redir
             return 0
 
         def get_lt_str(self, name: str) -> str:
+            if name == "%Z":
+                return self._z_buf
             return {
                 "%H": "Graph7",
                 "%X": r"C:\proj\\",
                 "%G": "demo",
-                "type.notes$": "OldNote",
                 "__omcp_pwd": "/ResultsFallback",
             }.get(name, "")
+
+        def set_lt_str(self, name: str, val: str) -> bool:
+            if name == "%Z":
+                self._z_buf = val
+            return True
 
         def get_show(self) -> bool:
             return True
 
-        def new_notes(self, name: str = "") -> _FakeNotes | None:
-            if self.return_none_notes:
-                return None
-            n = _FakeNotes(name or "Notes1")
-            self.notes_created.append(n)
-            return n
-
         def lt_exec(self, script: str) -> bool:
             self.commands.append(script)
-            if "doc -mg __omcp_mod;" in script:
-                self._vars["__omcp_mod"] = 1 if self.project_is_dirty else 0
-            if "del -v __omcp_mod;" in script:
-                self._vars.pop("__omcp_mod", None)
+            if "type.redirection = 2048;" in script:
+                self._z_buf = ""
+                self._redir = 2048
+            elif "type.redirection = 1;" in script:
+                self._redir = 1
             if "BOOM_SCRIPT" in script and self.fail_on_user_script:
                 raise RuntimeError("Origin LabTalk exception")
-            if 'type "captured_line";' in script and self.notes_created:
-                self.notes_created[-1].text = "captured_line\n"
+            if 'type "captured_line";' in script and self._redir == 2048:
+                self._z_buf += "captured_line\r\n"
             return True
 
     fake_op = _FakeOriginPro()
     rt = EmbeddedOriginRuntime(op_module=fake_op)
 
-    # N5a: Uses op.pe.search() directly when available
     st = rt.get_status()
     assert st["origin_version"] == "10.40"
     assert st["active_window"] == "Graph7"
     assert st["active_folder"] == "/ResultsPE"
 
-    # Fallback path cleans up __omcp_pwd$ when op.pe is absent
     fake_op.pe = None
     st_fb = rt.get_status()
     assert st_fb["active_folder"] == "/ResultsFallback"
     assert any("del -vs __omcp_pwd$;" in c for c in fake_op.commands)
 
-    # N1a: Clean project (__omcp_mod == 0) restores doc -s; and deletes __omcp_mod
-    fake_op.project_is_dirty = False
+    # %Z capture never touches Notes windows or doc -s;, and restores prior redir & %Z!
     res = rt.run_labtalk('type "captured_line";', capture_log=True, read_only=True)
     assert res["ok"] is True
-    assert res["log"] == "captured_line\n"
-    assert fake_op.notes_created[-1].show is False
-    assert fake_op.notes_created[-1].destroyed is True
-    assert not any('win -a "' in c for c in fake_op.commands)
-    assert any("win -a %(__omcp_prev$);" in c for c in fake_op.commands)
-    assert not any("win -h 1 OMCPlog" in c for c in fake_op.commands)
-    assert "int __omcp_mod = 1; doc -mg __omcp_mod;" in fake_op.commands
-    assert "del -v __omcp_mod;" in fake_op.commands
-    assert "doc -s;" in fake_op.commands
+    assert res["log"] == "captured_line\r\n"
+    assert fake_op._redir == 1
+    assert fake_op._z_buf == "previous_z"
+    assert not any("doc -s" in c for c in fake_op.commands)
 
-    # N1b: Dirty project (__omcp_mod == 1) MUST NEVER call doc -s; (preserves unsaved edits!)
-    fake_op.commands.clear()
-    fake_op.project_is_dirty = True
-    rt.run_labtalk('type "captured_line";', capture_log=True, read_only=True)
-    assert "int __omcp_mod = 1; doc -mg __omcp_mod;" in fake_op.commands
-    assert "del -v __omcp_mod;" in fake_op.commands
-    assert "doc -s;" not in fake_op.commands
-
-    # H8: If op.new_notes() returns None, raise explicitly instead of silently dropping logs.
-    fake_op.return_none_notes = True
-    with pytest.raises(RuntimeError, match="returned None"):
-        rt.run_labtalk('type "lost";', capture_log=True)
-    fake_op.return_none_notes = False
-
-    # Even when user script throws, Notes window is destroyed and redirection restored.
+    # Even when user script throws, redirection and %Z are restored cleanly.
     fake_op.fail_on_user_script = True
     with pytest.raises(RuntimeError, match="Origin LabTalk exception"):
         rt.run_labtalk("BOOM_SCRIPT;", capture_log=True)
-    assert fake_op.notes_created[-1].destroyed is True
-    assert any(c.startswith("type.redirection = 1;") for c in fake_op.commands[-2:])
+    assert fake_op._redir == 1
+    assert fake_op._z_buf == "previous_z"
 
 
 def test_port_bind_permission_error_falls_back_to_ephemeral_port(

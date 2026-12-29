@@ -717,6 +717,32 @@ def build_activate_window_lines(window_name: str, *, var_name: str = "__omcp_win
     ]
 
 
+def build_ensure_folder_lines(folder: str) -> list[str]:
+    """Emit safe LabTalk lines navigating to (and creating if absent) a Project Explorer folder.
+
+    Works on both named ``.opju`` projects and blank ``UNTITLED`` projects, handling paths
+    with or without a leading project-root segment (e.g. ``/OriginMCP_E2E`` or
+    ``/UNTITLED/OriginMCP_E2E``).
+    """
+    segments = [seg.strip() for seg in folder.replace("\\", "/").split("/") if seg.strip()]
+    lines: list[str] = ["pe_cd /;"]
+    if not segments:
+        return lines
+    lines.append('string __omcp_root$ = "";')
+    lines.append("pe_path path:=__omcp_root$;")
+    for idx, seg in enumerate(segments):
+        esc = escape_labtalk_string(seg)
+        if idx == 0:
+            # If caller prefixed the active project root (e.g. "/UNTITLED/Sub"), skip creating it.
+            lines.append(
+                f'if (__omcp_root.CompareNoCase("/{esc}/") != 0) '
+                f'{{ pe_mkdir folder:="{esc}" chk:=1 cd:=1; }}'
+            )
+        else:
+            lines.append(f'pe_mkdir folder:="{esc}" chk:=1 cd:=1;')
+    return lines
+
+
 def build_list_project_script() -> str:
     """Build LabTalk script listing all graphs and workbooks with exact PE paths."""
     fs = FIELD_SEP
@@ -766,13 +792,15 @@ def build_inspect_graph_script(graph_name: str) -> str:
         f"$(layer.x.showLabels){fs}$(layer.y.showLabels){fs}$(layer.x.label.pt){fs}"
         f'$(layer.y.label.pt)";\n'
         "    layer.unit = __prev_unit;\n"
-        "    int __np = layer.count;\n"
+        "    int __np = 0;\n"
+        "    doc -e DY { __np++; }\n"
         "    for (int __pi = 1; __pi <= __np; __pi++) {\n"
         "        layer.plot = __pi;\n"
         '        string __yname$ = "%C";\n'
         "        %A = xof(%C);\n"
         '        string __xname$ = "%A";\n'
-        "        int __npts = %C.GetSize();\n"
+        "        range __ry = %C;\n"
+        "        int __npts = __ry.GetSize();\n"
         "        int __mid = int((__npts + 1) / 2);\n"
         "        if (__mid < 1) __mid = 1;\n"
         f'        type "{SENTINEL}{fs}PLOT{fs}$(__li){fs}$(__pi){fs}%(__xname$){fs}%(__yname$){fs}'
@@ -780,7 +808,7 @@ def build_inspect_graph_script(graph_name: str) -> str:
         f'$(xof(%C)[__npts]){fs}$(%C[__npts])";\n'
         "    }\n"
         "    doc -e G {\n"
-        "        if (%B.type == 2 || %B.type == 3) {\n"
+        "        if (%B.type == 0 || %B.type == 2 || %B.type == 3) {\n"
         '            string __lbn$ = "%B";\n'
         f'            type "{SENTINEL}{fs}LABEL{fs}$(__li){fs}%(__lbn$){fs}$(%B.x){fs}$(%B.y){fs}'
         f'$(%B.fsize){fs}$(%B.rotate){fs}$(%B.attach)";\n'
@@ -802,7 +830,7 @@ def build_import_table_script(
     fs = FIELD_SEP
     lines: list[str] = []
     if folder:
-        lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
+        lines.extend(build_ensure_folder_lines(folder))
     safe_book = escape_labtalk_string(book_name)
     win_esc = escape_labtalk_string(windows_path)
     spark = 1 if sparklines else 0
@@ -822,9 +850,10 @@ def build_import_table_script(
         f'$(__nrows){fs}$(__ncols)";'
     )
     lines.append("for (int __ci = 1; __ci <= __ncols; __ci++) {")
-    lines.append("    string __cl$ = col(__ci)[L]$;")
-    lines.append("    string __cu$ = col(__ci)[U]$;")
-    lines.append("    string __cc$ = col(__ci)[C]$;")
+    lines.append("    wks.col = __ci;")
+    lines.append("    string __cl$ = wks.col.lname$;")
+    lines.append("    string __cu$ = wks.col.unit$;")
+    lines.append("    string __cc$ = wks.col.comment$;")
     lines.append(f'    type "{SENTINEL}{fs}COL{fs}$(__ci){fs}%(__cl$){fs}%(__cu$){fs}%(__cc$)";')
     lines.append("}")
     lines.append("if (__nrows >= 1 && __ncols >= 2) {")
@@ -889,6 +918,7 @@ def build_export_graph_script(
     return (
         f"{act}\n"
         f"{cmd}\n"
+        'type "";\n'
         f'type "{SENTINEL}{fs}EXPORT{fs}%(page.name$){fs}$(page.width){fs}'
         f'$(page.height){fs}$(page.unit)";\n'
     )
