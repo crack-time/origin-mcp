@@ -1337,13 +1337,14 @@ class FloatingStatusPill:
                 self.CMD_INFO_CONN,
                 conn_line,
             )
-            user32.AppendMenuW(menu_ptr, self.MF_SEPARATOR, 0, None)
-            user32.AppendMenuW(
-                menu_ptr,
-                self.MF_STRING,
-                self.CMD_STOP,
-                "停止当前窗口 Bridge",
-            )
+            if self._on_stop is not None:
+                user32.AppendMenuW(menu_ptr, self.MF_SEPARATOR, 0, None)
+                user32.AppendMenuW(
+                    menu_ptr,
+                    self.MF_STRING,
+                    self.CMD_STOP,
+                    "停止当前窗口 Bridge",
+                )
 
             # Required by Win32 TrackPopupMenuEx so clicking outside dismisses the menu cleanly.
             with contextlib.suppress(Exception):

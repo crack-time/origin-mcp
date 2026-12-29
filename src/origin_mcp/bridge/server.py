@@ -65,7 +65,9 @@ class OriginBridgeServer:
         ui_timeout_s: float = 30.0,
         max_connections: int = _MAX_CONCURRENT_CONNS,
         status_indicator: BridgeStatusIndicator | None = None,
+        automatic: bool = False,
     ) -> None:
+        self._automatic = automatic
         self._runtime: OriginRuntime = runtime if runtime is not None else EmbeddedOriginRuntime()
         self._dispatcher: UiDispatcher = (
             dispatcher if dispatcher is not None else create_default_dispatcher()
@@ -122,6 +124,11 @@ class OriginBridgeServer:
     @property
     def handshake_path(self) -> Path:
         return self._handshake_path
+
+    @property
+    def automatic(self) -> bool:
+        """Whether the bridge follows its Origin window's lifetime."""
+        return self._automatic
 
     @property
     def is_running(self) -> bool:
@@ -215,7 +222,7 @@ class OriginBridgeServer:
                         port=self._bound_port,
                         main_hwnd=getattr(self._dispatcher, "main_hwnd", None),
                         pid=self._pid,
-                        on_stop=self._stop_from_ux,
+                        on_stop=None if self._automatic else self._stop_from_ux,
                         on_owner_close=self._stop_from_owner_close,
                         get_status_info=self._get_pill_menu_info,
                     )
@@ -644,6 +651,7 @@ def start_bridge(
     runtime: OriginRuntime | None = None,
     dispatcher: UiDispatcher | None = None,
     pid: int | None = None,
+    automatic: bool = False,
 ) -> dict[str, Any]:
     """Start (or return) the singleton Origin bridge server. Returns immediately to Origin."""
     global _ACTIVE_BRIDGE
@@ -657,6 +665,7 @@ def start_bridge(
             port=port,
             handshake_path=handshake_path,
             pid=pid,
+            automatic=automatic,
         )
         info = bridge.start()
         _ACTIVE_BRIDGE = bridge

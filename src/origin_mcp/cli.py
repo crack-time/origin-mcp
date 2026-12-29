@@ -68,6 +68,10 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
             replace=bool(args.replace),
             port=int(args.port),
             handshake_path=args.handshake,
+            auto_start=args.auto_start,
+            origin_user_files=(
+                _resolve_cli_path(args.origin_user_files) if args.origin_user_files else None
+            ),
         )
     except OriginMCPError as exc:
         print(json.dumps({"ok": False, "error": exc.to_dict()}, indent=2), file=sys.stderr)
@@ -81,6 +85,10 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
         "opx_list_path": str(result.opx_list_path),
         "removed_paths": [str(p) for p in result.removed_paths],
         "created_files_count": len(result.created_files),
+        "auto_start": result.auto_start,
+        "startup_event_path": (
+            str(result.startup_event_path) if result.startup_event_path is not None else None
+        ),
     }
     print(json.dumps(payload, indent=2))
     return 0
@@ -277,7 +285,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="Optional fixed handshake path (normalized to Windows format in launch scripts).",
     )
-    p_install.set_defaults(func=_cmd_install_bridge)
+    auto_mode = p_install.add_mutually_exclusive_group()
+    auto_mode.add_argument(
+        "--auto-start",
+        dest="auto_start",
+        action="store_true",
+        help="Opt in to launching the Bridge on Origin startup (with --origin-user-files).",
+    )
+    auto_mode.add_argument(
+        "--no-auto-start",
+        dest="auto_start",
+        action="store_false",
+        help="Remove the Bridge startup handler (with --origin-user-files).",
+    )
+    p_install.add_argument(
+        "--origin-user-files",
+        default=None,
+        help=("User Files Folder (%%Y) containing Origin.ini; close Origin before changing it."),
+    )
+    p_install.set_defaults(func=_cmd_install_bridge, auto_start=None)
 
     p_status = sub.add_parser("status", help="Inspect live Origin bridge status or stop it.")
     p_status.add_argument("--handshake", default=argparse.SUPPRESS)

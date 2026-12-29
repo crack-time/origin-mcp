@@ -26,3 +26,27 @@ origin-mcp install-bridge --replace
 由我决定是否在选定窗口的 Apps Gallery 点击 Origin MCP Bridge。
 仅在我启用后，才可用 origin-mcp status 只读验证连接。
 ```
+
+
+## 可选：随 Origin 启动 Bridge
+
+默认仍然由用户手动启动。若希望自动启动，先在 Origin 的 Script Window 输入
+`%Y=` 查找 User Files Folder，保存工程并关闭所有 Origin 实例，然后执行一次：
+
+```powershell
+origin-mcp install-bridge --replace --auto-start --origin-user-files "C:\path\to\User Files"
+```
+
+安装程序仅在该用户配置的 `Origin.ini` 中注册独立的启动事件脚本，不覆盖已有
+`OEvents.ogs` 或其他事件设置。Origin 启动编译完成后，在 UI 空闲时静默启动各实例
+的 Bridge；关闭该实例时沿用原有清理逻辑。MCP 客户端仍需配置 `origin-mcp serve`，
+多个 Origin 实例连接时仍需选择目标。自动模式下浮标只显示状态，点击 Apps Gallery
+图标不会停止正在运行的自动 Bridge，不增加手动断开或重连操作。启动失败写入
+`bridge.log`，不会弹出对话框。
+
+路径可以是 Windows 路径或 WSL 对应路径。自动模式始终使用按 PID 隔离的握手文件，
+不共用旧版固定握手文件。普通 `--replace` 更新不会改变已有启动事件注册。
+若要恢复手动模式，关闭 Origin 后，将上述命令的 `--auto-start` 换成
+`--no-auto-start`。仅移除本项目注册的启动事件。
+
+Origin 官方文档：[On Starting or Exiting Origin](https://docs.originlab.com/labtalk/guide/on-starting-origin/)。

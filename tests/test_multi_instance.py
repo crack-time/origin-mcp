@@ -1114,3 +1114,78 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
     finally:
         s1.stop()
         s2.stop()
+
+
+def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Execute installed entry points against real loopback mock bridges."""
+    import runpy
+
+    res = install_bridge_apps(tmp_path / "Apps", port=0)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
+    inst_dir = tmp_path / "origin-mcp" / "instances"
+    fixed = tmp_path / "legacy.json"
+    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(fixed))
+    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    srv_a, _, _ = _start_mock_instance(inst_dir, pid=1001, project_path=r"D:\A.opju")
+    dialogs: list[str] = []
+    starts: list[OriginBridgeServer] = []
+
+    def start_automatic(**kwargs: Any) -> dict[str, Any]:
+        assert kwargs["automatic"] is True
+        assert kwargs["handshake_path"] == inst_dir / f"bridge-{os.getpid()}.json"
+        info = start_bridge(
+            **kwargs,
+            runtime=_ProjectMockRuntime(r"D:\B.opju"),
+            dispatcher=ThreadPumpDispatcher(tick_interval_s=0.01),
+        )
+        active = get_active_bridge()
+        assert active is not None
+        starts.append(active)
+        return info
+
+    pkg = types.ModuleType("origin_mcp_bridge")
+    pkg.__path__ = [str(res.app_dir / "origin_mcp_bridge")]
+    srv = types.ModuleType("origin_mcp_bridge.server")
+    ux = types.ModuleType("origin_mcp_bridge.ux")
+    wire = types.ModuleType("origin_mcp_bridge.wire")
+    srv.get_active_bridge = get_active_bridge  # type: ignore[attr-defined]
+    srv.start_bridge = start_automatic  # type: ignore[attr-defined]
+    srv.stop_bridge = stop_bridge  # type: ignore[attr-defined]
+    ux.append_bridge_log = lambda _msg: None  # type: ignore[attr-defined]
+    ux.show_message_box = lambda title, *_a, **_kw: dialogs.append(title)  # type: ignore[attr-defined]
+    wire.default_bridge_instances_dir = lambda: inst_dir  # type: ignore[attr-defined]
+    for name, module in (
+        (pkg.__name__, pkg),
+        (srv.__name__, srv),
+        (ux.__name__, ux),
+        (wire.__name__, wire),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    try:
+        for _ in range(2):
+            runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
+        assert len(starts) == 1 and starts[0].automatic and starts[0].is_running
+        assert starts[0].handshake_path.is_file()
+        assert not fixed.exists()
+        assert srv_a.is_running and srv_a.handshake_path.is_file()
+        # Gallery launch cannot stop an automatically started instance.
+        runpy.run_path(str(res.app_dir / "toggle_bridge.py"), run_name="__main__")
+        assert starts[0].is_running and not dialogs
+        starts[0]._stop_from_owner_close()
+        assert not starts[0].is_running and not starts[0].handshake_path.exists()
+        assert srv_a.is_running and srv_a.handshake_path.exists()
+
+        # Even a failing startup records diagnostics without opening a modal dialog.
+        def failed(**_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("startup probe failed")
+
+        monkeypatch.setattr(srv, "start_bridge", failed)
+        runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
+        assert "startup probe failed" in (tmp_path / "origin-mcp" / "bridge.log").read_text()
+        assert not dialogs
+    finally:
+        stop_bridge()
+        srv_a.stop()

@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import ast
 import base64
+import codecs
+import json
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
+from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
 from origin_mcp.bridge.installer import (
     APP_NAME,
     START_APP_NAME,
     STOP_APP_NAME,
     install_bridge_apps,
 )
+from origin_mcp.cli import main as cli_main
 from origin_mcp.paths import read_png_dimensions
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
@@ -89,6 +93,7 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     listed_files = decoded_blob[:-2].decode("utf-8").split("\x00")
     assert f"{APP_NAME}\\Launch.ogs" in listed_files
     assert f"{APP_NAME}\\toggle_bridge.py" in listed_files
+    assert f"{APP_NAME}\\autostart_bridge.py" in listed_files
     assert f"{APP_NAME}\\tray_connected.ico" not in listed_files
     assert f"{APP_NAME}\\origin_mcp_bridge\\ux.py" in listed_files
 
@@ -141,3 +146,86 @@ def test_deployed_bridge_package_has_zero_third_party_dependencies(tmp_path: Pat
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".")[0]
                 assert top in stdlib_names, f"Non-stdlib import {top!r} in {py_file.name}"
+
+
+@pytest.mark.parametrize("encoding,bom", [("utf-16-le", codecs.BOM_UTF16_LE), ("utf-8", b"")])
+def test_auto_start_profile_registration_preserves_unrelated_settings(
+    tmp_path: Path, encoding: str, bom: bytes
+) -> None:
+    apps = tmp_path / "Apps"
+    uff = tmp_path / "User Files"
+    uff.mkdir()
+    ini = uff / "Origin.ini"
+    event = uff / EVENT_FILE
+    existing = uff / "OEvents.ogs"
+    existing.write_bytes(b"// user-owned events")
+    original = (
+        "[Config]\\r\\n; Ogs1 = OEvents\\r\\nOgs1 = UserEvents\\r\\n"
+        "Ogs3 = AnotherHandler\\r\\n; keep comments\\r\\n[Other]\\r\\nLabel=中文\\r\\n"
+    ).replace("\\r\\n", "\r\n")
+    original_bytes = bom + original.encode(encoding)
+    ini.write_bytes(original_bytes)
+    initial = install_bridge_apps(apps)
+    assert initial.auto_start is None
+    assert not event.exists() and ini.read_bytes() == original_bytes
+    assert (initial.app_dir / "autostart_bridge.py").is_file()
+    enabled = install_bridge_apps(apps, replace=True, auto_start=True, origin_user_files=uff)
+    assert enabled.auto_start is True and enabled.startup_event_path == event
+    updated = ini.read_bytes()
+    expected = original.replace("[Config]\r\n", f"[Config]\r\nOgs2 = {EVENT_NAME}\r\n")
+    assert updated == bom + expected.encode(encoding)
+    hook = event.read_text(encoding="ascii")
+    assert "[AfterCompileSystem]" in hook and "%1 == 1" in hook
+    assert 'queue -p "run.section(%YOriginMCPBridgeAutoStart.ogs,StartBridge);";' in hook
+    assert "autostart_bridge.py" in hook and "__omcp_start.IsFile()" in hook
+    assert "[OnExitOrigin]" not in hook  # use existing owner-close teardown
+    install_bridge_apps(apps, replace=True, auto_start=True, origin_user_files=uff)
+    assert ini.read_bytes() == updated
+    install_bridge_apps(apps, replace=True)  # routine updates must retain the explicit opt-in
+    assert ini.read_bytes() == updated and event.exists()
+    disabled = install_bridge_apps(apps, replace=True, auto_start=False, origin_user_files=uff)
+    assert disabled.auto_start is False
+    assert not event.exists() and ini.read_bytes() == original_bytes
+    assert existing.read_bytes() == b"// user-owned events"
+
+
+def test_auto_start_refuses_unverified_profile_and_unowned_event(tmp_path: Path) -> None:
+    apps = tmp_path / "Apps"
+    uff = tmp_path / "User Files"
+    uff.mkdir()
+    with pytest.raises(OriginMCPError, match="User Files Folder"):
+        install_bridge_apps(apps, auto_start=True)
+    with pytest.raises(OriginMCPError, match=r"Origin\.ini was not found"):
+        install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    assert not apps.exists()
+    ini = uff / "Origin.ini"
+    ini.write_bytes(b"[Config]\r\nOgs1=UserEvent\r\n")
+    event = uff / EVENT_FILE
+    event.write_bytes(b"// not ours")
+    for enabled in (True, False):
+        with pytest.raises(OriginMCPError, match="not the managed"):
+            install_bridge_apps(apps, auto_start=enabled, origin_user_files=uff)
+        assert event.read_bytes() == b"// not ours"
+        assert ini.read_bytes() == b"[Config]\r\nOgs1=UserEvent\r\n"
+        assert not apps.exists()
+
+
+def test_cli_auto_start_opt_in_and_opt_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    uff = tmp_path / "User Files"
+    uff.mkdir()
+    ini = uff / "Origin.ini"
+    ini.write_text("[Config]\nOgs1=Existing\n", encoding="utf-8")
+    base = ["install-bridge", "--apps-dir", str(tmp_path / "Apps"), "--replace"]
+    assert cli_main([*base, "--auto-start", "--origin-user-files", str(uff)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["auto_start"] is True
+    assert Path(payload["startup_event_path"]) == uff / EVENT_FILE
+    assert cli_main(base) == 0
+    assert json.loads(capsys.readouterr().out)["auto_start"] is None
+    assert (uff / EVENT_FILE).exists()
+    assert cli_main([*base, "--no-auto-start", "--origin-user-files", str(uff)]) == 0
+    assert json.loads(capsys.readouterr().out)["auto_start"] is False
+    assert ini.read_text(encoding="utf-8") == "[Config]\nOgs1=Existing\n"
+    assert not (uff / EVENT_FILE).exists()
