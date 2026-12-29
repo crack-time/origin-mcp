@@ -17,7 +17,7 @@ Paste this into an AI coding assistant that can run local commands.
 ```text
 Deploy origin-mcp on this machine. Identify my MCP client and where it launches stdio servers (Windows or WSL). Ask if unclear.
 In that environment, install missing Git, uv and Python 3.11+ where possible. Ensure the tool directory is on PATH and run these commands.
-uv tool install git+https://github.com/crack-time/origin-mcp@v0.2.0
+uv tool install git+https://github.com/crack-time/origin-mcp@v0.3.0
 origin-mcp install-bridge --replace
 Check the installer's ok result, Launch.ogs under app_dir and the Origin MCP Bridge entry in opx_list_path.
 Merge origin-mcp serve into the client's actual config format, preserving other settings. Read it back and verify the executable resolves for the client.

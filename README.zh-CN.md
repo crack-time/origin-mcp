@@ -17,7 +17,7 @@
 ```text
 请直接在本机部署 origin-mcp。找出我使用的 MCP 客户端及其启动 stdio 服务的环境（Windows 或 WSL），不确定时先问我。
 在该环境中尽可能补装 Git、uv 和 Python 3.11+，确保工具目录在 PATH 中，再执行以下命令。
-uv tool install git+https://github.com/crack-time/origin-mcp@v0.2.0
+uv tool install git+https://github.com/crack-time/origin-mcp@v0.3.0
 origin-mcp install-bridge --replace
 核对安装结果中的 ok、app_dir 下的 Launch.ogs 和 opx_list_path 中的 Origin MCP Bridge 注册项。
 按客户端实际格式合并 origin-mcp serve 配置，保留其他设置，回读配置并核实启动路径。
