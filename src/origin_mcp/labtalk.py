@@ -221,6 +221,11 @@ def sanitize_template_name(name: str) -> str:
     return name
 
 
+def normalize_template_name(name: str) -> str:
+    """Case-insensitive template identity, independent of Origin template extension."""
+    return sanitize_template_name(name).lower().removesuffix(".otpu").removesuffix(".otp")
+
+
 def build_merge_graph_list(graph_names: Sequence[str]) -> str:
     """Build Origin's ``+char(10)$+``-delimited ``merge_graph`` graph list expression."""
     cleaned = [g.strip() for g in graph_names if g.strip()]
@@ -1052,8 +1057,9 @@ def build_import_table_script(
         f'impASC fname:="{win_esc}" options.Sparklines:={spark} '
         "options.Names.AutoNames:=0 options.Names.FNameToBk:=0;"
     )
-    if long_name or len(book_name) > 13:
-        lines.append(f'page.longname$ = "{escape_labtalk_string(long_name or book_name)}";')
+    if long_name is not None or len(book_name) > 13 or not _SAFE_IDENT_RE.fullmatch(book_name):
+        requested_long_name = long_name if long_name is not None else book_name
+        lines.append(f'page.longname$ = "{escape_labtalk_string(requested_long_name)}";')
     lines.append("string __bn$ = page.name$;")
     lines.append('string __fp$ = "";')
     lines.append("pe_path page:=page.name$ path:=__fp$;")

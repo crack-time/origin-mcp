@@ -233,6 +233,22 @@ def test_live_origin_indexed_native_types_and_paging(tmp_path: Path) -> None:
         client, source_path=str(source), folder=folder, book_name=requested_name, target=target
     )
     assert duplicate.short_name != book.short_name  # no accidental re-use or overwrite
+    # Keep the first row numeric so Origin's auto-header detection does not
+    # interpret the first missing/text data row as a header.
+    mixed = tmp_path / "mixed_values.csv"
+    mixed.write_text("X,Y\n0,0\n1,1\n2,missing\n3,3\n4,\n", encoding="utf-8")
+    mixed_name = f"Ti Specimen {uuid.uuid4().hex[:4]}"
+    mixed_book = impl.origin_import_table(
+        client, source_path=str(mixed), folder=folder, book_name=mixed_name, target=target
+    )
+    assert mixed_book.long_name == mixed_name
+    assert mixed_book.short_name != mixed_name
+    assert mixed_book.rows == 5
+    assert [(point.x, point.y) for point in mixed_book.sample_points] == [
+        (0, 0),
+        (2, None),
+        (4, None),
+    ]
     edited = impl.origin_edit_worksheet(
         client,
         book_name=book.short_name,
