@@ -33,7 +33,7 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     res = install_bridge_apps(
         apps_dir,
         port=47699,
-        handshake_path="/mnt/c/Users/crack/AppData/Local/Temp/custom_bridge.json",
+        handshake_path="/mnt/c/Users/alice/AppData/Local/Temp/custom_bridge.json",
     )
 
     assert res.app_dir == apps_dir / APP_NAME
@@ -55,7 +55,7 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
 
     toggle_py = (res.app_dir / "toggle_bridge.py").read_text(encoding="utf-8")
     assert "47699" in toggle_py
-    assert r"C:\\Users\\crack\\AppData\\Local\\Temp\\custom_bridge.json" in toggle_py
+    assert r"C:\\Users\\alice\\AppData\\Local\\Temp\\custom_bridge.json" in toggle_py
     assert "/mnt/c/" not in toggle_py
     parsed_ast = ast.parse(toggle_py)
     print_calls = [

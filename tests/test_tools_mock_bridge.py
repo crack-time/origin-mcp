@@ -191,7 +191,7 @@ class StrictMockOriginRuntime:
     def get_status(self) -> dict[str, Any]:
         return {
             "origin_version": "10.40",
-            "project_path": r"C:\Users\crack\work\sample.opju",
+            "project_path": r"C:\Users\alice\work\sample.opju",
             "active_window": self.active_window,
             "active_folder": self.active_folder,
             "visible": True,

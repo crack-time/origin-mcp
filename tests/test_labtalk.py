@@ -144,7 +144,7 @@ def test_corner_minor_tick_validator_and_bounds() -> None:
     [
         (
             "Pitfall 1a: Linux POSIX path passed to impASC",
-            'impASC fname:="/home/crack/data.csv" options.Sparklines:=0;',
+            'impASC fname:="/home/alice/data.csv" options.Sparklines:=0;',
             "LT014",
         ),
         (
@@ -310,7 +310,7 @@ def test_all_script_builders_pass_static_guard_and_avoid_broken_syntax() -> None
     assert "<|OMCP|>" in inspect_script
 
     import_script = build_import_table_script(
-        windows_path=r"C:\Users\crack\AppData\Local\Temp\origin-mcp-staging\a\Fe_DOS.csv",
+        windows_path=r"C:\Users\alice\AppData\Local\Temp\origin-mcp-staging\a\Fe_DOS.csv",
         folder="/电输运/DOS",
         book_name="FeDOS",
         long_name="Fe_DOS",
@@ -326,7 +326,7 @@ def test_all_script_builders_pass_static_guard_and_avoid_broken_syntax() -> None
         build_pfit2l_script("Graph1", margin="tight"),
         build_export_graph_script(
             graph_name="Graph1",
-            windows_dir=r"C:\Users\crack\AppData\Local\Temp\origin-mcp-staging\out",
+            windows_dir=r"C:\Users\alice\AppData\Local\Temp\origin-mcp-staging\out",
             filename_stem="fig1",
             fmt="png",
             width_px=1600,

@@ -23,8 +23,8 @@ from origin_mcp.wsl_path import (
 
 def test_wsl_to_windows_and_back_pure_python() -> None:
     assert wsl_to_windows_path(
-        "/mnt/c/Users/crack/AppData/Local/Temp/data.csv", use_wslpath=False
-    ) == (r"C:\Users\crack\AppData\Local\Temp\data.csv")
+        "/mnt/c/Users/alice/AppData/Local/Temp/data.csv", use_wslpath=False
+    ) == (r"C:\Users\alice\AppData\Local\Temp\data.csv")
     assert wsl_to_windows_path("/mnt/d/work/sub/file.dat", use_wslpath=False) == (
         r"D:\work\sub\file.dat"
     )
@@ -33,10 +33,10 @@ def test_wsl_to_windows_and_back_pure_python() -> None:
     )
     assert is_windows_path(r"C:\Temp\file.csv") is True
     assert is_windows_path(r"\\wsl.localhost\Ubuntu\home\a.csv") is True
-    assert is_windows_path("/home/crack/file.csv") is False
+    assert is_windows_path("/home/alice/file.csv") is False
 
-    assert windows_to_wsl_path(r"C:\Users\crack\data.csv", use_wslpath=False) == Path(
-        "/mnt/c/Users/crack/data.csv"
+    assert windows_to_wsl_path(r"C:\Users\alice\data.csv", use_wslpath=False) == Path(
+        "/mnt/c/Users/alice/data.csv"
     )
     assert windows_to_wsl_path("D:/plots/fig1.png", use_wslpath=False) == Path(
         "/mnt/d/plots/fig1.png"
@@ -45,8 +45,8 @@ def test_wsl_to_windows_and_back_pure_python() -> None:
 
 def test_relative_mnt_path_and_temp_dir_env_windows_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """M7 regression: ORIGIN_MCP_TEMP_DIR converts Windows paths; relative /mnt/c resolves."""
-    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", r"C:\Users\crack\AppData\Local\Temp")
-    assert default_windows_temp_dir() == Path("/mnt/c/Users/crack/AppData/Local/Temp")
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", r"C:\Users\alice\AppData\Local\Temp")
+    assert default_windows_temp_dir() == Path("/mnt/c/Users/alice/AppData/Local/Temp")
 
     monkeypatch.setattr("os.path.abspath", lambda p: f"/mnt/c/work/{p}")
     assert wsl_to_windows_path("sub/data.csv", use_wslpath=False) == r"C:\work\sub\data.csv"

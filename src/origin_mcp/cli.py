@@ -127,7 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_install = sub.add_parser(
         "install-bridge",
-        help="Install Origin MCP Bridge Start & Stop Apps into OriginLab's Apps directory.",
+        help="Install the single-toggle Origin MCP Bridge App into OriginLab's Apps directory.",
     )
     p_install.add_argument(
         "--apps-dir",
