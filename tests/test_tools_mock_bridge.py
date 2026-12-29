@@ -1311,3 +1311,40 @@ def test_labtalk_mcp_dispatch(
             assert "Earlier commands may have executed" in error["message"]
 
     asyncio.run(dispatch())
+
+
+def test_labtalk_mcp_dispatch_guards_height_after_multiline_label(
+    mock_bridge_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, runtime, *_ = mock_bridge_env
+    clean_script = 'page.kar=1;\nlabel "Wildcard examples\nUse /* for a directory";'
+    unsafe_script = clean_script + "\npage.height=756;"
+    executed: list[str] = []
+
+    def execute(script: str, **kwargs: Any) -> dict[str, Any]:
+        executed.append(script)
+        return {"ok": True, "log": "", "elapsed_ms": 2.0, "active_window": "Graph1"}
+
+    monkeypatch.setattr(runtime, "run_labtalk", execute)
+    mcp = create_server(client=client)
+    direct = _call_mcp_tool(mcp, "origin_run_labtalk", {"script": unsafe_script})
+
+    async def dispatch() -> None:
+        async with create_connected_server_and_client_session(mcp._mcp_server) as session:
+            unsafe = await session.call_tool("origin_run_labtalk", {"script": unsafe_script})
+            assert unsafe.isError is True
+            assert isinstance(unsafe.content[0], TextContent)
+            body = json.loads(unsafe.content[0].text)
+            assert body == direct
+            error = body["error"]
+            assert error["code"] == "LABTALK_SYNTAX_ERROR"
+            assert [(issue["rule_id"], issue["line"]) for issue in error["details"]["issues"]] == [
+                ("LT012", 4)
+            ]
+            assert executed == []
+
+            clean = await session.call_tool("origin_run_labtalk", {"script": clean_script})
+            assert clean.isError is False
+            assert executed == [clean_script]
+
+    asyncio.run(dispatch())

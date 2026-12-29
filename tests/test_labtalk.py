@@ -344,6 +344,30 @@ def test_unlocked_page_size_and_polar_axis() -> None:
     assert [i.rule_id for i in check_labtalk_safety("layer.x.showAxes=0;")] == ["LT005"]
 
 
+def test_unlocked_dimensions_can_use_property_reads_and_arithmetic() -> None:
+    assert_labtalk_safe("page.kar=0; page.width=756; page.height=page.width;")
+    assert_labtalk_safe(
+        "page.kar=0;\r\npage.width = 7.56e2;\r\npage.height = (page.width /* scale */\r\n"
+        " + offset) * .5 - -2;\r\npage.height += 1;"
+    )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "page.width=may_switch_page();",
+        "page.width=(page.kar=1);",
+        "page.width=page.width+offset++;",
+        "page.width=$(some_function());",
+        "if (flag) win -a Graph2;",
+        "win -o Graph2 { page.kar=0; };",
+    ],
+)
+def test_ambiguous_statements_invalidate_an_established_unlock(statement: str) -> None:
+    issues = check_labtalk_safety(f"page.kar=0;\n{statement}\npage.height = page.width / 2;")
+    assert [(issue.rule_id, issue.line) for issue in issues] == [("LT012", 3)]
+
+
 @pytest.mark.parametrize(
     "prefix",
     [
@@ -410,6 +434,9 @@ def test_page_unlock_with_comments_and_quoted_delimiters() -> None:
         ('page.height\n#!type "test";\n=756;', [1]),
         ("page.height\n#! =756;", [1]),
         ("# ignored; page.kar=0; /*\npage.height=756;", [2]),
+        ("page.kar=1;\n#!page.kar=0; page.width=756; page.height=page.width;", []),
+        ("#!page.kar=0; page.height=page.width;\npage.height=756;", [2]),
+        ("#!/*\npage.height=756; // */", [2]),
         ("page.kar=0;\n#!page.width=756; page.height=756;\npage.height=756;", []),
         ("# ignored; page.height=756;\npage.kar=0;\npage.height=756;", []),
     ],
@@ -434,3 +461,32 @@ def test_multiline_page_size_tracking() -> None:
     assert_labtalk_safe("page.kar=0;\npage.width /* width\n*/ =756;\npage.height\n=756;")
     issues = check_labtalk_safety("if (flag)\npage.kar /* lock\n*/ =0;\npage.height\n=756;")
     assert [(issue.rule_id, issue.line) for issue in issues] == [("LT012", 4)]
+
+
+@pytest.mark.parametrize("escaped_quote", ['""', "%(quote)"])
+def test_multiline_quotes_mask_comments_and_statements(escaped_quote: str) -> None:
+    label = (
+        'label "Wildcard examples\r\n'
+        f"#! {escaped_quote} /* ; page.kar=0; page.height=999; }} // {escaped_quote}\r\n"
+        'for a directory";'
+    )
+    assert_labtalk_safe(label)
+    issues = check_labtalk_safety(label + "\r\npage.height /* spans\r\nlines */ =756;")
+    assert [(issue.rule_id, issue.line, issue.snippet) for issue in issues] == [
+        ("LT012", 4, "page.height")
+    ]
+
+
+def test_path_can_end_with_a_backslash_before_the_closing_quote() -> None:
+    issues = check_labtalk_safety('path$ = "C:\\example\\";\npage.height=756;')
+    assert [(issue.rule_id, issue.line) for issue in issues] == [("LT012", 2)]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ['string text$ = <[<a"b\n/* ; page.kar=0;>]>;', "int idx = text.Find('\"');"],
+)
+def test_other_documented_string_delimiters_do_not_hide_page_writes(prefix: str) -> None:
+    assert_labtalk_safe(prefix)
+    issues = check_labtalk_safety(prefix + "\npage.height=756;")
+    assert [(issue.rule_id, issue.line) for issue in issues] == [("LT012", prefix.count("\n") + 2)]

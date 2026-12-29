@@ -59,9 +59,14 @@ _MERGE_GRAPH_SPACE_GRAPHS_RE = re.compile(
     r'\bmerge_graph\b[^\n;]*\bgraphs\s*:=\s*"[^"\n]+\s+[^"\n]+"',
     re.IGNORECASE,
 )
-_PAGE_HEIGHT_SET_RE = re.compile(r"\bpage\.height\s*=", re.IGNORECASE)
-_SIMPLE_PAGE_SIZE_SET_RE = re.compile(
-    r"page\.(?:width|height)\s*=\s*(?:\d+(?:\.\d+)?|[a-z_]\w*)", re.IGNORECASE
+_ASSIGNMENT_OPERATOR = r"[+*/^\-]?=(?!=)"
+_PAGE_HEIGHT_SET_RE = re.compile(rf"\bpage\.height\s*{_ASSIGNMENT_OPERATOR}", re.IGNORECASE)
+_PAGE_SIZE_SET_RE = re.compile(
+    rf"page\.(?:width|height)\s*{_ASSIGNMENT_OPERATOR}\s*(.*)", re.IGNORECASE | re.DOTALL
+)
+_DIMENSION_TOKEN_RE = re.compile(
+    r"\s+|(?P<operand>(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+    r"|[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)|\+\+|--|[()+*/^&|\-]"
 )
 _PAGE_UNLOCK_RE = re.compile(r"page\.kar\s*=\s*0", re.IGNORECASE)
 _PFIT2L_CMD_RE = re.compile(r"(?:^|[;\s])pfit2l\b", re.IGNORECASE)
@@ -358,60 +363,108 @@ def validate_corner_minor_tick(
 # ---------------------------------------------------------------------------
 
 
-def _strip_comments(line: str, in_block: bool) -> tuple[str, bool]:
-    """Remove comments without joining tokens or consuming quoted delimiters."""
-    out: list[str] = []
-    in_quotes = False
-    i = 0
-    while i < len(line):
-        if in_block:
-            end = line.find("*/", i)
-            if end < 0:
+def _scan_labtalk_lines(raw_lines: Sequence[str], *, debug_enabled: bool) -> list[tuple[str, str]]:
+    """Produce comment-free source and masked code with matching physical line numbers."""
+    lines: list[tuple[str, str]] = []
+    in_block = False
+    quote_end = ""
+    for line in raw_lines:
+        source: list[str] = []
+        masked: list[str] = []
+        i = 0
+        while i < len(line):
+            if in_block:
+                end = line.find("*/", i)
+                if end < 0:
+                    break
+                in_block = False
+                i = end + 2
+                continue
+
+            ch = line[i]
+            pair = line[i : i + 2]
+            if quote_end:
+                # A doubled quote stays inside the string. A backslash can end a quoted path.
+                if quote_end == '"' and pair == '""':
+                    source.append(pair)
+                    i += 2
+                elif line.startswith(quote_end, i):
+                    source.append(quote_end)
+                    masked.append('"')
+                    i += len(quote_end)
+                    quote_end = ""
+                else:
+                    source.append(ch)
+                    i += 1
+                continue
+
+            if pair == "//":
                 break
-            in_block = False
-            i = end + 2
-            continue
-        if line[i] == '"':
-            if in_quotes and line.startswith('""', i):
-                out.append('""')
+            if pair == "/*":
+                source.append(" ")
+                masked.append(" ")
+                in_block = True
                 i += 2
                 continue
-            in_quotes = not in_quotes
-        elif not in_quotes and line.startswith("//", i):
-            break
-        elif not in_quotes and line[i] == "#" and not any(part.strip() for part in out):
-            if not line.startswith("#!", i):
-                break
-        elif not in_quotes and line.startswith("/*", i):
-            out.append(" ")
-            in_block = True
-            i += 2
-            continue
-        out.append(line[i])
-        i += 1
-    return "".join(out).strip(), in_block
-
-
-def _mask_quoted_strings(code: str) -> str:
-    """Replace contents of double-quoted literals with empty quotes to avoid false positives."""
-    out: list[str] = []
-    in_quotes = False
-    i = 0
-    while i < len(code):
-        ch = code[i]
-        if ch == '"':
-            if in_quotes and i + 1 < len(code) and code[i + 1] == '"':
+            if ch == "#" and not any(part.strip() for part in source):
+                if pair != "#!" or not debug_enabled:
+                    break
+                source.append(pair)
                 i += 2
                 continue
-            in_quotes = not in_quotes
-            out.append('"')
-        elif not in_quotes:
-            out.append(ch)
-        i += 1
-    return "".join(out)
+            if line.startswith("<[<", i):
+                source.append("<[<")
+                masked.append('"')
+                quote_end = ">]>"
+                i += 3
+                continue
+            if ch == "'" and "".join(masked).rstrip().endswith(("(", ",", "=")):
+                # String function arguments can use single quotes, as in str.Find('"').
+                end = line.find("'", i + 1)
+                if end >= 0:
+                    source.append(line[i : end + 1])
+                    masked.append('""')
+                    i = end + 1
+                    continue
+            if ch == '"':
+                quote_end = '"'
+            masked.append(ch)
+            source.append(ch)
+            i += 1
+        lines.append(("".join(source).strip(), "".join(masked).strip()))
+    return lines
 
 
-def _unsafe_page_height_lines(masked_lines: Sequence[str], debug_lines: set[int]) -> set[int]:
+def _is_dimension_expression(expression: str) -> bool:
+    """Allow numeric operands, property reads, and arithmetic with no calls or writes."""
+    depth = 0
+    needs_operand = True
+    offset = 0
+    while offset < len(expression):
+        match = _DIMENSION_TOKEN_RE.match(expression, offset)
+        if match is None:
+            return False
+        offset = match.end()
+        token = match[0]
+        if token.isspace():
+            continue
+        if needs_operand:
+            if match.lastgroup == "operand":
+                needs_operand = False
+            elif token == "(":
+                depth += 1
+            elif token not in {"+", "-"}:
+                return False
+        elif token == ")" and depth:
+            depth -= 1
+        elif token in {"+", "-", "*", "/", "^", "&", "|"}:
+            needs_operand = True
+        else:
+            return False
+    return depth == 0 and not needs_operand
+
+
+def _unsafe_page_height_lines(lines: Sequence[tuple[str, str]]) -> set[int]:
     """Find height assignments without a proven unlock of the active page."""
     page_unlocked = False
     brace_depth = paren_depth = 0
@@ -419,20 +472,15 @@ def _unsafe_page_height_lines(masked_lines: Sequence[str], debug_lines: set[int]
     lineno = 1
 
     # A statement can span lines, including over a stripped block comment.
-    for fragment in "\n".join(masked_lines).split(";"):
-        statement = fragment.lstrip()
-        first_content = len(fragment) - len(statement)
-        statement = statement.rstrip()
-        if statement and not _SIMPLE_PAGE_SIZE_SET_RE.fullmatch(statement):
+    for fragment in "\n".join(masked for _, masked in lines).split(";"):
+        statement = fragment.strip()
+        if statement:
             if brace_depth == paren_depth == 0 and _PAGE_UNLOCK_RE.fullmatch(statement):
-                first_line = lineno + fragment.count("\n", 0, first_content)
-                last_line = first_line + statement.count("\n")
-                # A debug unlock can preserve an established unlock but cannot establish one.
-                if debug_lines.isdisjoint(range(first_line, last_line + 1)):
-                    page_unlocked = True
-            else:
+                page_unlocked = True
+            elif page_unlocked:
                 # Other commands may change the lock or switch the active page.
-                page_unlocked = False
+                size_set = _PAGE_SIZE_SET_RE.fullmatch(statement)
+                page_unlocked = size_set is not None and _is_dimension_expression(size_set[1])
         if not page_unlocked:
             unsafe_lines.update(
                 lineno + fragment.count("\n", 0, match.start())
@@ -447,27 +495,14 @@ def _unsafe_page_height_lines(masked_lines: Sequence[str], debug_lines: set[int]
 def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     """Inspect a LabTalk script for known Origin 2027 syntax traps and silent-failure pitfalls."""
     issues: list[LabTalkLintIssue] = []
-    in_block_comment = False
-    lines: list[str] = []
-    for raw_line in script.splitlines():
-        code, in_block_comment = _strip_comments(raw_line, in_block_comment)
-        lines.append(code)
-    masked_lines = [_mask_quoted_strings(code) for code in lines]
-
-    # Origin can execute every statement on a #! line when @B is enabled.
-    debug_lines = {i for i, masked in enumerate(masked_lines, 1) if masked.startswith("#!")}
-    unsafe_height_lines = _unsafe_page_height_lines(
-        [masked[2:] if i in debug_lines else masked for i, masked in enumerate(masked_lines, 1)],
-        debug_lines,
-    )
-    if debug_lines:
-        # A skipped debug line can leave an earlier statement unfinished.
-        unsafe_height_lines.update(
-            _unsafe_page_height_lines(
-                ["" if i in debug_lines else masked for i, masked in enumerate(masked_lines, 1)],
-                set(),
-            )
-        )
+    raw_lines = script.splitlines()
+    lines = _scan_labtalk_lines(raw_lines, debug_enabled=True)
+    unsafe_height_lines = {line: lines[line - 1][0] for line in _unsafe_page_height_lines(lines)}
+    if any(code.startswith("#!") for code, _ in lines):
+        # Skipping a debug line can change statement boundaries and lexical state.
+        without_debug = _scan_labtalk_lines(raw_lines, debug_enabled=False)
+        for line in _unsafe_page_height_lines(without_debug):
+            unsafe_height_lines.setdefault(line, without_debug[line - 1][0])
 
     brace_depth = 0
     loop_depths: list[int] = []
@@ -481,8 +516,8 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     label_pos_lines: list[int] = []
     layer_size_lines: list[int] = []
 
-    for lineno, (code, masked) in enumerate(zip(lines, masked_lines, strict=True), start=1):
-        if not code:
+    for lineno, (code, masked) in enumerate(lines, start=1):
+        if not code and lineno not in unsafe_height_lines:
             continue
 
         if _C_ARRAY_INIT_RE.search(masked):
@@ -637,7 +672,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                         "Setting `page.height` with the aspect ratio locked "
                         "silently alters `page.width`."
                     ),
-                    snippet=code,
+                    snippet=unsafe_height_lines[lineno],
                     fix_hint=(
                         "Run `page.kar=0;` before setting width and height, or "
                         "run `pfit2l margin:=tight;`."
@@ -655,6 +690,9 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     fix_hint="Stage the file to Windows Temp and pass a `C:\\...` Windows path.",
                 )
             )
+
+        if not masked:
+            continue
 
         if _PFIT2L_CMD_RE.search(masked):
             pfit2l_lines.append(lineno)
