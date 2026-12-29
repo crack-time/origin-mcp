@@ -83,11 +83,11 @@ class EmbeddedOriginRuntime:
         except Exception:
             active_window = ""
 
-        # Prefer originpro.pe.active_path() / pe.cd() if available; else clean up temp LabTalk var.
+        # Prefer originpro.pe.search() if available; else fall back to pe_path and clean up var.
         pe_obj = getattr(op, "pe", None)
-        if pe_obj is not None and callable(getattr(pe_obj, "active_path", None)):
+        if pe_obj is not None and callable(getattr(pe_obj, "search", None)):
             with contextlib.suppress(Exception):
-                active_folder = str(pe_obj.active_path() or "")
+                active_folder = str(pe_obj.search() or "")
         if not active_folder:
             try:
                 op.lt_exec('string __omcp_pwd$ = ""; pe_path path:=__omcp_pwd$;')
@@ -156,8 +156,14 @@ class EmbeddedOriginRuntime:
             with contextlib.suppress(Exception):
                 old_notes = str(op.get_lt_str("type.notes$") or "")
             if read_only:
-                with contextlib.suppress(Exception):
-                    was_clean = int(op.lt_int("doc.modified")) == 0
+                try:
+                    op.lt_exec("int __omcp_mod = 1; doc -mg __omcp_mod;")
+                    was_clean = int(op.lt_int("__omcp_mod")) == 0
+                except Exception:
+                    was_clean = False
+                finally:
+                    with contextlib.suppress(Exception):
+                        op.lt_exec("del -v __omcp_mod;")
 
             notes_obj = op.new_notes(notes_name)
             if notes_obj is None:

@@ -94,11 +94,10 @@ _PREVIEW_MAX_FILES = 50
 
 
 def _parse_sentinel_records(log_text: str) -> list[list[str]]:
-    """Extract all ``__OMCP__\\x1f...`` structured records from captured LabTalk output."""
+    """Extract all ``__OMCP__<|OMCP|>...`` structured records from captured LabTalk output."""
     records: list[list[str]] = []
     prefix = f"{SENTINEL}{FIELD_SEP}"
     for raw_line in log_text.splitlines():
-        # Strip only spaces/tabs/CR/LF — Python's bare .strip() strips \x1f (Unicode whitespace)!
         line = raw_line.strip(" \t\r\n")
         if not line.startswith(prefix):
             continue
@@ -575,9 +574,8 @@ def origin_edit_worksheet(
     """Safely derive columns, update metadata/designations, and delete full rows across all cols."""
     ordered_deletes = _validate_non_overlapping_ranges(delete_rows)
 
-    fs = "%(__fs$)"
+    fs = FIELD_SEP
     lines: list[str] = [
-        "string __fs$ = char(31)$;",
         *build_activate_window_lines(book_name),
         f"page.active = {sheet_index};",
         "int __rows_before = wks.maxrows;",
@@ -716,8 +714,8 @@ def origin_compose_figure(
     ordered = sorted(layers, key=lambda spec: spec.layer_index)
     max_layer = max(spec.layer_index for spec in ordered)
 
-    fs = "%(__fs$)"
-    lines: list[str] = ["string __fs$ = char(31)$;"]
+    fs = FIELD_SEP
+    lines: list[str] = []
     if folder:
         lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
     lines.append(f"win -t p {safe_template};")
@@ -747,7 +745,7 @@ def origin_compose_figure(
             else:
                 lines.append(
                     f"plotxy iy:=[{plot.book_short_name}]1!({x_letter},{y_letter}) "
-                    f"plot:=200 ogl:=[%(__gn$)]{spec.layer_index}!;"
+                    f"plot:=200 ogl:=[%(__gn$)]{spec.layer_index}! legend:=0;"
                 )
 
     if fit_page:
@@ -942,11 +940,8 @@ def origin_style_layers(
             "origin_style_layers requires at least one LayerStyleSpec.",
         )
 
-    fs = "%(__fs$)"
-    lines: list[str] = [
-        "string __fs$ = char(31)$;",
-        *build_activate_window_lines(graph_name),
-    ]
+    fs = FIELD_SEP
+    lines: list[str] = [*build_activate_window_lines(graph_name)]
     corner_checks: list[CornerTickCheckResult] = []
     warnings: list[str] = []
 
@@ -1113,7 +1108,7 @@ def origin_place_labels(
     for lbl in labels:
         sanitize_labtalk_identifier(lbl.name, field_name="label.name")
 
-    fs = "%(__fs$)"
+    fs = FIELD_SEP
     round_trips = 0
     width_mm: float | None = None
     height_mm: float | None = None
@@ -1150,10 +1145,7 @@ def origin_place_labels(
     layer_geom: dict[int, tuple[float, float, float]] = {}
     if needs_geometry:
         unique_layers = sorted({lbl.layer_index for lbl in labels if lbl.dy_mm is not None})
-        geom_lines = [
-            "string __fs$ = char(31)$;",
-            *build_activate_window_lines(graph_name),
-        ]
+        geom_lines = [*build_activate_window_lines(graph_name)]
         for li in unique_layers:
             geom_lines.append(f"layer -s {li};")
             geom_lines.append("layer.unit = 4;")
@@ -1205,10 +1197,9 @@ def origin_place_labels(
                 raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
         resolved_targets.append((lbl, lbl.x, target_y))
 
-    # Stage 2: Dedicated round-trip with safe 2-step creation (`label -s -n <name>;` + `.text$`)
+    # Stage 2: Dedicated round-trip with safe 2-step creation (`label -s -n <name> _;` + `.text$`)
     # and NO pfit2l afterwards, followed immediately by Stage 3 coordinate readback.
     place_lines: list[str] = [
-        "string __fs$ = char(31)$;",
         *build_activate_window_lines(graph_name),
         f'type "{SENTINEL}{fs}PLACE_PAGE{fs}%(page.name$)";',
     ]
@@ -1216,7 +1207,7 @@ def origin_place_labels(
         place_lines.append(f"layer -s {lbl.layer_index};")
         place_lines.append(f"if (exist({lbl.name}, 16) == 16) {{ label -r {lbl.name}; }}")
         text_esc = escape_labtalk_string(lbl.text)
-        place_lines.append(f"label -s -n {lbl.name};")
+        place_lines.append(f"label -s -n {lbl.name} _;")
         place_lines.append(f'{lbl.name}.text$ = "{text_esc}";')
         place_lines.append(
             f"{lbl.name}.attach = {lbl.attach}; "
@@ -1348,8 +1339,8 @@ def origin_merge_graphs(
         raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
 
     keep_flag = 1 if keep_sources else 0
-    fs = "%(__fs$)"
-    lines: list[str] = ["string __fs$ = char(31)$;"]
+    fs = FIELD_SEP
+    lines: list[str] = []
     if folder:
         lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
     lines.append(
@@ -1510,10 +1501,9 @@ def origin_export_figure(
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Read physical page width first so PNG export hits exact physical DPI pixel dimensions.
-    fs = "%(__fs$)"
+    fs = FIELD_SEP
     dim_script = (
-        "string __fs$ = char(31)$;\n"
-        + "\n".join(build_activate_window_lines(graph_name))
+        "\n".join(build_activate_window_lines(graph_name))
         + "\n"
         + f'type "{SENTINEL}{fs}EXPORT{fs}%(page.name$){fs}$(page.width){fs}'
         + f'$(page.height){fs}$(page.unit)";\n'

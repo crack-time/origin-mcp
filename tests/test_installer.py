@@ -54,7 +54,11 @@ def test_install_bridge_apps_fresh_opxlist_bom_handshake_and_replace(tmp_path: P
     assert read_png_dimensions(res.start_app_dir / "AppIcon.png") == (32, 32)
     assert read_png_dimensions(res.stop_app_dir / "AppIcon.png") == (32, 32)
 
-    # Verify OPXList.xml schema & double-null-terminated base64 FileNameList
+    # Verify OPXList.xml uses pure CRLF newlines (N5c), schema, and double-null base64 FileNameList
+    raw_opx_bytes = res.opx_list_path.read_bytes()
+    assert b"\r\n" in raw_opx_bytes
+    assert b"\n" not in raw_opx_bytes.replace(b"\r\n", b"")
+
     tree = ET.parse(res.opx_list_path)
     pkgs = {p.attrib["Label"]: p for p in tree.getroot().findall("Package")}
     assert set(pkgs) == {START_APP_NAME, STOP_APP_NAME}

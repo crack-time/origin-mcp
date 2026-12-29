@@ -217,8 +217,8 @@ def test_stop_bridge_clears_active_singleton_before_deferred_teardown(tmp_path: 
         stop_bridge()
 
 
-def test_embedded_origin_runtime_show_false_none_check_pwd_cleanup_and_clean_doc() -> None:
-    """C8 + H8 regression: Notes.show=False, new_notes()->None error, pwd cleanup, doc -s."""
+def test_embedded_origin_runtime_dirty_check_pe_search_and_clean_doc() -> None:
+    """C8 + H8 + N1 + N5a: doc -mg __omcp_mod dirty guard, pe.search(), Notes.show=False."""
 
     class _FakeNotes:
         def __init__(self, name: str) -> None:
@@ -230,21 +230,32 @@ def test_embedded_origin_runtime_show_false_none_check_pwd_cleanup_and_clean_doc
         def destroy(self) -> None:
             self.destroyed = True
 
+    class _FakePE:
+        def __init__(self, folder: str) -> None:
+            self._folder = folder
+
+        def search(self) -> str:
+            return self._folder
+
     class _FakeOriginPro:
         def __init__(self) -> None:
             self.commands: list[str] = []
             self.notes_created: list[_FakeNotes] = []
             self.fail_on_user_script = False
             self.return_none_notes = False
+            self.project_is_dirty = False
+            self.pe: _FakePE | None = _FakePE("/ResultsPE")
+            self._vars: dict[str, int] = {}
 
         def lt_float(self, expr: str) -> float:
             return 10.40 if expr == "@V" else 0.0
 
         def lt_int(self, expr: str) -> int:
+            assert expr != "doc.modified", "N1 regression: doc.modified does not exist in Origin!"
             if expr == "type.redirection":
                 return 1
-            if expr == "doc.modified":
-                return 0
+            if expr == "__omcp_mod":
+                return self._vars.get("__omcp_mod", 1)
             return 0
 
         def get_lt_str(self, name: str) -> str:
@@ -253,7 +264,7 @@ def test_embedded_origin_runtime_show_false_none_check_pwd_cleanup_and_clean_doc
                 "%X": r"C:\proj\\",
                 "%G": "demo",
                 "type.notes$": "OldNote",
-                "__omcp_pwd": "/Results",
+                "__omcp_pwd": "/ResultsFallback",
             }.get(name, "")
 
         def get_show(self) -> bool:
@@ -268,6 +279,10 @@ def test_embedded_origin_runtime_show_false_none_check_pwd_cleanup_and_clean_doc
 
         def lt_exec(self, script: str) -> bool:
             self.commands.append(script)
+            if "doc -mg __omcp_mod;" in script:
+                self._vars["__omcp_mod"] = 1 if self.project_is_dirty else 0
+            if "del -v __omcp_mod;" in script:
+                self._vars.pop("__omcp_mod", None)
             if "BOOM_SCRIPT" in script and self.fail_on_user_script:
                 raise RuntimeError("Origin LabTalk exception")
             if 'type "captured_line";' in script and self.notes_created:
@@ -277,23 +292,39 @@ def test_embedded_origin_runtime_show_false_none_check_pwd_cleanup_and_clean_doc
     fake_op = _FakeOriginPro()
     rt = EmbeddedOriginRuntime(op_module=fake_op)
 
+    # N5a: Uses op.pe.search() directly when available
     st = rt.get_status()
     assert st["origin_version"] == "10.40"
     assert st["active_window"] == "Graph7"
-    assert st["active_folder"] == "/Results"
+    assert st["active_folder"] == "/ResultsPE"
+
+    # Fallback path cleans up __omcp_pwd$ when op.pe is absent
+    fake_op.pe = None
+    st_fb = rt.get_status()
+    assert st_fb["active_folder"] == "/ResultsFallback"
     assert any("del -vs __omcp_pwd$;" in c for c in fake_op.commands)
 
+    # N1a: Clean project (__omcp_mod == 0) restores doc -s; and deletes __omcp_mod
+    fake_op.project_is_dirty = False
     res = rt.run_labtalk('type "captured_line";', capture_log=True, read_only=True)
     assert res["ok"] is True
     assert res["log"] == "captured_line\n"
     assert fake_op.notes_created[-1].show is False
     assert fake_op.notes_created[-1].destroyed is True
-    # C8: No literal-quoted `win -a "Graph7"`! Uses string variable substitution.
     assert not any('win -a "' in c for c in fake_op.commands)
     assert any("win -a %(__omcp_prev$);" in c for c in fake_op.commands)
-    # H8: Never emits invalid `win -h 1 <name>`; restores clean doc state on read_only=True.
     assert not any("win -h 1 OMCPlog" in c for c in fake_op.commands)
+    assert "int __omcp_mod = 1; doc -mg __omcp_mod;" in fake_op.commands
+    assert "del -v __omcp_mod;" in fake_op.commands
     assert "doc -s;" in fake_op.commands
+
+    # N1b: Dirty project (__omcp_mod == 1) MUST NEVER call doc -s; (preserves unsaved edits!)
+    fake_op.commands.clear()
+    fake_op.project_is_dirty = True
+    rt.run_labtalk('type "captured_line";', capture_log=True, read_only=True)
+    assert "int __omcp_mod = 1; doc -mg __omcp_mod;" in fake_op.commands
+    assert "del -v __omcp_mod;" in fake_op.commands
+    assert "doc -s;" not in fake_op.commands
 
     # H8: If op.new_notes() returns None, raise explicitly instead of silently dropping logs.
     fake_op.return_none_notes = True

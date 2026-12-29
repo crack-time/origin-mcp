@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 SENTINEL = "__OMCP__"
-FIELD_SEP = "\x1f"  # ASCII Unit Separator (emitted via LabTalk `char(31)$`)
+FIELD_SEP = "<|OMCP|>"  # Printable ASCII delimiter immune to `|` and Win32 control-char stripping
 
 TickDirection = Literal["none", "in", "out", "both"]
 
@@ -443,7 +443,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     message="Combining `label -a` and `-n` on one line renders literal `-n name`.",
                     snippet=code,
                     fix_hint=(
-                        'Create with `label -s -n <name>; <name>.text$ = "...";` first, then '
+                        'Create with `label -s -n <name> _; <name>.text$ = "...";` first, then '
                         "set `<name>.attach = 2; <name>.x = ...; <name>.y = ...;`."
                     ),
                 )
@@ -719,9 +719,8 @@ def build_activate_window_lines(window_name: str, *, var_name: str = "__omcp_win
 
 def build_list_project_script() -> str:
     """Build LabTalk script listing all graphs and workbooks with exact PE paths."""
-    fs = "%(__fs$)"
+    fs = FIELD_SEP
     return (
-        "string __fs$ = char(31)$;\n"
         "doc -e P {\n"
         "    string __s$ = page.name$;\n"
         "    string __ln$ = page.longname$;\n"
@@ -743,10 +742,9 @@ def build_list_project_script() -> str:
 
 def build_inspect_graph_script(graph_name: str) -> str:
     """Build LabTalk script for deep readback of a graph's layers, datasets, and text labels."""
-    fs = "%(__fs$)"
+    fs = FIELD_SEP
     act = "\n".join(build_activate_window_lines(graph_name))
     return (
-        "string __fs$ = char(31)$;\n"
         f"{act}\n"
         "string __gn$ = page.name$;\n"
         "string __gln$ = page.longname$;\n"
@@ -782,7 +780,7 @@ def build_inspect_graph_script(graph_name: str) -> str:
         f'$(xof(%C)[__npts]){fs}$(%C[__npts])";\n'
         "    }\n"
         "    doc -e G {\n"
-        "        if (%B.type == 2) {\n"
+        "        if (%B.type == 2 || %B.type == 3) {\n"
         '            string __lbn$ = "%B";\n'
         f'            type "{SENTINEL}{fs}LABEL{fs}$(__li){fs}%(__lbn$){fs}$(%B.x){fs}$(%B.y){fs}'
         f'$(%B.fsize){fs}$(%B.rotate){fs}$(%B.attach)";\n'
@@ -801,8 +799,8 @@ def build_import_table_script(
     sparklines: bool = False,
 ) -> str:
     """Build clean ``impASC`` import script that captures real ``page.name$`` and samples rows."""
-    fs = "%(__fs$)"
-    lines: list[str] = ["string __fs$ = char(31)$;"]
+    fs = FIELD_SEP
+    lines: list[str] = []
     if folder:
         lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
     safe_book = escape_labtalk_string(book_name)
@@ -849,10 +847,9 @@ def build_pfit2l_script(
     margin: Literal["tight", "border"] = "tight",
 ) -> str:
     """Build Stage-1 ``pfit2l`` script meant to run in its own isolated bridge round-trip."""
-    fs = "%(__fs$)"
+    fs = FIELD_SEP
     act = "\n".join(build_activate_window_lines(graph_name))
     return (
-        "string __fs$ = char(31)$;\n"
         f"{act}\n"
         f"pfit2l margin:={margin};\n"
         f'type "{SENTINEL}{fs}PFIT2L{fs}%(page.name$){fs}$(page.width){fs}'
@@ -870,7 +867,7 @@ def build_export_graph_script(
     dpi: int | None = None,
 ) -> str:
     """Build silent, overwrite-safe ``expGraph`` export script."""
-    fs = "%(__fs$)"
+    fs = FIELD_SEP
     act = "\n".join(build_activate_window_lines(graph_name))
     dir_clean = windows_dir.rstrip("\\") if len(windows_dir) > 3 else windows_dir
     dir_esc = escape_labtalk_string(dir_clean)
@@ -890,7 +887,6 @@ def build_export_graph_script(
 
     cmd = " ".join(parts) + ";"
     return (
-        "string __fs$ = char(31)$;\n"
         f"{act}\n"
         f"{cmd}\n"
         f'type "{SENTINEL}{fs}EXPORT{fs}%(page.name$){fs}$(page.width){fs}'

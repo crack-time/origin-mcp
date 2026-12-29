@@ -48,6 +48,11 @@ class StrictMockOriginRuntime:
         ("count(%C, 1) ignores missing values", re.compile(r"\bcount\(%C,\s*1\)")),
         ("pfit2l margin:=page is invalid", re.compile(r"\bpfit2l\b[^\n;]*\bmargin:=page\b")),
         ("1-arg exist(name) without , 16", re.compile(r"\bexist\(\s*[A-Za-z_]\w*\s*\)")),
+        (
+            "empty label -s -n <name>; fails in Origin",
+            re.compile(r"\blabel\s+-s\s+-n\s+[A-Za-z_]\w*\s*;"),
+        ),
+        ("fragile char(31)$ non-printable separator", re.compile(r"char\s*\(\s*31\s*\)")),
     )
 
     def __init__(self) -> None:
@@ -133,7 +138,16 @@ class StrictMockOriginRuntime:
                         "x_pt": 7.5,
                         "y_pt": 7.5,
                         "plots": [("FeDOS1_A", "FeDOS1_B")],
-                        "labels": {},
+                        "labels": {
+                            "legend": {
+                                "type": 3,
+                                "attach": 2,
+                                "fsize": 7.5,
+                                "rotate": 0.0,
+                                "x": 2.8,
+                                "y": 4.0,
+                            }
+                        },
                     },
                     2: {
                         "left": 60.0,
@@ -227,7 +241,7 @@ class StrictMockOriginRuntime:
             # If target does not exist in Origin, active_window stays unchanged.
 
         # 1. Project listing
-        if f"{SENTINEL}%(__fs$)GRAPH" in script:
+        if f"{SENTINEL}{_FS}GRAPH" in script:
             for gname, g in self.graphs.items():
                 wu = mm_to_page_units(g["width_mm"], 3)
                 hu = mm_to_page_units(g["height_mm"], 3)
@@ -362,7 +376,7 @@ class StrictMockOriginRuntime:
                 )
 
         # 3. Edit worksheet
-        if f"{SENTINEL}%(__fs$)WKS" in script:
+        if f"{SENTINEL}{_FS}WKS" in script:
             book = self.workbooks[self.active_window]
             rows_before = book["rows"]
             added = script.count("wks.addcol();")
@@ -420,7 +434,7 @@ class StrictMockOriginRuntime:
                 )
 
         # 4. Compose figure
-        if f"{SENTINEL}%(__fs$)COMPOSED" in script:
+        if f"{SENTINEL}{_FS}COMPOSED" in script:
             self.graph_counter += 1
             gname = f"Graph{self.graph_counter}"
             self.active_window = gname
@@ -563,7 +577,7 @@ class StrictMockOriginRuntime:
                         )
 
         # 5. Inspect graph
-        if f"{SENTINEL}%(__fs$)PAGE" in script:
+        if f"{SENTINEL}{_FS}PAGE" in script:
             g = self.graphs[self.active_window]
             wu = mm_to_page_units(g["width_mm"], 3)
             hu = mm_to_page_units(g["height_mm"], 3)
@@ -635,7 +649,11 @@ class StrictMockOriginRuntime:
                             ]
                         )
                     )
+                allow_legend = "%B.type == 3" in script
                 for lname, lobj in ldata["labels"].items():
+                    obj_type = int(lobj.get("type", 2))
+                    if obj_type == 3 and not allow_legend:
+                        continue
                     logs.append(
                         _FS.join(
                             [
@@ -653,11 +671,11 @@ class StrictMockOriginRuntime:
                     )
 
         # 6. Style layers completion sentinel
-        if f"{SENTINEL}%(__fs$)STYLED" in script:
+        if f"{SENTINEL}{_FS}STYLED" in script:
             logs.append(_FS.join([SENTINEL, "STYLED", self.active_window]))
 
         # 7. pfit2l stage 1
-        if f"{SENTINEL}%(__fs$)PFIT2L" in script:
+        if f"{SENTINEL}{_FS}PFIT2L" in script:
             g = self.graphs[self.active_window]
             wu = mm_to_page_units(g["width_mm"], 3)
             hu = mm_to_page_units(g["height_mm"], 3)
@@ -666,9 +684,10 @@ class StrictMockOriginRuntime:
             )
 
         # 8. Layer geometry readback for dy_mm
-        if f"{SENTINEL}%(__fs$)LGEOM" in script:
+        if f"{SENTINEL}{_FS}LGEOM" in script:
             g = self.graphs[self.active_window]
-            for m in re.finditer(r"LGEOM%\(__fs\$\)(\d+)%\(__fs\$\)", script):
+            fs_esc = re.escape(_FS)
+            for m in re.finditer(rf"LGEOM{fs_esc}(\d+){fs_esc}", script):
                 li = int(m.group(1))
                 ld = g["layers"][li]
                 logs.append(
@@ -685,9 +704,9 @@ class StrictMockOriginRuntime:
                 )
 
         # 9. Place labels & readback
-        if f"{SENTINEL}%(__fs$)PLACE_PAGE" in script:
+        if f"{SENTINEL}{_FS}PLACE_PAGE" in script:
             logs.append(_FS.join([SENTINEL, "PLACE_PAGE", self.active_window]))
-        if f"{SENTINEL}%(__fs$)LBLREAD" in script:
+        if f"{SENTINEL}{_FS}LBLREAD" in script:
             g = self.graphs[self.active_window]
             curr_layer = 1
             for line in script.splitlines():
@@ -702,15 +721,15 @@ class StrictMockOriginRuntime:
                     lname = lm.group(1)
                     drift = self.inject_label_drift_x if curr_layer >= 2 else 0.0
                     g["layers"][curr_layer]["labels"][lname] = {
+                        "type": 2,
                         "attach": int(lm.group(2)),
                         "fsize": float(lm.group(3)),
                         "rotate": float(lm.group(4)),
                         "x": float(lm.group(5)) + drift,
                         "y": float(lm.group(6)),
                     }
-            for m in re.finditer(
-                r"LBLREAD%\(__fs\$\)(\d+)%\(__fs\$\)([A-Za-z_]\w*)%\(__fs\$\)", script
-            ):
+            fs_esc = re.escape(_FS)
+            for m in re.finditer(rf"LBLREAD{fs_esc}(\d+){fs_esc}([A-Za-z_]\w*){fs_esc}", script):
                 li = int(m.group(1))
                 lname = m.group(2)
                 lobj = g["layers"][li]["labels"][lname]
@@ -719,7 +738,7 @@ class StrictMockOriginRuntime:
                 )
 
         # 10. Merge graphs
-        if f"{SENTINEL}%(__fs$)MERGED" in script:
+        if f"{SENTINEL}{_FS}MERGED" in script:
             self.graph_counter += 1
             gname = f"Graph{self.graph_counter}"
             ln_match = re.search(r'page\.longname\$\s*=\s*"([^"]+)"', script)
@@ -774,7 +793,7 @@ class StrictMockOriginRuntime:
             else:
                 out_file.write_bytes(b"%PDF-1.4\n%%EOF\n")
 
-        if f"{SENTINEL}%(__fs$)EXPORT" in script:
+        if f"{SENTINEL}{_FS}EXPORT" in script:
             g = self.graphs[self.active_window]
             wu = mm_to_page_units(g["width_mm"], 3)
             hu = mm_to_page_units(g["height_mm"], 3)
@@ -916,10 +935,11 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     assert listing.graphs[0].long_name == "SeedGraph | Summary"
     assert listing.workbooks[0].long_name == "Fe DOS | 0V vs 1V"
 
-    # 3. origin_inspect_graph (uses doc -e G, %A = xof(%C), %C.GetSize() — C5, C7)
+    # 3. origin_inspect_graph (uses doc -e G type 2||3 for text+legend, %A = xof(%C), GetSize)
     insp = impl.origin_inspect_graph(client, graph_name="Graph1")
     assert insp.nlayers == 2
     assert insp.datasets[0].y_dataset == "FeDOS1_B"
+    assert any(lbl.name == "legend" for lbl in insp.labels)
 
     # 4. origin_import_table with pure Chinese filename (H3) and `|` in header (H10)
     csv_path = tmp_path / "电输运.csv"
@@ -1014,7 +1034,10 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     )
     assert composed.nlayers == 2
     assert composed.verified_bindings[1].x_col == "D"
-    assert "plotxy iy:=[FeDOS1]1!(D,C) plot:=200" in runtime.executed_scripts[-1]
+    assert (
+        "plotxy iy:=[FeDOS1]1!(D,C) plot:=200 ogl:=[%(__gn$)]2! legend:=0;"
+        in runtime.executed_scripts[-1]
+    )
 
     # 7. origin_style_layers (H2: no layer.x2.show, checks STYLED sentinel)
     styled = impl.origin_style_layers(
@@ -1062,11 +1085,12 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     new_scripts = runtime.executed_scripts[scripts_before:]
     assert "pfit2l margin:=tight;" in new_scripts[0]
     assert "label -s" not in new_scripts[0]
+    assert "label -s -n xT1 _;" in new_scripts[-1]
     assert 'xT1.text$ = "BCC Fe; -5 eV // run pfit2l later";' in new_scripts[-1]
 
-    # Verify origin_inspect_graph reads back placed labels via doc -e G (C5)
+    # Verify origin_inspect_graph reads back both text labels (type 2) AND legend (type 3) (N3)
     insp2 = impl.origin_inspect_graph(client, graph_name="Graph1")
-    assert {lbl.name for lbl in insp2.labels} == {"xT1", "xT2"}
+    assert {"legend", "xT1", "xT2"}.issubset({lbl.name for lbl in insp2.labels})
 
     # 9. origin_merge_graphs
     merged = impl.origin_merge_graphs(

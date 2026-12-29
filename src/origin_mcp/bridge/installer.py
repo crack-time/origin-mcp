@@ -356,7 +356,8 @@ def _upsert_opx_list_xml(
     )
 
     ET.indent(tree, space="\t")
-    xml_bytes = b'<?xml version="1.0"?>\r\n' + ET.tostring(root, encoding="utf-8") + b"\r\n"
+    body = ET.tostring(root, encoding="unicode").replace("\r\n", "\n").replace("\n", "\r\n")
+    xml_bytes = f'<?xml version="1.0"?>\r\n{body}\r\n'.encode()
 
     fd, tmp_name = tempfile.mkstemp(prefix=".OPXList-", suffix=".tmp", dir=str(apps_dir))
     tmp_path = Path(tmp_name)
