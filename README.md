@@ -12,7 +12,7 @@ Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and 
 
 Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin one-to-one wrappers routinely hits silent scientific-plotting failure modes:
 
-- **Cross-platform paths & non-ASCII filenames**: Passing WSL POSIX paths (`/home/<user>/...`) or Chinese filenames (`E:\数据\电输运.csv`) directly to `impASC` / `expGraph` silently fails or corrupts paths.
+- **Cross-platform paths & non-ASCII filenames**: Passing WSL POSIX paths (`/home/<user>/...`) or Chinese filenames (`E:\中文\中文.csv`) directly to `impASC` / `expGraph` silently fails or corrupts paths.
 - **Silent data corruption**: `impCSV` dumps header text into data row 1; single-column `wdelrows` desynchronizes X and Y columns; plotting without binding readback can silently attach a stale dataset.
 - **Multi-layer scaling & label drift**: Running `pfit2l` in the same script round-trip as `label` placement or combining `-a` and `-n` options causes labels to drift across panels with different Y spans.
 - **Indistinguishable UI freezes**: Modal dialogs inside Origin block the COM/UI thread indefinitely, making a paused dialog look like a dead socket.
