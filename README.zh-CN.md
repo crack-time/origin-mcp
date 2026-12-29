@@ -33,13 +33,15 @@
   - labtalk.py       : 单位/颜色转换器 + 15 条语法守卫规则
   - bridge_client.py : TCP 客户端 + 心跳式 UI 阻塞检测
 =====================================================================
-                                 | TCP 127.0.0.1:47631（遇 WinError 10013 自动回退临时端口）
-                                 | 256 位 Bearer 令牌（`bridge.json` 握手）
+                                 | TCP 127.0.0.1:47631（通过 SO_EXCLUSIVEADDRUSE 按 PID 回退临时端口）
+                                 | + 256 位 Bearer 令牌
+                                 | 按 PID 注册表：%TEMP%\origin-mcp\instances\bridge-<pid>.json
                                  v
 =====================================================================
-  Windows Origin 2026/2027 内置 Python（标准库 + originpro）
-  单开关 Origin 应用："Origin MCP Bridge"
-  - 状态提示       : 主窗口标题 `[MCP Bridge: ON]` + 系统托盘图标
+  Windows Origin 2026/2027 内置 Python（支持 1+ 个并行实例）
+  单开关 Origin 应用："Origin MCP Bridge"（按窗口 PID 隔离）
+  - 状态提示       : Origin 归属的浮动 `MCP ON` 状态胶囊
+                     （右键查看项目、PID、端口及停止）
   - IO 线程        : 帧编解码、常量时间鉴权、即时响应 `heartbeat`（不受 Origin UI 阻塞）
   - UI 线程消息泵  : Win32 HWND_MESSAGE + 50 ms SetTimer 看门狗 +
                      IsWindowEnabled 模态弹窗守卫 + 串行化 `originpro` 调用
@@ -50,7 +52,8 @@
 ### 核心可靠性保障
 
 - **Windows 桥接器零第三方依赖**：`src/origin_mcp/bridge/` 完全基于 Origin 内置 Python 标准库与自带的 `originpro` 模块运行，无需在 Origin 内部执行任何 `pip install`。
-- **单开关 Origin 应用体验**：Origin 应用库（Apps Gallery）中的单个 `Origin MCP Bridge` 图标即可一键切换桥接器启停；开启后会在 Origin 主窗口标题栏显示 `[MCP Bridge: ON]` 并驻留 Windows 系统托盘图标，启动过程无 `print()` 输出（不会弹出 Script Window），若默认端口 `47631` 被 Hyper-V/WinNAT 保留（`WinError 10013`），则自动回退到临时回环端口。
+- **真正的多项目（多 Origin 实例）安全支持**：多个 Origin 窗口可通过按 PID 隔离的注册表文件（`%TEMP%\origin-mcp\instances\bridge-<pid>.json`）和 `SO_EXCLUSIVEADDRUSE` 端口回退同时运行 `Origin MCP Bridge`；Origin 窗口直接关闭时会自动进行并发安全的过期文件清理，启停切换严格按 PID 隔离，并提供歧义目标安全守卫（`AMBIGUOUS_ORIGIN_TARGET`），防止 AI 智能体误改错误的 `.opju` 项目。全部 12 个工具均接受可选参数 `target`（`project_name`、完整路径、`pid:<N>` 或 `port:<N>`），可通过 `origin_status(target="...", select=True)` 设置会话粘性默认目标（目标 Origin 关闭后绝不静默回退到其他窗口）。
+- **单开关 Origin 应用体验**：Origin 应用库（Apps Gallery）中的单个 `Origin MCP Bridge` 图标仅切换当前 Origin 窗口的桥接器启停；开启后显示 Origin 归属的可拖动 `MCP ON` 浮动状态胶囊（右键可查看实时项目名称、PID、端口、活跃连接数，并支持点击 **停止当前窗口 Bridge**），启动过程无 `print()` 输出（不会弹出 Script Window），若默认端口 `47631` 被占用或被 Hyper-V/WinNAT 保留（`WinError 10013`），则自动回退到临时回环端口。
 - **即时模态弹窗检测（`ORIGIN_UI_BLOCKED`）**：IO 线程可立即响应 `heartbeat` 心跳，同时 UI 消息泵持续监控 `IsWindowEnabled(main_hwnd)` 与 `GetWindow(main_hwnd, GW_ENABLEDPOPUP)`。一旦 UI RPC 超时，客户端会探测 `heartbeat`，并返回包含弹窗标题与恢复建议的 `ORIGIN_UI_BLOCKED` 错误，而非含糊的超时报错。
 - **零漂移多图层标签定位**：`origin_place_labels` 将 `pfit2l margin:=tight` 隔离在独立的桥接往返中执行，随后在下一轮往返中通过两步式 `label -s -n <name> <text>;` 创建标签（避免 `-a`/`-n` 选项冲突），跨不同 Y 轴量程子图统一换算物理偏移 `dy_mm`，并回读每个标签的 `.x`/`.y` 坐标，检测到偏移即抛出 `LABEL_DRIFT_DETECTED`。
 - **强制数据绑定回读校验**：`origin_compose_figure` 锁定 `layer.unit = 4`（毫米）与 `layer.fixed = 1`，按精确的 `<BookShortName>_<Col>` 绘图，并回读 `xof(%C)` 与 `%C`（首/中/尾采样点）；若绑定了过期数据集则抛出 `DATA_BINDING_MISMATCH`。
@@ -63,7 +66,7 @@
 
 | # | 工具 | 用途 |
 | --- | --- | --- |
-| 1 | `origin_status` | 检查桥接连通性、Origin 版本、当前 `.opju`/活动窗口、UI 线程健康状态，或通过 `stop_bridge=True` 优雅停止桥接器 |
+| 1 | `origin_status` | 发现全部在线 Origin 实例（`instances`）、设置会话默认目标（`select=True`）、清除选择、检查 UI 健康状态，或通过 `stop_bridge=True` 优雅停止指定桥接器（在线实例 ≥2 时需显式指定 `target` 或 `target="all"`） |
 | 2 | `origin_list_project` | 通过 `doc -e P`/`W` + `pe_path` 以结构化 JSON 列出项目内全部图形与工作簿及其物理毫米（mm）尺寸 |
 | 3 | `origin_inspect_graph` | 深度回读图层信息（mm 几何尺寸、`fixed` 状态、坐标轴/刻度）、已绘制数据集（首/中/尾采样点）及标签 |
 | 4 | `origin_import_table` | 自动暂存 CSV/TXT/DAT 至 Windows 临时目录 -> `pe_cd` -> `newbook` -> `impASC`（`options.Sparklines:=0`）-> 回读校验 -> 清理临时文件 |
@@ -75,6 +78,8 @@
 | 10 | `origin_render_preview` | 激活目标图形，导出 PNG 预览到本地路径（Windows 默认 `%TEMP%\origin-mcp-previews`），返回物理 mm/cm 及 PNG 像素尺寸用于视觉质量检查 |
 | 11 | `origin_export_figure` | 按指定 DPI 导出论文发表级 PNG（默认仅导出 PNG，支持显式指定 PDF）并校验输出尺寸 |
 | 12 | `origin_run_labtalk` | 底层逃生通道，支持内存 `%Z`（`type.redirection = 2048`）日志捕获、15 条预检静态语法守卫（默认 `allow_unsafe=False`）及 UI 阻塞检测 |
+
+*（全部 12 个工具均接受可选参数 `target`——支持项目文件名/主干名、完整 Windows 或 WSL 路径、`pid:<N>` 或 `port:<N>`；当仅连接了一个 Origin 实例，或已通过 `origin_status(target="...", select=True)` 固定会话默认目标时，可省略该参数。）*
 
 ---
 
@@ -106,7 +111,7 @@ uv sync --dev
 
 ### 2. 安装 Windows Origin 内置桥接应用
 
-在 **Windows PowerShell**（自动检测 `%LOCALAPPDATA%\OriginLab\Apps`）或 **WSL**（自动检测 `/mnt/c/Users/<user>/AppData/Local/OriginLab/Apps`）中运行以下命令。该命令会生成 `Origin MCP Bridge` 单开关应用、64x64 RGBA 图标及托盘 `.ico`，在 `OPXList.xml` 中完成注册，并在传入 `--replace` 时自动清理旧版双应用安装：
+在 **Windows PowerShell**（自动检测 `%LOCALAPPDATA%\OriginLab\Apps`）或 **WSL**（自动检测 `/mnt/c/Users/<user>/AppData/Local/OriginLab/Apps`）中运行以下命令。该命令会生成 `Origin MCP Bridge` 单开关应用与 64x64 RGBA 图标，在 `OPXList.xml` 中完成注册，并在传入 `--replace` 时自动清理旧版双应用安装：
 
 ```bash
 origin-mcp install-bridge --replace
@@ -117,10 +122,10 @@ origin-mcp install-bridge --replace
 ### 3. 在 Origin 2026/2027 中启停桥接器
 
 1. 重启 Origin（或刷新应用库 Apps Gallery），即可看到 **Origin MCP Bridge**。
-2. 点击应用库中的 **Origin MCP Bridge** 即可切换为 **开启（ON）**：
-   - Origin 主窗口标题栏会追加显示 `[MCP Bridge: ON]`。
-   - Windows 系统托盘会出现状态图标并显示当前监听的回环端口。
-3. 再次点击 **Origin MCP Bridge**（或运行 `origin-mcp status --stop`）即可在关闭 Origin 前优雅切换为 **关闭（OFF）**。
+2. 点击应用库中的 **Origin MCP Bridge** 即可切换当前 Origin 窗口为 **开启（ON）**（可在任意多个 Origin 窗口中重复操作）：
+   - 原生确认弹窗会报告当前项目名称、PID 与活跃回环端口。
+   - 该 Origin 窗口右上角标题栏附近会出现归属于该窗口、可拖动的 **`MCP ON`** 浮动状态胶囊（右键可查看实时项目/PID/端口，或点击 **停止当前窗口 Bridge**）。
+3. 再次点击 **Origin MCP Bridge**、右键 **`MCP ON`** 胶囊并点击 **停止当前窗口 Bridge**、直接关闭该 Origin 窗口，或运行 `origin-mcp status --stop [--target <selector|all>]`，均可优雅停止桥接器。
 
 ### 4. 配置 MCP 客户端
 
@@ -183,21 +188,23 @@ origin-mcp install-bridge --replace
 ## 诊断与实时验证
 
 ```bash
-# 检查运行模式（win-to-win / wsl-to-win）、路径检测、Apps 目录、握手文件及桥接器实时健康状态
+# 检查运行模式（win-to-win / wsl-to-win）、路径检测、Apps 目录、按 PID 注册表及全部在线桥接器状态
 origin-mcp doctor
 
-# 查询实时 Origin 版本、活动窗口及 UI 线程状态
+# 列出全部在线 Origin 实例（或通过 --target 检查指定实例）
 origin-mcp status
+origin-mcp status --target "电输运.opju"
 
-# 远程优雅停止 Origin 桥接器
-origin-mcp status --stop
+# 远程优雅停止指定 Origin 桥接器（或全部已连接实例）
+origin-mcp status --stop --target "pid:12345"
+origin-mcp status --stop --target all
 ```
 
 ### 环境变量（可选覆盖项）
 
 | 变量名 | 用途 |
 | --- | --- |
-| `ORIGIN_MCP_BRIDGE_HANDSHAKE` | 显式指定 `bridge.json` 握手文件路径 |
+| `ORIGIN_MCP_BRIDGE_HANDSHAKE` | 将桥接器与客户端均固定到单一显式握手 JSON 文件路径（禁用多实例注册表扫描） |
 | `ORIGIN_MCP_BRIDGE_PORT` | 首选 Windows 回环监听端口（默认：`47631`） |
 | `ORIGIN_MCP_TEMP_DIR` | 用于暂存文件与默认握手文件的 Windows 临时目录（若 Windows 用户名包含非 ASCII 字符如 `C:\Users\张三` 且未开启 8.3 短路径，可设为例如 `C:\OriginMCPTemp`，可通过 `origin-mcp doctor` 的 `windows_temp_ascii_safe` 项验证） |
 | `ORIGIN_MCP_PREVIEW_DIR` | `origin_render_preview` 默认 PNG 预览缓存目录 |
