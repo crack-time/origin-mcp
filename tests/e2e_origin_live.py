@@ -1,0 +1,213 @@
+"""Live Windows Origin 2027 end-to-end verification suite.
+
+Skipped by default in offline runs. Execute during Phase 3 live verification with:
+    uv run pytest tests/e2e_origin_live.py --run-live-origin
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import pytest
+
+from origin_mcp.bridge_client import OriginBridgeClient
+from origin_mcp.tools import implementations as impl
+from origin_mcp.tools.models import (
+    ColumnMetadataSpec,
+    CurveStyleSpec,
+    DerivedColumnSpec,
+    LabelSpec,
+    LayerComposeSpec,
+    LayerStyleSpec,
+    PlotBindingSpec,
+)
+
+pytestmark = pytest.mark.live_origin
+
+
+def test_live_origin_full_publication_workflow(tmp_path: Path) -> None:
+    """End-to-end import -> derive -> 1x3 figure -> style -> drift-proof labels -> PNG preview."""
+    client = OriginBridgeClient()
+
+    # 1. Verify bridge & UI-thread health
+    status = impl.origin_status(client)
+    assert status.connected is True
+    assert status.ui_healthy is True
+
+    # 2. Generate synthetic 3-panel DOS dataset CSV & import cleanly via WSL->Windows staging
+    csv_file = tmp_path / "e2e_synthetic_dos.csv"
+    rows = ["Energy,DOS_Fe_0V,DOS_Fe_1V,DOS_Co_0V,DOS_Co_1V,DOS_Ni_0V,DOS_Ni_1V"]
+    for i in range(201):
+        e = -5.0 + 10.0 * (i / 200.0)
+        fe0 = 0.2 + 3.0 * math.exp(-((e - 0.5) ** 2) / 1.2)
+        fe1 = 0.2 + 3.4 * math.exp(-((e - 0.3) ** 2) / 1.2)
+        co0 = 0.1 + 2.5 * math.exp(-((e + 0.8) ** 2) / 1.5)
+        co1 = 0.1 + 2.8 * math.exp(-((e + 0.6) ** 2) / 1.5)
+        ni0 = 0.05 + 0.5 * math.exp(-((e + 1.2) ** 2) / 0.9)
+        ni1 = 0.05 + 0.55 * math.exp(-((e + 1.0) ** 2) / 0.9)
+        rows.append(f"{e:.4f},{fe0:.4f},{fe1:.4f},{co0:.4f},{co1:.4f},{ni0:.4f},{ni1:.4f}")
+    csv_file.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    imported = impl.origin_import_table(
+        client,
+        source_path=str(csv_file),
+        folder="/OriginMCP_E2E",
+        book_name="E2EDOS",
+        long_name="E2E_Synthetic_DOS",
+    )
+    assert imported.rows == 201
+    assert imported.cols == 7
+
+    # 3. Safe derived column (unit scaling without mutating original columns)
+    edited = impl.origin_edit_worksheet(
+        client,
+        book_name=imported.short_name,
+        derived_columns=[
+            DerivedColumnSpec(
+                formula="col(B) * 1.0",
+                long_name="DOS_Fe_0V_Copy",
+                units="states/eV",
+            )
+        ],
+        column_metadata=[
+            ColumnMetadataSpec(column="A", long_name="Energy", units="eV", designation="X")
+        ],
+    )
+    assert edited.cols == 8
+
+    # 4. Compose 1x3 physical-size multi-layer figure (33 x 33 mm panels) with binding assertions
+    composed = impl.origin_compose_figure(
+        client,
+        folder="/OriginMCP_E2E",
+        long_name="E2E_1x3_Physical",
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=14.0,
+                top_mm=8.0,
+                width_mm=33.0,
+                height_mm=33.0,
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name=imported.short_name,
+                        y_col="B",
+                        expected_x_first=-5.0,
+                        expected_x_last=5.0,
+                    ),
+                    PlotBindingSpec(book_short_name=imported.short_name, y_col="C"),
+                ],
+            ),
+            LayerComposeSpec(
+                layer_index=2,
+                left_mm=56.0,
+                top_mm=8.0,
+                width_mm=33.0,
+                height_mm=33.0,
+                plots=[
+                    PlotBindingSpec(book_short_name=imported.short_name, y_col="D"),
+                    PlotBindingSpec(book_short_name=imported.short_name, y_col="E"),
+                ],
+            ),
+            LayerComposeSpec(
+                layer_index=3,
+                left_mm=98.0,
+                top_mm=8.0,
+                width_mm=33.0,
+                height_mm=33.0,
+                plots=[
+                    PlotBindingSpec(book_short_name=imported.short_name, y_col="F"),
+                    PlotBindingSpec(book_short_name=imported.short_name, y_col="G"),
+                ],
+            ),
+        ],
+    )
+    assert composed.nlayers == 3
+    assert len(composed.verified_bindings) == 6
+
+    # 5. Publication styling with corner-minor-tick checks
+    styled = impl.origin_style_layers(
+        client,
+        graph_name=composed.short_name,
+        layers=[
+            LayerStyleSpec(
+                layer_index=1,
+                x_from=-5.0,
+                x_to=5.0,
+                x_inc=2.0,
+                x_minor_ticks=1,
+                y_from=-0.5,
+                y_to=4.5,
+                y_inc=1.0,
+                y_minor_ticks=1,
+                curves=[
+                    CurveStyleSpec(plot_index=1, color_hex="#444444", width_pt=1.05),
+                    CurveStyleSpec(plot_index=2, color_hex="#1A73E8", width_pt=1.05),
+                ],
+                remove_default_titles=True,
+            ),
+            LayerStyleSpec(
+                layer_index=2,
+                x_from=-5.0,
+                x_to=5.0,
+                x_inc=2.0,
+                x_minor_ticks=1,
+                y_from=-0.5,
+                y_to=4.5,
+                y_inc=1.0,
+                y_minor_ticks=1,
+                curves=[
+                    CurveStyleSpec(plot_index=1, color_hex="#444444", width_pt=1.05),
+                    CurveStyleSpec(plot_index=2, color_hex="#1A73E8", width_pt=1.05),
+                ],
+                remove_default_titles=True,
+            ),
+            LayerStyleSpec(
+                layer_index=3,
+                x_from=-5.0,
+                x_to=5.0,
+                x_inc=2.0,
+                x_minor_ticks=1,
+                y_from=-0.1,
+                y_to=0.7,
+                y_inc=0.2,
+                y_minor_ticks=1,
+                curves=[
+                    CurveStyleSpec(plot_index=1, color_hex="#444444", width_pt=1.05),
+                    CurveStyleSpec(plot_index=2, color_hex="#1A73E8", width_pt=1.05),
+                ],
+                remove_default_titles=True,
+            ),
+        ],
+        check_corner_minor_ticks=True,
+    )
+    assert styled.warnings == []
+
+    # 6. Drift-proof 2-round-trip pfit2l + uniform physical dy_mm labels
+    placed = impl.origin_place_labels(
+        client,
+        graph_name=composed.short_name,
+        run_pfit2l_first=True,
+        labels=[
+            LabelSpec(layer_index=1, name="hdrFe", text=r"\b(Fe)", x=0.0, dy_mm=2.5, dy_edge="top"),
+            LabelSpec(layer_index=2, name="hdrCo", text=r"\b(Co)", x=0.0, dy_mm=2.5, dy_edge="top"),
+            LabelSpec(layer_index=3, name="hdrNi", text=r"\b(Ni)", x=0.0, dy_mm=2.5, dy_edge="top"),
+            LabelSpec(layer_index=1, name="xT1", text=r"\b(Energy (eV))", x=0.0, dy_mm=6.0),
+            LabelSpec(layer_index=2, name="xT2", text=r"\b(Energy (eV))", x=0.0, dy_mm=6.0),
+            LabelSpec(layer_index=3, name="xT3", text=r"\b(Energy (eV))", x=0.0, dy_mm=6.0),
+        ],
+    )
+    assert placed.pfit2l_executed is True
+    assert len(placed.labels) == 6
+
+    # 7. Render PNG preview & inspect
+    preview_file = tmp_path / "e2e_preview.png"
+    preview = impl.origin_render_preview(
+        client,
+        graph_name=composed.short_name,
+        output_path=str(preview_file),
+        max_width_px=1600,
+    )
+    assert preview_file.is_file()
+    assert preview.pixel_width > 0
+    assert preview.width_mm > 0

@@ -1,0 +1,274 @@
+"""FastMCP stdio server exposing exactly 12 strongly typed Origin scientific-plotting tools."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, TypeVar
+
+from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel
+
+from origin_mcp.bridge_client import OriginBridgeClient
+from origin_mcp.protocol import OriginMCPError
+from origin_mcp.tools import implementations as impl
+from origin_mcp.tools.models import (
+    ColumnMetadataSpec,
+    DerivedColumnSpec,
+    ExportFormat,
+    LabelSpec,
+    LayerComposeSpec,
+    LayerStyleSpec,
+    MergeDirection,
+    PfitMargin,
+    RowRangeSpec,
+)
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+TOOL_NAMES: tuple[str, ...] = (
+    "origin_status",
+    "origin_list_project",
+    "origin_inspect_graph",
+    "origin_import_table",
+    "origin_edit_worksheet",
+    "origin_compose_figure",
+    "origin_style_layers",
+    "origin_place_labels",
+    "origin_merge_graphs",
+    "origin_render_preview",
+    "origin_export_figure",
+    "origin_run_labtalk",
+)
+
+
+def _execute_tool(fn: Callable[[], TModel]) -> dict[str, Any]:
+    """Run a tool implementation and return a clean JSON-serializable envelope."""
+    try:
+        model = fn()
+        return {"ok": True, "data": model.model_dump(mode="json")}
+    except OriginMCPError as exc:
+        return {"ok": False, "error": exc.to_dict()}
+
+
+def create_server(
+    *,
+    client: OriginBridgeClient | None = None,
+    handshake_path: Path | None = None,
+) -> FastMCP:
+    """Create a FastMCP server instance wired to *client* with exactly 12 Origin tools."""
+    bridge_client = (
+        client if client is not None else OriginBridgeClient(handshake_path=handshake_path)
+    )
+    mcp = FastMCP("origin-mcp")
+
+    @mcp.tool()
+    def origin_status(stop_bridge: bool = False, timeout_s: float = 5.0) -> dict[str, Any]:
+        """Check Origin 2027 bridge connectivity, UI health, active window, or stop the bridge."""
+        return _execute_tool(
+            lambda: impl.origin_status(
+                bridge_client,
+                stop_bridge=stop_bridge,
+                timeout_s=timeout_s,
+            )
+        )
+
+    @mcp.tool()
+    def origin_list_project() -> dict[str, Any]:
+        """List all graphs and workbooks with exact PE folder paths and physical mm dimensions."""
+        return _execute_tool(lambda: impl.origin_list_project(bridge_client))
+
+    @mcp.tool()
+    def origin_inspect_graph(graph_name: str) -> dict[str, Any]:
+        """Inspect a graph's layers (mm geometry, axes/ticks), plotted datasets, and text labels."""
+        return _execute_tool(
+            lambda: impl.origin_inspect_graph(bridge_client, graph_name=graph_name)
+        )
+
+    @mcp.tool()
+    def origin_import_table(
+        source_path: str,
+        folder: str | None = None,
+        book_name: str = "Data",
+        long_name: str | None = None,
+        sparklines: bool = False,
+    ) -> dict[str, Any]:
+        """Stage a table to Windows Temp, import via impASC, verify rows/samples, and clean up."""
+        return _execute_tool(
+            lambda: impl.origin_import_table(
+                bridge_client,
+                source_path=source_path,
+                folder=folder,
+                book_name=book_name,
+                long_name=long_name,
+                sparklines=sparklines,
+            )
+        )
+
+    @mcp.tool()
+    def origin_edit_worksheet(
+        book_name: str,
+        sheet_index: int = 1,
+        derived_columns: list[DerivedColumnSpec] | None = None,
+        column_metadata: list[ColumnMetadataSpec] | None = None,
+        delete_rows: list[RowRangeSpec] | None = None,
+    ) -> dict[str, Any]:
+        """Derive formula columns, update column metadata/designations, or delete full rows."""
+        return _execute_tool(
+            lambda: impl.origin_edit_worksheet(
+                bridge_client,
+                book_name=book_name,
+                sheet_index=sheet_index,
+                derived_columns=derived_columns or [],
+                column_metadata=column_metadata or [],
+                delete_rows=delete_rows or [],
+            )
+        )
+
+    @mcp.tool()
+    def origin_compose_figure(
+        layers: list[LayerComposeSpec],
+        folder: str | None = None,
+        long_name: str | None = None,
+        template: str = "origin",
+        fit_page: bool = False,
+    ) -> dict[str, Any]:
+        """Build a multi-layer physical-size (mm) figure and verify datasets via readback."""
+        return _execute_tool(
+            lambda: impl.origin_compose_figure(
+                bridge_client,
+                layers=layers,
+                folder=folder,
+                long_name=long_name,
+                template=template,
+                fit_page=fit_page,
+            )
+        )
+
+    @mcp.tool()
+    def origin_style_layers(
+        graph_name: str,
+        layers: list[LayerStyleSpec],
+        check_corner_minor_ticks: bool = False,
+    ) -> dict[str, Any]:
+        """Apply publication styling (pt widths, #RRGGBB colors, closed box, outward ticks)."""
+        return _execute_tool(
+            lambda: impl.origin_style_layers(
+                bridge_client,
+                graph_name=graph_name,
+                layers=layers,
+                check_corner_minor_ticks=check_corner_minor_ticks,
+            )
+        )
+
+    @mcp.tool()
+    def origin_place_labels(
+        graph_name: str,
+        labels: list[LabelSpec],
+        run_pfit2l_first: bool = False,
+        pfit2l_margin: PfitMargin = "tight",
+        drift_tolerance: float = 1e-3,
+    ) -> dict[str, Any]:
+        """Place labels drift-proof with isolated pfit2l round-trip, dy_mm, and readback check."""
+        return _execute_tool(
+            lambda: impl.origin_place_labels(
+                bridge_client,
+                graph_name=graph_name,
+                labels=labels,
+                run_pfit2l_first=run_pfit2l_first,
+                pfit2l_margin=pfit2l_margin,
+                drift_tolerance=drift_tolerance,
+            )
+        )
+
+    @mcp.tool()
+    def origin_merge_graphs(
+        graph_names: list[str],
+        folder: str | None = None,
+        long_name: str | None = None,
+        rows: int = 1,
+        cols: int | None = None,
+        direction: MergeDirection = "horz",
+        keep_sources: bool = True,
+        xgap: float = 2.0,
+        ygap: float = 2.0,
+        left_margin: float = 5.0,
+        right_margin: float = 5.0,
+        top_margin: float = 5.0,
+        bottom_margin: float = 5.0,
+    ) -> dict[str, Any]:
+        """Non-destructively merge graphs (keep_sources=True) with +char(10)$+ delimiter."""
+        return _execute_tool(
+            lambda: impl.origin_merge_graphs(
+                bridge_client,
+                graph_names=graph_names,
+                folder=folder,
+                long_name=long_name,
+                rows=rows,
+                cols=cols,
+                direction=direction,
+                keep_sources=keep_sources,
+                xgap=xgap,
+                ygap=ygap,
+                left_margin=left_margin,
+                right_margin=right_margin,
+                top_margin=top_margin,
+                bottom_margin=bottom_margin,
+            )
+        )
+
+    @mcp.tool()
+    def origin_render_preview(
+        graph_name: str,
+        output_path: str | None = None,
+        max_width_px: int = 1600,
+    ) -> dict[str, Any]:
+        """Activate a graph, export a PNG preview to WSL, and return mm/cm + pixel dimensions."""
+        return _execute_tool(
+            lambda: impl.origin_render_preview(
+                bridge_client,
+                graph_name=graph_name,
+                output_path=output_path,
+                max_width_px=max_width_px,
+            )
+        )
+
+    @mcp.tool()
+    def origin_export_figure(
+        graph_name: str,
+        output_path: str,
+        fmt: ExportFormat = "png",
+        dpi: int = 600,
+        width_px: int | None = None,
+    ) -> dict[str, Any]:
+        """Export a publication figure (default PNG-only; PDF only if requested) at target DPI."""
+        return _execute_tool(
+            lambda: impl.origin_export_figure(
+                bridge_client,
+                graph_name=graph_name,
+                output_path=output_path,
+                fmt=fmt,
+                dpi=dpi,
+                width_px=width_px,
+            )
+        )
+
+    @mcp.tool()
+    def origin_run_labtalk(
+        script: str,
+        capture_log: bool = True,
+        allow_unsafe: bool = False,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        """Run LabTalk with type-log capture, static syntax guard, and UI-block detection."""
+        return _execute_tool(
+            lambda: impl.origin_run_labtalk(
+                bridge_client,
+                script=script,
+                capture_log=capture_log,
+                allow_unsafe=allow_unsafe,
+                timeout_s=timeout_s,
+            )
+        )
+
+    return mcp

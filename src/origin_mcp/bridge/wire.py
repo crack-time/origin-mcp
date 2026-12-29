@@ -1,0 +1,155 @@
+"""Stdlib-only wire framing, constant-time token auth, and atomic handshake IO.
+
+Zero third-party dependencies so this module runs verbatim inside Origin 2027's
+embedded Python interpreter.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hmac
+import json
+import os
+import secrets
+import socket
+import struct
+import tempfile
+from pathlib import Path
+from typing import Any
+
+PROTOCOL_VERSION: int = 1
+BRIDGE_VERSION: str = "0.1.0"
+DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
+DEFAULT_BRIDGE_PORT: int = 47631
+MAX_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+_HEADER_STRUCT = struct.Struct(">I")
+
+
+class WireError(Exception):
+    """Structured error raised inside the embedded bridge."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = dict(details) if details is not None else {}
+        self.hint = hint
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code,
+            "message": self.message,
+            "details": self.details,
+            "hint": self.hint,
+        }
+        return payload
+
+
+def generate_token() -> str:
+    """Return a 256-bit cryptographically random hex token."""
+    return secrets.token_hex(32)
+
+
+def verify_token(provided: str, expected: str) -> bool:
+    """Constant-time token comparison."""
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def encode_frame(payload: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
+    """Serialize *payload* into a 4-byte big-endian length-prefixed UTF-8 JSON frame."""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > max_bytes:
+        raise WireError(
+            "INVALID_REQUEST",
+            f"Frame size {len(raw)} exceeds maximum allowed {max_bytes} bytes.",
+            details={"frame_bytes": len(raw), "max_bytes": max_bytes},
+        )
+    return _HEADER_STRUCT.pack(len(raw)) + raw
+
+
+def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = nbytes
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise ConnectionError(
+                f"Connection closed with {remaining} of {nbytes} bytes still unread."
+            )
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def send_frame(
+    sock: socket.socket,
+    payload: dict[str, Any],
+    *,
+    max_bytes: int = MAX_FRAME_BYTES,
+) -> None:
+    """Write a framed JSON object to *sock*."""
+    sock.sendall(encode_frame(payload, max_bytes=max_bytes))
+
+
+def recv_frame(sock: socket.socket, *, max_bytes: int = MAX_FRAME_BYTES) -> dict[str, Any]:
+    """Read and decode a single framed JSON object from *sock*."""
+    header = _recv_exact(sock, _HEADER_STRUCT.size)
+    (length,) = _HEADER_STRUCT.unpack(header)
+    if length <= 0 or length > max_bytes:
+        raise WireError(
+            "INVALID_REQUEST",
+            f"Frame length {length} outside valid range 1..{max_bytes}.",
+            details={"frame_bytes": length, "max_bytes": max_bytes},
+        )
+    body = _recv_exact(sock, length)
+    try:
+        decoded = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WireError("INVALID_REQUEST", f"Invalid JSON payload: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise WireError("INVALID_REQUEST", "Expected JSON object frame payload.")
+    return decoded
+
+
+def default_bridge_handshake_path() -> Path:
+    """Return the default handshake path on the host where the bridge runs."""
+    override = os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE")
+    if override:
+        return Path(override)
+    return Path(tempfile.gettempdir()) / "origin-mcp" / "bridge.json"
+
+
+def write_handshake_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write the bridge handshake JSON file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".bridge-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def remove_handshake_safe(path: Path) -> None:
+    """Best-effort removal of the bridge handshake file on shutdown."""
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
