@@ -354,21 +354,35 @@ def validate_corner_minor_tick(
 # ---------------------------------------------------------------------------
 
 
-def _strip_line_comment(line: str) -> str:
-    """Strip LabTalk ``//`` comments while ignoring ``//`` inside double-quoted strings."""
+def _strip_comments(line: str, in_block: bool) -> tuple[str, bool]:
+    """Remove comments without joining tokens or consuming quoted delimiters."""
+    out: list[str] = []
     in_quotes = False
     i = 0
     while i < len(line):
-        ch = line[i]
-        if ch == '"':
-            if in_quotes and i + 1 < len(line) and line[i + 1] == '"':
+        if in_block:
+            end = line.find("*/", i)
+            if end < 0:
+                break
+            in_block = False
+            i = end + 2
+            continue
+        if line[i] == '"':
+            if in_quotes and line.startswith('""', i):
+                out.append('""')
                 i += 2
                 continue
             in_quotes = not in_quotes
-        elif not in_quotes and ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
-            return line[:i]
+        elif not in_quotes and line.startswith("//", i):
+            break
+        elif not in_quotes and line.startswith("/*", i):
+            out.append(" ")
+            in_block = True
+            i += 2
+            continue
+        out.append(line[i])
         i += 1
-    return line
+    return "".join(out).strip(), in_block
 
 
 def _mask_quoted_strings(code: str) -> str:
@@ -395,6 +409,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     issues: list[LabTalkLintIssue] = []
     lines = script.splitlines()
 
+    in_block_comment = False
     page_unlocked = False
     statement_start = True
     brace_depth = 0
@@ -410,7 +425,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     layer_size_lines: list[int] = []
 
     for lineno, raw_line in enumerate(lines, start=1):
-        code = _strip_line_comment(raw_line).strip()
+        code, in_block_comment = _strip_comments(raw_line, in_block_comment)
         if not code:
             continue
         masked = _mask_quoted_strings(code)
@@ -564,7 +579,9 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
             statement = statement.strip()
             if not statement:
                 continue
-            if not re.match(r"page\.(width|height)\s*=", statement, re.I):
+            if not re.fullmatch(
+                r"page\.(width|height)\s*=\s*(?:\d+(?:\.\d+)?|[a-z_]\w*)", statement, re.I
+            ):
                 page_unlocked = (
                     statement_start
                     and brace_depth == 0

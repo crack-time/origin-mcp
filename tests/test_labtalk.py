@@ -369,3 +369,31 @@ def test_height_requires_explicit_unlock(prefix: str) -> None:
 )
 def test_height_unlock_must_be_unconditional_and_in_same_context(script: str) -> None:
     assert [issue.rule_id for issue in check_labtalk_safety(script)] == ["LT012"]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "/* old setup; page.kar=0; page.width=756 */",
+        "/* old setup;\npage.kar=0; page.width=756;\n*/",
+        "/*;page.kar=0;*/ page.width=756;",
+        'type "/* ""; page.kar=0; page.width=756 */";',
+        "page.kar=0; /* // */ page.kar=1;",
+        'page.kar=0; /* " */ win -a Graph2;',
+        "page.kar=0; // /*\npage.kar=1; // */",
+        "page.kar=0 /* ; */ + 1;",
+        "page.kar=0; page.width=756 /* ; */ page.kar=1;",
+        "if(flag) /* ; */\npage.kar=0;",
+    ],
+)
+def test_comments_cannot_forge_page_unlock(prefix: str) -> None:
+    issues = check_labtalk_safety(prefix + "\npage.height=756;")
+    assert [(i.rule_id, i.line) for i in issues] == [("LT012", prefix.count("\n") + 2)]
+
+
+def test_page_unlock_with_comments_and_quoted_delimiters() -> None:
+    assert_labtalk_safe(
+        'type "/* "" //"; /* page.height=1; */ page.kar /* lock */ = 0 /* ; */;\n'
+        '/* page.kar=1;\n" // win -a Graph2; */ page.width=756; // page.kar=1;\n'
+        "page.height=756;"
+    )
