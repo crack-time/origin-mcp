@@ -12,12 +12,12 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 
+from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.installer import _make_minimal_png
 from origin_mcp.bridge.server import OriginBridgeServer
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.labtalk import FIELD_SEP, SENTINEL, mm_to_page_units
-from origin_mcp.paths import windows_to_wsl_path
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.server import TOOL_NAMES, create_server
 from origin_mcp.tools import implementations as impl
@@ -289,7 +289,7 @@ class StrictMockOriginRuntime:
         if imp_match:
             win_path = imp_match.group(1)
             local_path = (
-                windows_to_wsl_path(win_path)
+                paths_mod.windows_to_wsl_path(win_path)
                 if ":" in win_path or win_path.startswith("\\\\")
                 else Path(win_path)
             )
@@ -786,7 +786,7 @@ class StrictMockOriginRuntime:
             stem = exp_match.group(2)
             out_dir_win = exp_match.group(3)
             out_dir_local = (
-                windows_to_wsl_path(out_dir_win)
+                paths_mod.windows_to_wsl_path(out_dir_win)
                 if (":" in out_dir_win or out_dir_win.startswith("\\\\"))
                 else Path(out_dir_win)
             )
@@ -815,8 +815,42 @@ class StrictMockOriginRuntime:
         }
 
 
+def _install_mock_staging_path_map(
+    monkeypatch: pytest.MonkeyPatch,
+    root: Path,
+) -> None:
+    """On non-WSL Linux runners, map *root* <-> a synthetic Windows path for mock Origin I/O."""
+    if paths_mod.is_windows() or paths_mod.is_wsl():
+        return
+    fake_win_root = r"C:\omcp_mock_tmp"
+    fake_win_lower = fake_win_root.lower()
+    real_root = root.resolve()
+    orig_to_win = paths_mod.wsl_to_windows_path
+    orig_to_wsl = paths_mod.windows_to_wsl_path
+
+    def _to_win(path: str | Path, *, use_wslpath: bool = True) -> str:
+        try:
+            rel = Path(str(path)).resolve().relative_to(real_root)
+            parts = str(rel).replace("/", "\\")
+            return f"{fake_win_root}\\{parts}" if parts and parts != "." else fake_win_root
+        except ValueError:
+            return orig_to_win(path, use_wslpath=use_wslpath)
+
+    def _to_wsl(path: str | Path, *, use_wslpath: bool = True) -> Path:
+        raw = str(path).replace("/", "\\")
+        raw_lower = raw.lower()
+        if raw_lower == fake_win_lower or raw_lower.startswith(f"{fake_win_lower}\\"):
+            rest = raw[len(fake_win_root) :].lstrip("\\").replace("\\", "/")
+            return real_root / rest if rest else real_root
+        return orig_to_wsl(path, use_wslpath=use_wslpath)
+
+    monkeypatch.setattr(paths_mod, "wsl_to_windows_path", _to_win)
+    monkeypatch.setattr(paths_mod, "windows_to_wsl_path", _to_wsl)
+
+
 @pytest.fixture
-def mock_bridge_env(tmp_path: Path) -> Any:
+def mock_bridge_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    _install_mock_staging_path_map(monkeypatch, tmp_path)
     hs_path = tmp_path / "bridge.json"
     runtime = StrictMockOriginRuntime()
     dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)

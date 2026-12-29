@@ -675,8 +675,10 @@ def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path)
         hmenu, items = next(iter(env.menus_created.items()))
         item_texts = [t for _, _, t in items if t]
         assert any("电输运.opju" in t for t in item_texts)
-        assert any("7701" in t and str(info["port"]) in t and "2" in t for t in item_texts)
-        assert not any("3" in t and "共" in t for t in item_texts)
+        assert any(
+            "7701" in t and str(info["port"]) in t and "共 2 个连接" in t for t in item_texts
+        )
+        assert not any("共 3 个连接" in t for t in item_texts)
         assert env.foreground_calls == [pill_hwnd]
         assert env.menus_destroyed == [hmenu]
 
