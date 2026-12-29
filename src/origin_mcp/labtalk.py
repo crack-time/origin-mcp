@@ -221,6 +221,11 @@ def sanitize_template_name(name: str) -> str:
     return name
 
 
+def normalize_template_name(name: str) -> str:
+    """Case-insensitive template identity, independent of Origin template extension."""
+    return sanitize_template_name(name).lower().removesuffix(".otpu").removesuffix(".otp")
+
+
 def build_merge_graph_list(graph_names: Sequence[str]) -> str:
     """Build Origin's ``+char(10)$+``-delimited ``merge_graph`` graph list expression."""
     cleaned = [g.strip() for g in graph_names if g.strip()]
@@ -935,26 +940,36 @@ def build_ensure_folder_lines(folder: str) -> list[str]:
     return lines
 
 
-def build_list_project_script() -> str:
-    """Build LabTalk script listing all graphs and workbooks with exact PE paths."""
+def build_list_project_script(
+    kind: Literal["GRAPH", "BOOK"] = "GRAPH",
+    *,
+    offset: int = 0,
+    limit: int = 12,
+) -> str:
+    """Bound captured records; %Z has a finite capacity. End marker detects truncation."""
+    if kind not in ("GRAPH", "BOOK") or offset < 0 or limit <= 0:
+        raise ValueError("Invalid project-list page")
     fs = FIELD_SEP
+    iterator = "P" if kind == "GRAPH" else "W"
+    fields = (
+        "$(page.width)" + fs + "$(page.height)" + fs + "$(page.unit)" + fs + "$(page.nlayers)"
+        if kind == "GRAPH"
+        else "$(wks.maxrows)" + fs + "$(wks.ncols)"
+    )
     return (
-        "doc -e P {\n"
-        "    string __s$ = page.name$;\n"
-        "    string __ln$ = page.longname$;\n"
-        '    string __fp$ = "";\n'
-        "    pe_path page:=page.name$ path:=__fp$;\n"
-        f'    type "{SENTINEL}{fs}GRAPH{fs}%(__s$){fs}%(__ln$){fs}%(__fp$){fs}'
-        f'$(page.width){fs}$(page.height){fs}$(page.unit){fs}$(page.nlayers)";\n'
+        f"int __omcp_offset = {offset}; int __omcp_limit = {limit};\n"
+        "int __omcp_seen = 0;\n"
+        f"doc -e {iterator} {{\n"
+        "    __omcp_seen++;\n"
+        "    if (__omcp_seen > __omcp_offset && __omcp_seen <= __omcp_offset + __omcp_limit) {\n"
+        "        string __s$ = page.name$;\n"
+        "        string __ln$ = page.longname$;\n"
+        '        string __fp$ = "";\n'
+        "        pe_path page:=page.name$ path:=__fp$;\n"
+        f'        type "{SENTINEL}{fs}{kind}{fs}%(__s$){fs}%(__ln$){fs}%(__fp$){fs}{fields}";\n'
+        "    }\n"
         "}\n"
-        "doc -e W {\n"
-        "    string __ws$ = page.name$;\n"
-        "    string __wln$ = page.longname$;\n"
-        '    string __wfp$ = "";\n'
-        "    pe_path page:=page.name$ path:=__wfp$;\n"
-        f'    type "{SENTINEL}{fs}BOOK{fs}%(__ws$){fs}%(__wln$){fs}%(__wfp$){fs}'
-        f'$(wks.maxrows){fs}$(wks.ncols)";\n'
-        "}\n"
+        f'type "{SENTINEL}{fs}LIST_END{fs}{kind}{fs}$(__omcp_seen)";\n'
     )
 
 
@@ -975,6 +990,14 @@ def build_inspect_graph_script(graph_name: str) -> str:
         "    layer -s $(__li);\n"
         "    int __prev_unit = layer.unit;\n"
         "    layer.unit = 4;\n"
+        "    if (layer.is3D) {\n"
+        f'        type "{SENTINEL}{fs}LAYER3D{fs}$(__li){fs}$(layer.left){fs}$(layer.top){fs}'
+        f"$(layer.width){fs}$(layer.height){fs}$(layer.fixed){fs}$(layer.x.from){fs}"
+        f"$(layer.x.to){fs}$(layer.y.from){fs}$(layer.y.to){fs}$(layer.x.inc){fs}"
+        f"$(layer.y.inc){fs}$(layer.x.minorTicks){fs}$(layer.y.minorTicks){fs}"
+        f"$(layer.x.ticks){fs}$(layer.y.ticks){fs}$(layer.z.from){fs}$(layer.z.to){fs}"
+        f'$(layer.z.inc){fs}$(layer.is3DGL)";\n'
+        "    } else {\n"
         f'    type "{SENTINEL}{fs}LAYER{fs}$(__li){fs}$(layer.left){fs}$(layer.top){fs}'
         f"$(layer.width){fs}$(layer.height){fs}$(layer.fixed){fs}$(layer.x.from){fs}"
         f"$(layer.x.to){fs}$(layer.y.from){fs}$(layer.y.to){fs}$(layer.x.inc){fs}"
@@ -983,22 +1006,17 @@ def build_inspect_graph_script(graph_name: str) -> str:
         f"$(layer.x.mtickLength){fs}$(layer.y.tickLength){fs}$(layer.y.mtickLength){fs}"
         f"$(layer.x.showLabels){fs}$(layer.y.showLabels){fs}$(layer.x.label.pt){fs}"
         f'$(layer.y.label.pt)";\n'
+        "    }\n"
         "    layer.unit = __prev_unit;\n"
         "    int __np = 0;\n"
         "    doc -e DY { __np++; }\n"
         "    for (int __pi = 1; __pi <= __np; __pi++) {\n"
-        "        layer.plot = __pi;\n"
-        '        string __yname$ = "%C";\n'
-        "        %A = xof(%C);\n"
-        '        string __xname$ = "%A";\n'
-        "        range __ry = %C;\n"
-        "        int __npts = __ry.GetSize();\n"
-        "        int __mid = int((__npts + 1) / 2);\n"
-        "        if (__mid < 1) __mid = 1;\n"
-        f'        type "{SENTINEL}{fs}PLOT{fs}$(__li){fs}$(__pi){fs}%(__xname$){fs}%(__yname$){fs}'
-        f"$(__npts){fs}$(xof(%C)[1]){fs}$(%C[1]){fs}$(xof(%C)[__mid]){fs}$(%C[__mid]){fs}"
-        f'$(xof(%C)[__npts]){fs}$(%C[__npts])";\n'
+        "        range __dp = $(__pi);\n"
+        "        int __pt; get __dp -pt __pt;\n"
+        "        range -w __src = $(__pi);\n"
+        f'        type "{SENTINEL}{fs}PLOTREF{fs}$(__li){fs}$(__pi){fs}$(__pt){fs}%(__src)";\n'
         "    }\n"
+        "    if (!layer.is3D) {\n"
         "    doc -e G {\n"
         "        if (%B.type == 0 || %B.type == 2 || %B.type == 3) {\n"
         '            string __lbn$ = "%B";\n'
@@ -1006,7 +1024,9 @@ def build_inspect_graph_script(graph_name: str) -> str:
         f'$(%B.fsize){fs}$(%B.rotate){fs}$(%B.attach)";\n'
         "        }\n"
         "    }\n"
+        "    }\n"
         "}\n"
+        f'type "{SENTINEL}{fs}INSPECT_END";\n'
     )
 
 
@@ -1026,11 +1046,21 @@ def build_import_table_script(
     safe_book = escape_labtalk_string(book_name)
     win_esc = escape_labtalk_string(windows_path)
     spark = 1 if sparklines else 0
-    lines.append(f'newbook name:="{safe_book}" sheet:=1;')
-    lines.append(f'impASC fname:="{win_esc}" options.Sparklines:={spark};')
+    # Set a unique short name for valid ASCII identifiers. Never reuse an
+    # existing workbook on a name collision; Origin enumerates it instead.
+    if _SAFE_IDENT_RE.fullmatch(book_name):
+        short_base = escape_labtalk_string(book_name[:13])
+        lines.append(f'newbook name:="{short_base}" sheet:=1 option:=lsname chkname:=0;')
+    else:
+        lines.append(f'newbook name:="{safe_book}" sheet:=1 chkname:=0;')
+    lines.append(
+        f'impASC fname:="{win_esc}" options.Sparklines:={spark} '
+        "options.Names.AutoNames:=0 options.Names.FNameToBk:=0;"
+    )
+    if long_name is not None or len(book_name) > 13 or not _SAFE_IDENT_RE.fullmatch(book_name):
+        requested_long_name = long_name if long_name is not None else book_name
+        lines.append(f'page.longname$ = "{escape_labtalk_string(requested_long_name)}";')
     lines.append("string __bn$ = page.name$;")
-    if long_name:
-        lines.append(f'page.longname$ = "{escape_labtalk_string(long_name)}";')
     lines.append('string __fp$ = "";')
     lines.append("pe_path page:=page.name$ path:=__fp$;")
     lines.append("int __nrows = wks.maxrows;")
@@ -1046,7 +1076,10 @@ def build_import_table_script(
     lines.append("    string __cl$ = wks.col.lname$;")
     lines.append("    string __cu$ = wks.col.unit$;")
     lines.append("    string __cc$ = wks.col.comment$;")
-    lines.append(f'    type "{SENTINEL}{fs}COL{fs}$(__ci){fs}%(__cl$){fs}%(__cu$){fs}%(__cc$)";')
+    lines.append(
+        f'    type "{SENTINEL}{fs}COL{fs}$(__ci){fs}%(__cl$){fs}%(__cu$){fs}'
+        f'%(__cc$){fs}$(wks.col.type)";'
+    )
     lines.append("}")
     lines.append("if (__nrows >= 1 && __ncols >= 2) {")
     lines.append(f'    type "{SENTINEL}{fs}SAMPLE{fs}first{fs}1{fs}$(col(1)[1]){fs}$(col(2)[1])";')

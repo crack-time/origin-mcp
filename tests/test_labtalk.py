@@ -21,6 +21,7 @@ from origin_mcp.labtalk import (
     hex_to_labtalk_color,
     hex_to_rgb,
     mm_to_page_units,
+    normalize_template_name,
     page_units_to_mm,
     pt_to_curve_width,
     sanitize_labtalk_identifier,
@@ -67,6 +68,20 @@ def test_labtalk_unit_and_syntax_converters() -> None:
     with pytest.raises(OriginMCPError):
         sanitize_labtalk_identifier("1bad-name")
     assert sanitize_template_name("origin.otpu") == "origin.otpu"
+    for suffix in ("", ".otp", ".OTPU"):
+        assert normalize_template_name("ScAtTeR" + suffix) == "scatter"
+        assert normalize_template_name("Origin" + suffix) == "origin"
+        assert normalize_template_name("BOX" + suffix) == "box"
+    script = build_import_table_script(windows_path=r"C:\Temp\data.csv", book_name="Ti specimen")
+    assert 'page.longname$ = "Ti specimen";' in script
+    assert "options.Names.FNameToBk:=0" in script
+    assert "chkname:=0" in script
+    assert "$(wks.col.type)" in script
+    script = build_import_table_script(
+        windows_path=r"C:\Temp\data.csv", book_name="LongWorkbookName1234"
+    )
+    assert 'newbook name:="LongWorkbookN" sheet:=1 option:=lsname chkname:=0;' in script
+    assert 'page.longname$ = "LongWorkbookName1234";' in script
     with pytest.raises(OriginMCPError):
         sanitize_template_name("origin; save")
 
