@@ -443,19 +443,22 @@ def origin_profile_apps_dir() -> Path:
     )
 
 
-def verify_origin_apps_dir(apps_dir: Path) -> None:
-    """Reject an auto-start install outside the directory used by Origin's %@A."""
-    expected = origin_profile_apps_dir()
+def verify_origin_apps_dir(apps_dir: Path, *, expected: Path | None = None) -> Path:
+    """Validate and return the confirmed Origin %@A directory for actual installation."""
+    expected = origin_profile_apps_dir() if expected is None else expected
     actual = apps_dir.resolve()
     wanted = expected.resolve()
-    # Prefer filesystem identity for existing directories. Only compare Windows
-    # case-insensitively for a not-yet-created directory (fresh installation).
-    same = actual == wanted
-    if not same and actual.exists() and wanted.exists():
+    actual_exists, wanted_exists = actual.exists(), wanted.exists()
+    same = False
+    if actual_exists and wanted_exists:
+        # Path equality alone is case-insensitive on Windows, even where the
+        # underlying directory is case-sensitive. Use filesystem identity.
         with contextlib.suppress(OSError):
             same = actual.samefile(wanted)
-    elif not same and not actual.exists() and not wanted.exists():
-        same = ntpath.normcase(str(actual)) == ntpath.normcase(str(wanted))
+    elif not actual_exists and not wanted_exists:
+        # No identity can yet be checked. Require exact resolved spelling and
+        # never silently create a case-alias directory different from %@A.
+        same = str(actual) == str(wanted)
     if not same:
         raise OriginMCPError(
             ErrorCode.INVALID_REQUEST,
@@ -464,6 +467,7 @@ def verify_origin_apps_dir(apps_dir: Path) -> None:
             hint="Remove the --apps-dir / ORIGIN_MCP_APPS_DIR override or use the directory "
             "reported by Origin's %@A= command.",
         )
+    return wanted
 
 
 def default_apps_dir() -> Path:

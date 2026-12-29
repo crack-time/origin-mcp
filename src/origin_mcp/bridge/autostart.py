@@ -125,6 +125,22 @@ class AutostartPlan:
 
     def apply(self) -> bool:
         """Apply registration; return whether the event file remains after revocation."""
+        # Revocation depends only on the INI. The handler may be unreadable,
+        # locked by Origin, deleted, or modified; none of those blocks opt-out.
+        if not self.enabled:
+            try:
+                if self.ini.read_bytes() != self.original_ini:
+                    raise _error(
+                        "Origin startup configuration changed; refusing to overwrite", self.ini
+                    )
+                if self.updated_ini != self.original_ini:
+                    _atomic_write(self.ini, self.updated_ini)
+            except OSError as exc:
+                raise _error(
+                    f"Could not revoke Origin startup registration: {exc}", self.ini
+                ) from exc
+            # Only after successful unregistration, attempt conservative cleanup.
+            return _cleanup_revoked_event(self.event)
 
         try:
             current_event = self.event.read_bytes() if self.event.exists() else None
@@ -132,28 +148,38 @@ class AutostartPlan:
                 raise _error(
                     "Origin startup configuration changed; refusing to overwrite", self.ini
                 )
-            if self.enabled:
-                if self.original_event != _EVENT_BYTES:
-                    _atomic_write(self.event, _EVENT_BYTES)
-                try:
-                    if self.updated_ini != self.original_ini:
-                        _atomic_write(self.ini, self.updated_ini)
-                except BaseException:
-                    if self.original_event is None:
-                        with contextlib.suppress(OSError):
-                            self.event.unlink(missing_ok=True)
-                    raise
-            else:
+            if self.original_event != _EVENT_BYTES:
+                _atomic_write(self.event, _EVENT_BYTES)
+            try:
                 if self.updated_ini != self.original_ini:
                     _atomic_write(self.ini, self.updated_ini)
-                if self.original_event == _EVENT_BYTES:
-                    # Registration is already revoked. A locked file is harmless
-                    # and must not make the successful opt-out look unsuccessful.
+            except BaseException:
+                if self.original_event is None:
                     with contextlib.suppress(OSError):
-                        self.event.unlink()
+                        self.event.unlink(missing_ok=True)
+                raise
             return self.event.exists()
         except OSError as exc:
             raise _error(f"Could not update Origin startup registration: {exc}", self.ini) from exc
+
+
+def _cleanup_revoked_event(event: Path) -> bool:
+    """Delete only the known managed handler; report locked/unverified files as retained."""
+    try:
+        content = event.read_bytes()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if content != _EVENT_BYTES:
+        return True
+    try:
+        event.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
 
 
 def prepare_autostart(user_files: Path, *, enabled: bool) -> AutostartPlan:
@@ -164,8 +190,8 @@ def prepare_autostart(user_files: Path, *, enabled: bool) -> AutostartPlan:
         raise _error("Origin.ini was not found in the supplied User Files Folder", ini)
     try:
         original_ini = ini.read_bytes()
-        original_event = event.read_bytes() if event.exists() else None
-        if enabled and original_event is not None and original_event != _EVENT_BYTES:
+        original_event = event.read_bytes() if enabled and event.exists() else None
+        if original_event is not None and original_event != _EVENT_BYTES:
             raise _error("Existing startup handler is not the managed origin-mcp file", event)
         updated_ini = _edit_config(original_ini, enabled=enabled)
     except (OSError, UnicodeError, ValueError) as exc:

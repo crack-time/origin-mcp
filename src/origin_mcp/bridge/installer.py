@@ -828,9 +828,13 @@ def install_bridge_apps(
                 hint="Remove --handshake and ORIGIN_MCP_BRIDGE_HANDSHAKE from the installer "
                 "and MCP client configuration before enabling auto-start.",
             )
-        verify_origin_apps_dir(apps_dir)
+        confirmed_apps_dir = verify_origin_apps_dir(apps_dir)
         if (os.environ.get(ENV_APPS_DIR) or "").strip():
-            verify_origin_apps_dir(default_apps_dir())
+            verify_origin_apps_dir(default_apps_dir(), expected=confirmed_apps_dir)
+        # Write to the same confirmed directory used by Origin, even if an
+        # existing override was a filesystem alias of that directory.
+        apps_dir = confirmed_apps_dir
+        app_dir = apps_dir / APP_NAME
     apps_dir.mkdir(parents=True, exist_ok=True)
     candidates = [
         app_dir,
