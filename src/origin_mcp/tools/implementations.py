@@ -13,6 +13,7 @@ from typing import Any
 
 from origin_mcp.bridge_client import (
     DiscoveredInstance,
+    DiscoveryReport,
     OriginBridgeClient,
     extract_project_name,
     match_target,
@@ -484,6 +485,27 @@ def origin_status(
                 stopped_instances=stopped_results,
             )
 
+        if target is None:
+            # Verify sticky selection BEFORE auto-selecting report.instances[0] so an exited
+            # sticky target NEVER silently falls back to stopping another Origin window.
+            _, stale_cleared_id = client.resolve_selected(report.instances)
+            if stale_cleared_id is not None:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_TARGET_NOT_FOUND,
+                    (
+                        f"Previously selected Origin instance '{stale_cleared_id}' is no longer "
+                        "running; selection was cleared and stop_bridge did not fall back."
+                    ),
+                    details={
+                        "cleared_target": stale_cleared_id,
+                        "available_instances": [inst.to_brief_dict() for inst in report.instances],
+                    },
+                    hint=(
+                        "Inspect the remaining open project(s) with origin_status() and pass "
+                        "target='...' explicitly to stop a different Origin window."
+                    ),
+                )
+
         if target is None and len(report.instances) >= 2:
             raise OriginMCPError(
                 ErrorCode.AMBIGUOUS_ORIGIN_TARGET,
@@ -552,13 +574,11 @@ def origin_status(
     # Read-only status / instance listing / sticky target selection
     if target is not None:
         matched = match_target(report.instances, target)
-        if select:
-            client.select_instance(matched)
-        summaries = [
-            _instance_to_summary(inst, is_selected=client.is_selected(inst))
-            for inst in report.instances
-        ]
         if matched.heartbeat.ui_blocked:
+            summaries = [
+                _instance_to_summary(inst, is_selected=client.is_selected(inst))
+                for inst in report.instances
+            ]
             raise OriginMCPError(
                 ErrorCode.ORIGIN_UI_BLOCKED,
                 (
@@ -582,6 +602,12 @@ def origin_status(
                     f"origin_status(target='{matched.instance_id}', stop_bridge=True)."
                 ),
             )
+        if select:
+            client.select_instance(matched)
+        summaries = [
+            _instance_to_summary(inst, is_selected=client.is_selected(inst))
+            for inst in report.instances
+        ]
         return _status_from_instance(
             matched,
             all_instances=summaries,
@@ -589,14 +615,22 @@ def origin_status(
             selection_required=False,
         )
 
+    return status_from_discovery(client, report, select=select)
+
+
+def status_from_discovery(
+    client: OriginBridgeClient,
+    report: DiscoveryReport,
+    *,
+    select: bool = False,
+) -> StatusResult:
+    """Build a ``StatusResult`` from an existing ``DiscoveryReport`` (no extra RPCs)."""
     selected, _stale_cleared = client.resolve_selected(report.instances)
 
     if len(report.instances) == 1:
         only = report.instances[0]
-        if select:
-            client.select_instance(only)
-        summaries = [_instance_to_summary(only, is_selected=client.is_selected(only))]
         if only.heartbeat.ui_blocked:
+            summaries = [_instance_to_summary(only, is_selected=client.is_selected(only))]
             raise OriginMCPError(
                 ErrorCode.ORIGIN_UI_BLOCKED,
                 (
@@ -617,6 +651,9 @@ def origin_status(
                     "origin_status(stop_bridge=True) before closing Origin."
                 ),
             )
+        if select:
+            client.select_instance(only)
+        summaries = [_instance_to_summary(only, is_selected=client.is_selected(only))]
         return _status_from_instance(
             only,
             all_instances=summaries,

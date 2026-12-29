@@ -281,7 +281,7 @@ def read_handshake(path: Path) -> HandshakeInfo:
         raw_text = path.read_text(encoding="utf-8")
         raw_data = json.loads(raw_text)
         info = HandshakeInfo.model_validate(raw_data)
-    except (OSError, json.JSONDecodeError, ValidationError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
         raise OriginMCPError(
             ErrorCode.BRIDGE_UNREACHABLE,
             f"Invalid bridge handshake file at {path}: {exc}",

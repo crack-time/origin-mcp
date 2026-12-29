@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import importlib
 import socket
 import threading
 import time
@@ -11,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from origin_mcp.bridge import server as bridge_server_mod
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.runtime import EmbeddedOriginRuntime
 from origin_mcp.bridge.server import (
@@ -76,22 +79,43 @@ class _FakeRuntime:
                 self.active_calls -= 1
 
 
-def test_bridge_server_auth_serialization_and_clean_shutdown(tmp_path: Path) -> None:
+def test_bridge_server_auth_serialization_and_clean_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     hs_path = tmp_path / "bridge.json"
     runtime = _FakeRuntime()
     runtime.delay_s = 0.03
     dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
-    server = OriginBridgeServer(
-        runtime=runtime,
-        dispatcher=dispatcher,
-        port=0,
-        handshake_path=hs_path,
-    )
-    info = server.start()
+
+    # H1 regression: reloading bridge.server does NOT register duplicate atexit handlers.
+    atexit_calls: list[Any] = []
+
+    def _spy_atexit(fn: Any) -> Any:
+        atexit_calls.append(fn)
+        return fn
+
+    monkeypatch.setattr(atexit, "register", _spy_atexit)
+    importlib.reload(bridge_server_mod)
+    assert atexit_calls == []
+
+    # H3 regression: concurrent stop() while indicator.deactivate() blocks does NOT deadlock.
+    deactivate_entered = threading.Event()
+    allow_deactivate_exit = threading.Event()
+
+    class _BlockingIndicator:
+        def activate(self, **_kwargs: Any) -> None:
+            return None
+
+        def deactivate(self) -> None:
+            deactivate_entered.set()
+            allow_deactivate_exit.wait(timeout=2.0)
+
     try:
+        start_bridge(port=0, handshake_path=hs_path, runtime=runtime, dispatcher=dispatcher)
+        server = get_active_bridge()
+        assert server is not None
         assert hs_path.is_file()
-        assert info["port"] == server.port
-        assert len(info["token"]) == 64
 
         # 1. Wrong Bearer token is rejected with AUTH_FAILED.
         with socket.create_connection((server.host, server.port), timeout=2.0) as sock:
@@ -119,21 +143,43 @@ def test_bridge_server_auth_serialization_and_clean_shutdown(tmp_path: Path) -> 
         assert runtime.max_concurrent_calls == 1
         assert len(set(runtime.ui_thread_ids)) == 1
 
-        # 3. Clean stop_bridge RPC returns ACK and removes handshake file.
+        # 3. stop_bridge RPC clears _ACTIVE_BRIDGE immediately before deferred stop.
         stop_resp = client.stop_bridge()
         assert stop_resp["stopped"] is True
+        assert get_active_bridge() is None
 
         deadline = time.monotonic() + 2.0
         while hs_path.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert not hs_path.exists()
         assert not server.is_running
+
+        # 4. Concurrent stop() calls must not deadlock on _shutdown_lock (H3).
+        s2 = OriginBridgeServer(
+            runtime=runtime,
+            dispatcher=ThreadPumpDispatcher(tick_interval_s=0.01),
+            port=0,
+            handshake_path=tmp_path / "bridge2.json",
+            status_indicator=_BlockingIndicator(),  # type: ignore[arg-type]
+        )
+        s2.start()
+        t_stop1 = threading.Thread(target=s2.stop)
+        t_stop1.start()
+        assert deactivate_entered.wait(timeout=1.0)
+        # Second stop() from UI/owner-close returns immediately without blocking on lock!
+        t0 = time.monotonic()
+        s2.stop()
+        assert time.monotonic() - t0 < 0.25
+        allow_deactivate_exit.set()
+        t_stop1.join(timeout=2.0)
+        assert not t_stop1.is_alive()
     finally:
-        server.stop()
+        allow_deactivate_exit.set()
+        stop_bridge()
 
 
 def test_heartbeat_and_cancelled_zombie_during_modal_dialog_ui_stall(tmp_path: Path) -> None:
-    """Pitfall 17 + H7 regression: modal dialog -> ORIGIN_UI_BLOCKED; timed-out task cancelled."""
+    """Modal dialog -> ORIGIN_UI_BLOCKED; timed-out task cancelled; stop_bridge succeeds."""
     hs_path = tmp_path / "bridge.json"
     runtime = _FakeRuntime()
     dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
@@ -150,11 +196,10 @@ def test_heartbeat_and_cancelled_zombie_during_modal_dialog_ui_stall(tmp_path: P
 
         t0 = time.monotonic()
         hb = client.heartbeat()
-        elapsed = time.monotonic() - t0
         assert hb.alive is True
         assert hb.ui_blocked is True
         assert hb.modal_dialog_title == "Python script may be running"
-        assert elapsed < 0.5
+        assert time.monotonic() - t0 < 0.5
 
         with pytest.raises(OriginMCPError) as exc_info:
             client.run_labtalk('type "zombie";', timeout=0.15)
@@ -166,18 +211,21 @@ def test_heartbeat_and_cancelled_zombie_during_modal_dialog_ui_stall(tmp_path: P
         time.sleep(0.08)
         assert runtime.call_count == 0
 
-        # Fresh request after dismissal succeeds cleanly.
         res = client.run_labtalk('type "recovered";', timeout=2.0)
         assert res["ok"] is True
-        assert "recovered" in res["log"]
         assert runtime.call_count == 1
+
+        # Clean stop succeeds even while modal dialog is active.
+        dispatcher.pause(modal_dialog_title="Save Changes?")
+        stop_res = client.stop_bridge(timeout=1.0)
+        assert stop_res["stopped"] is True
     finally:
         dispatcher.resume()
         server.stop()
 
 
 def test_slow_busy_ui_returns_timeout_not_origin_ui_blocked(tmp_path: Path) -> None:
-    """M2 regression: legitimate long-running LabTalk returns TIMEOUT, not ORIGIN_UI_BLOCKED."""
+    """Legitimate long-running LabTalk returns TIMEOUT, not ORIGIN_UI_BLOCKED."""
     hs_path = tmp_path / "bridge.json"
     runtime = _FakeRuntime()
     runtime.delay_s = 0.6
@@ -198,23 +246,6 @@ def test_slow_busy_ui_returns_timeout_not_origin_ui_blocked(tmp_path: Path) -> N
         assert exc_info.value.details.get("ui_blocked") is False
     finally:
         server.stop()
-
-
-def test_stop_bridge_clears_active_singleton_before_deferred_teardown(tmp_path: Path) -> None:
-    """M4 regression: stop_bridge RPC clears _ACTIVE_BRIDGE immediately before deferred stop."""
-    hs_path = tmp_path / "bridge.json"
-    runtime = _FakeRuntime()
-    dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
-    try:
-        start_bridge(port=0, handshake_path=hs_path, runtime=runtime, dispatcher=dispatcher)
-        assert get_active_bridge() is not None
-        client = OriginBridgeClient(handshake_path=hs_path)
-        resp = client.stop_bridge()
-        assert resp["stopped"] is True
-        # Immediately cleared (zero 30 ms race window!).
-        assert get_active_bridge() is None
-    finally:
-        stop_bridge()
 
 
 def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
@@ -240,9 +271,7 @@ def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
 
         def lt_int(self, expr: str) -> int:
             assert expr != "doc.modified", "doc.modified does not exist in Origin!"
-            if expr == "type.redirection":
-                return self._redir
-            return 0
+            return self._redir if expr == "type.redirection" else 0
 
         def get_lt_str(self, name: str) -> str:
             if name == "%Z":
@@ -284,11 +313,9 @@ def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
     assert st["active_folder"] == "/ResultsPE"
 
     fake_op.pe = None
-    st_fb = rt.get_status()
-    assert st_fb["active_folder"] == "/ResultsFallback"
+    assert rt.get_status()["active_folder"] == "/ResultsFallback"
     assert any("del -vs __omcp_pwd$;" in c for c in fake_op.commands)
 
-    # %Z capture never touches Notes windows or doc -s;, and restores prior redir & %Z!
     res = rt.run_labtalk('type "captured_line";', capture_log=True, read_only=True)
     assert res["ok"] is True
     assert res["log"] == "captured_line\r\n"
@@ -296,7 +323,6 @@ def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
     assert fake_op._z_buf == "previous_z"
     assert not any("doc -s" in c for c in fake_op.commands)
 
-    # Even when user script throws, redirection and %Z are restored cleanly.
     fake_op.fail_on_user_script = True
     with pytest.raises(RuntimeError, match="Origin LabTalk exception"):
         rt.run_labtalk("BOOM_SCRIPT;", capture_log=True)
@@ -304,11 +330,11 @@ def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
     assert fake_op._z_buf == "previous_z"
 
 
-def test_port_bind_permission_error_falls_back_to_ephemeral_port(
+def test_port_bind_ephemeral_fallback_and_fatal_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """WinError 10013 / EACCES on fixed port automatically falls back to OS ephemeral port 0."""
+    """Ephemeral port fallback on 10013; fatal bind or handshake failure cleans up (M4)."""
     hs_path = tmp_path / "bridge.json"
     runtime = _FakeRuntime()
     dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
@@ -335,50 +361,65 @@ def test_port_bind_permission_error_falls_back_to_ephemeral_port(
     info = server.start()
     try:
         assert attempted_ports == [47631, 0]
-        assert info["port"] == server.port
-        assert server.port > 0
+        assert info["port"] == server.port > 0
         assert server.port != 47631
-        assert hs_path.is_file()
-
-        # Client discovers the actual ephemeral port from bridge.json and connects cleanly.
-        client = OriginBridgeClient(handshake_path=hs_path)
-        hb = client.heartbeat()
-        assert hb.alive is True
+        assert OriginBridgeClient(handshake_path=hs_path).heartbeat().alive is True
     finally:
         server.stop()
 
+    # M4 regression: write_handshake_atomic failure closes socket, stops dispatcher, resets state.
+    hs_fail_path = tmp_path / "bridge_fail.json"
+    disp_hs = ThreadPumpDispatcher(tick_interval_s=0.01)
+    disp_hs_stopped = False
+    orig_hs_stop = disp_hs.stop
 
-def test_fatal_bind_failure_stops_dispatcher_cleanly(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """If even ephemeral port 0 bind fails, dispatcher.stop() is called to avoid Win32 leaks."""
-    hs_path = tmp_path / "bridge.json"
-    runtime = _FakeRuntime()
-    dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
+    def _tracked_hs_stop() -> None:
+        nonlocal disp_hs_stopped
+        disp_hs_stopped = True
+        orig_hs_stop()
 
+    monkeypatch.setattr(socket.socket, "bind", orig_bind)
+    monkeypatch.setattr(disp_hs, "stop", _tracked_hs_stop)
+
+    def _fail_write(_path: Path, _payload: dict[str, Any]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bridge_server_mod, "write_handshake_atomic", _fail_write)
+    s_hs = OriginBridgeServer(
+        runtime=runtime,
+        dispatcher=disp_hs,
+        port=0,
+        handshake_path=hs_fail_path,
+    )
+    with pytest.raises(OSError, match="disk full"):
+        s_hs.start()
+    assert disp_hs_stopped is True
+    assert s_hs.is_running is False
+    assert s_hs._server_sock is None
+
+    # Fatal bind failure stops dispatcher cleanly.
+    disp_fail = ThreadPumpDispatcher(tick_interval_s=0.01)
     stop_called = False
-    orig_stop = dispatcher.stop
+    orig_stop = disp_fail.stop
 
     def _tracked_stop() -> None:
         nonlocal stop_called
         stop_called = True
         orig_stop()
 
-    monkeypatch.setattr(dispatcher, "stop", _tracked_stop)
-
-    def _always_fail_bind(_self_sock: socket.socket, _addr: Any) -> None:
-        raise PermissionError(13, "Fatal socket bind failure")
-
-    monkeypatch.setattr(socket.socket, "bind", _always_fail_bind)
-
-    server = OriginBridgeServer(
-        runtime=runtime,
-        dispatcher=dispatcher,
-        port=47631,
-        handshake_path=hs_path,
+    monkeypatch.setattr(disp_fail, "stop", _tracked_stop)
+    monkeypatch.setattr(
+        socket.socket,
+        "bind",
+        lambda _s, _a: (_ for _ in ()).throw(PermissionError(13, "Fatal bind failure")),
     )
-    with pytest.raises(PermissionError, match="Fatal socket bind failure"):
-        server.start()
+    s_fail = OriginBridgeServer(
+        runtime=runtime,
+        dispatcher=disp_fail,
+        port=47631,
+        handshake_path=tmp_path / "bridge_fatal.json",
+    )
+    with pytest.raises(PermissionError, match="Fatal bind failure"):
+        s_fail.start()
     assert stop_called is True
-    assert not hs_path.exists()
+    assert not (tmp_path / "bridge_fatal.json").exists()

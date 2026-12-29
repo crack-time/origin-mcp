@@ -1,8 +1,9 @@
-"""Strict mock-Win32 ctypes tests for Win32MessagePumpDispatcher (C1, C2, C3, H7, M3)."""
+"""Strict mock-Win32 ctypes tests for Win32MessagePumpDispatcher."""
 
 from __future__ import annotations
 
 import ctypes
+import importlib
 import os
 import threading
 import time
@@ -10,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from origin_mcp.bridge.dispatcher import _LIVE_WNDPROCS, Win32MessagePumpDispatcher
+from origin_mcp.bridge import dispatcher as dispatcher_mod
+from origin_mcp.bridge.dispatcher import Win32MessagePumpDispatcher
 from origin_mcp.bridge.server import OriginBridgeServer
 
 
@@ -87,11 +89,7 @@ class _FakeWin32Env:
         def _unregister_class(cname: str, _hinst: Any) -> int:
             return 1 if env.registered_classes.pop(str(cname), None) is not None else 0
 
-        def _create_window(
-            _ex: int,
-            cname: str,
-            *_rest: Any,
-        ) -> int:
+        def _create_window(_ex: int, cname: str, *_rest: Any) -> int:
             if env.fail_create_window:
                 env.last_error = 1400
                 return 0
@@ -128,9 +126,7 @@ class _FakeWin32Env:
         def _get_wnd_tid_pid(hwnd: Any, pid_ptr: Any) -> int:
             h = _as_hwnd_int(hwnd)
             pid_ptr._obj.value = os.getpid()
-            if h == env.other_tid_hwnd:
-                return env.ui_tid + 99
-            return env.ui_tid
+            return env.ui_tid + 99 if h == env.other_tid_hwnd else env.ui_tid
 
         def _get_window(hwnd: Any, cmd: int) -> int:
             h = _as_hwnd_int(hwnd)
@@ -158,8 +154,7 @@ class _FakeWin32Env:
             return len(txt)
 
         def _post_message(hwnd_ptr: Any, msg: int, wp: int, lp: int) -> int:
-            h = _as_hwnd_int(hwnd_ptr)
-            env.posted_messages.append((h, msg, wp, lp))
+            env.posted_messages.append((_as_hwnd_int(hwnd_ptr), msg, wp, lp))
             return 1
 
         class _User32:
@@ -190,7 +185,6 @@ class _FakeWin32Env:
         return _User32()
 
     def pump_all(self) -> None:
-        """Deliver all posted messages synchronously on the UI thread."""
         while self.posted_messages:
             hwnd, msg, wp, lp = self.posted_messages.pop(0)
             entry = self.windows.get(hwnd)
@@ -200,13 +194,9 @@ class _FakeWin32Env:
 
 
 def test_win32_binds_all_signatures_and_same_thread_submit_fast_path(tmp_path: Any) -> None:
-    """C1 + C2 + M3: all Win32 signatures set before use; same-thread start() gets real version."""
+    """All Win32 signatures set before use; same-thread start() gets real origin_version."""
     env = _FakeWin32Env()
-    disp = Win32MessagePumpDispatcher(
-        user32=env.user32,
-        kernel32=env.kernel32,
-        require_win32=False,
-    )
+    disp = Win32MessagePumpDispatcher(user32=env.user32, kernel32=env.kernel32, require_win32=False)
 
     class _MinRuntime:
         def get_origin_version(self) -> str:
@@ -234,22 +224,18 @@ def test_win32_binds_all_signatures_and_same_thread_submit_fast_path(tmp_path: A
     )
     t0 = time.monotonic()
     info = server.start()
-    elapsed = time.monotonic() - t0
     try:
-        # C1: No 5-second UI-thread self-deadlock AND real origin_version captured!
-        assert elapsed < 1.0
+        assert time.monotonic() - t0 < 1.0
         assert info["origin_version"] == "10.40"
-        # M3: Excluded WS_EX_TOOLWINDOW and wrong-thread window; selected Origin main window!
         assert disp.main_hwnd == env.main_hwnd
         assert disp.hwnd is not None and disp.hwnd > 0
-        # C2: 64-bit HMODULE preserved without 32-bit truncation.
         assert disp._hinstance == env.hmodule_64bit
     finally:
         server.stop()
 
 
-def test_win32_start_stop_start_unique_class_and_create_failure_cleanup() -> None:
-    """C2: Start -> Stop -> Start uses unique UUID classes and cleans up on CreateWindowExW fail."""
+def test_win32_lifecycle_unique_class_and_wndproc_pinning() -> None:
+    """Unique UUID classes, create-failure cleanup, reload-safe WNDPROC pinning, WM_NCDESTROY."""
     env = _FakeWin32Env()
     d1 = Win32MessagePumpDispatcher(user32=env.user32, kernel32=env.kernel32, require_win32=False)
     d1.start()
@@ -258,62 +244,54 @@ def test_win32_start_stop_start_unique_class_and_create_failure_cleanup() -> Non
     d1.stop()
     assert cname1 not in env.registered_classes
 
-    d2 = Win32MessagePumpDispatcher(user32=env.user32, kernel32=env.kernel32, require_win32=False)
-    d2.start()
-    cname2 = d2._class_name
-    assert cname2 is not None and cname2 != cname1
-    d2.stop()
-    assert cname2 not in env.registered_classes
-
-    # If CreateWindowExW fails, the newly registered class MUST be unregistered immediately.
     env.fail_create_window = True
-    d3 = Win32MessagePumpDispatcher(user32=env.user32, kernel32=env.kernel32, require_win32=False)
+    d_fail = Win32MessagePumpDispatcher(
+        user32=env.user32, kernel32=env.kernel32, require_win32=False
+    )
     with pytest.raises(OSError, match="CreateWindowExW"):
-        d3.start()
+        d_fail.start()
     assert env.registered_classes == {}
+    env.fail_create_window = False
 
-
-def test_win32_wndproc_pinned_until_wm_ncdestroy_and_exception_contained() -> None:
-    """C3: _LIVE_WNDPROCS stays pinned across cross-thread stop timeout until WM_NCDESTROY."""
-    env = _FakeWin32Env()
     disp = Win32MessagePumpDispatcher(user32=env.user32, kernel32=env.kernel32, require_win32=False)
     disp.start()
+    cname2 = disp._class_name
+    assert cname2 is not None and cname2 != cname1
     hwnd = disp._hwnd
     assert hwnd is not None
-    assert hwnd in _LIVE_WNDPROCS
+    assert hwnd in dispatcher_mod._LIVE_WNDPROCS
 
-    # Verify exception inside _on_ui_tick is caught by _wndproc (never escapes into Win32).
+    # H1 regression: importlib.reload(dispatcher) MUST preserve _LIVE_WNDPROCS GC pins!
+    importlib.reload(dispatcher_mod)
+    assert hwnd in dispatcher_mod._LIVE_WNDPROCS
+
     _, wndproc = env.windows[hwnd]
     orig_tick = disp._on_ui_tick
     disp._on_ui_tick = lambda *, drain: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
     assert wndproc(hwnd, Win32MessagePumpDispatcher.WM_TIMER, 0, 0) == 0
     disp._on_ui_tick = orig_tick  # type: ignore[method-assign]
 
-    # Cross-thread stop posts WM_APP_STOP; while not yet pumped, _LIVE_WNDPROCS MUST keep pin!
-    env.current_tid_fn = lambda: 2002  # background thread
+    env.current_tid_fn = lambda: 2002
     stop_thread = threading.Thread(target=disp.stop)
     stop_thread.start()
     time.sleep(0.05)
-    assert hwnd in _LIVE_WNDPROCS
+    assert hwnd in dispatcher_mod._LIVE_WNDPROCS
 
-    # Now UI thread pumps WM_APP_STOP -> DestroyWindow -> WM_NCDESTROY -> pin released!
     env.current_tid_fn = lambda: env.ui_tid
     env.pump_all()
     stop_thread.join(timeout=2.0)
     assert not stop_thread.is_alive()
-    assert hwnd not in _LIVE_WNDPROCS
+    assert hwnd not in dispatcher_mod._LIVE_WNDPROCS
 
 
 def test_win32_cancelled_work_item_never_runs_and_modal_dialog_rediscovery() -> None:
-    """H7 + M3: Timed-out queued item is cancelled and skipped; main window lazily rediscovered."""
+    """Timed-out queued item is cancelled and skipped; main window lazily rediscovered."""
     env = _FakeWin32Env()
-    env.main_window_visible = False  # Hidden at startup -> _main_hwnd is initially None!
+    env.main_window_visible = False
     disp = Win32MessagePumpDispatcher(user32=env.user32, kernel32=env.kernel32, require_win32=False)
     disp.start()
     try:
         assert disp._main_hwnd is None
-
-        # Later, main window becomes visible and a modal dialog disables it.
         env.main_window_visible = True
         env.main_window_enabled = False
         env.popup_title = "Origin Warning"
@@ -323,7 +301,6 @@ def test_win32_cancelled_work_item_never_runs_and_modal_dialog_rediscovery() -> 
         assert health.ui_blocked is True
         assert health.modal_dialog_title == "Origin Warning"
 
-        # Background thread submits a mutating task that times out while modal dialog is active.
         ran = False
 
         def _mutating_task() -> str:
@@ -335,7 +312,6 @@ def test_win32_cancelled_work_item_never_runs_and_modal_dialog_rediscovery() -> 
         with pytest.raises(TimeoutError):
             disp.submit(_mutating_task, timeout=0.05)
 
-        # User dismisses modal dialog and UI pumps all queued messages: zombie MUST NOT run!
         env.main_window_enabled = True
         env.current_tid_fn = lambda: env.ui_tid
         env.pump_all()

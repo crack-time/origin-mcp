@@ -351,25 +351,35 @@ def match_target(
         if len(exact_path_matches) > 1:
             return _raise_ambiguous(exact_path_matches, "multiple instances have the same path")
 
-    # Tier 5: Exact filename or stem (case-insensitive)
+    # Tier 5: Exact filename first; only match stem when no explicit .opju/.opj extension is given.
     if "/" not in raw and "\\" not in raw:
-        target_stem = _strip_project_ext(raw).lower()
-        name_matches = [
+        exact_name_matches = [
             inst
             for inst in instances
-            if inst.project_name != "(untitled)"
-            and (
-                inst.project_name.lower() == lower
-                or _strip_project_ext(inst.project_name).lower() == target_stem
-            )
+            if inst.project_name != "(untitled)" and inst.project_name.lower() == lower
         ]
-        if len(name_matches) == 1:
-            return name_matches[0]
-        if len(name_matches) > 1:
+        if len(exact_name_matches) == 1:
+            return exact_name_matches[0]
+        if len(exact_name_matches) > 1:
             return _raise_ambiguous(
-                name_matches,
+                exact_name_matches,
                 f"multiple Origin instances have {raw!r} open in different folders",
             )
+        if not lower.endswith((".opju", ".opj")):
+            target_stem = _strip_project_ext(raw).lower()
+            stem_matches = [
+                inst
+                for inst in instances
+                if inst.project_name != "(untitled)"
+                and _strip_project_ext(inst.project_name).lower() == target_stem
+            ]
+            if len(stem_matches) == 1:
+                return stem_matches[0]
+            if len(stem_matches) > 1:
+                return _raise_ambiguous(
+                    stem_matches,
+                    f"multiple Origin instances have {raw!r} open in different folders",
+                )
 
     # Tier 6: Unique path suffix match (e.g. 'exp1/test.opju' or 'exp1/test')
     if norm_target:
@@ -770,7 +780,7 @@ class OriginBridgeClient:
                 raw_text = cand_path.read_text(encoding="utf-8")
                 raw_data = json.loads(raw_text)
                 info = HandshakeInfo.model_validate(raw_data)
-            except (OSError, json.JSONDecodeError, ValidationError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError):
                 # Only prune corrupt/truncated files older than 1.0s to avoid mid-write races.
                 try:
                     st_chk = cand_path.stat()

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import json
 import ntpath
 import os
 import sys
@@ -63,8 +64,14 @@ _PILL_TEXT_COLOR = _rgb(0x06, 0x5F, 0x46)  # #065F46 deep emerald
 # Module-level WNDPROC pin table keyed by pill HWND integer value.
 # Prevents Python GC from collecting a live ctypes WNDPROC while Win32 owns the
 # window; entries are removed ONLY inside WM_NCDESTROY.
-_LIVE_PILL_WNDPROCS_LOCK = threading.Lock()
-_LIVE_PILL_WNDPROCS: dict[int, tuple[Any, Any]] = {}
+# Preserved across importlib.reload() so live pills never lose GC pins.
+_LIVE_PILL_WNDPROCS_LOCK: threading.Lock = (
+    globals().get("_LIVE_PILL_WNDPROCS_LOCK") or threading.Lock()
+)
+_existing_pill_wndprocs = globals().get("_LIVE_PILL_WNDPROCS")
+_LIVE_PILL_WNDPROCS: dict[int, tuple[Any, Any]] = (
+    _existing_pill_wndprocs if isinstance(_existing_pill_wndprocs, dict) else {}
+)
 
 
 def _win32_callback_factory() -> Any:
@@ -280,6 +287,7 @@ class FloatingStatusPill:
     WM_DESTROY = 0x0002
     WM_PAINT = 0x000F
     WM_ERASEBKGND = 0x0014
+    WM_ENDSESSION = 0x0016
     WM_MOUSEACTIVATE = 0x0021
     WM_NCDESTROY = 0x0082
     WM_TIMER = 0x0113
@@ -288,6 +296,7 @@ class FloatingStatusPill:
     WM_LBUTTONUP = 0x0202
     WM_RBUTTONUP = 0x0205
     WM_CAPTURECHANGED = 0x0215
+    WM_DPICHANGED = 0x02E0
     WM_APP_DESTROY = 0x8010
 
     # GDI / Menu / Monitor / DWM constants
@@ -938,11 +947,21 @@ class FloatingStatusPill:
         if msg == self.WM_RBUTTONUP:
             self._on_rbutton_up(hwnd_int)
             return 0
+        if msg == self.WM_ENDSESSION:
+            # FloatingStatusPill is a top-level WS_POPUP window, so Windows delivers
+            # broadcast WM_ENDSESSION here on logoff/restart/shutdown.
+            if wp:
+                self._notify_owner_close()
+            return 0
+        if msg == self.WM_DPICHANGED:
+            self._on_dpi_changed(hwnd_int, wp, lp)
+            return 0
         if msg == self.WM_APP_DESTROY:
             self._destroy_on_ui_thread(explicit=True)
             return 0
         if msg == self.WM_DESTROY:
             # Handle owner-triggered destruction gracefully as well as explicit teardown.
+            # Defer UnregisterClassW and _destroy_done.set() to WM_NCDESTROY.
             with self._lock:
                 timer_id = self._timer_id
                 self._timer_id = None
@@ -954,7 +973,6 @@ class FloatingStatusPill:
                 with contextlib.suppress(Exception):
                     user32.KillTimer(hwnd_ptr, timer_id)
             self._release_gdi_objects()
-            self._destroy_done.set()
             if not explicit:
                 self._notify_owner_close()
             return 0
@@ -962,8 +980,60 @@ class FloatingStatusPill:
             if hwnd_int:
                 with _LIVE_PILL_WNDPROCS_LOCK:
                     _LIVE_PILL_WNDPROCS.pop(hwnd_int, None)
-            return int(user32.DefWindowProcW(hwnd_ptr, msg, wp, lp))
+            res = int(user32.DefWindowProcW(hwnd_ptr, msg, wp, lp))
+            with self._lock:
+                class_name = self._class_name
+                self._class_name = None
+                hinstance = self._hinstance
+            if class_name:
+                with contextlib.suppress(Exception):
+                    user32.UnregisterClassW(class_name, ctypes.c_void_p(hinstance))
+            self._destroy_done.set()
+            return res
         return int(user32.DefWindowProcW(hwnd_ptr, msg, wp, lp))
+
+    def _on_dpi_changed(self, hwnd_int: int, wp: int, lp: int) -> None:
+        new_dpi = wp & 0xFFFF
+        if new_dpi < 48 or new_dpi == self._dpi:
+            return
+        old_scale = self._scale
+        self._dpi = new_dpi
+        self._scale = new_dpi / 96.0
+        self._width = max(1, round(_PILL_WIDTH_DIP * self._scale))
+        self._height = max(1, round(_PILL_HEIGHT_DIP * self._scale))
+        if not self._user_moved:
+            self._offset_x = -round((_PILL_RIGHT_GAP_DIP + _PILL_WIDTH_DIP) * self._scale)
+            self._offset_y = round(_PILL_TOP_OFFSET_DIP * self._scale)
+        elif old_scale > 0:
+            ratio = self._scale / old_scale
+            self._offset_x = round(self._offset_x * ratio)
+            self._offset_y = round(self._offset_y * ratio)
+        self._release_gdi_objects()
+        self._allocate_gdi_objects()
+        self._apply_rounded_region(hwnd_int)
+        if lp:
+            with contextlib.suppress(Exception):
+                rc = _RECT.from_address(int(lp))
+                self._user32.SetWindowPos(
+                    ctypes.c_void_p(hwnd_int),
+                    None,
+                    int(rc.left),
+                    int(rc.top),
+                    self._width,
+                    self._height,
+                    self.SWP_NOACTIVATE | self.SWP_NOZORDER,
+                )
+                self._pos = (int(rc.left), int(rc.top))
+                return
+        self._user32.SetWindowPos(
+            ctypes.c_void_p(hwnd_int),
+            None,
+            0,
+            0,
+            self._width,
+            self._height,
+            self.SWP_NOACTIVATE | self.SWP_NOZORDER | 0x0002,  # SWP_NOMOVE
+        )
 
     def _on_paint(self, hwnd_int: int) -> None:
         user32 = self._user32
@@ -1184,12 +1254,21 @@ class FloatingStatusPill:
             if self._instances_dir is not None
             else default_bridge_instances_dir()
         )
+        pids: set[int] = set()
+        candidates: list[Path] = []
         with contextlib.suppress(OSError):
             if inst_dir.is_dir():
-                count = sum(1 for p in inst_dir.glob("bridge-*.json") if p.is_file())
-                if count >= 1:
-                    return count
-        return 1
+                candidates.extend(p for p in inst_dir.glob("bridge-*.json") if p.is_file())
+        if self._instances_dir is None:
+            legacy_path = inst_dir.parent / "bridge.json"
+            if legacy_path.is_file():
+                candidates.append(legacy_path)
+        for path in candidates:
+            with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("pid") is not None:
+                    pids.add(int(raw["pid"]))
+        return max(1, len(pids))
 
     def _resolve_menu_info(self) -> tuple[str, int, int, int]:
         project_name = ""
@@ -1290,13 +1369,24 @@ class FloatingStatusPill:
                 user32.DestroyMenu(ctypes.c_void_p(hmenu_int))
 
         if selected_cmd == self.CMD_STOP and self._on_stop is not None:
-            try:
-                self._on_stop()
-            except Exception as exc:
-                append_bridge_log(
-                    f"FloatingStatusPill stop callback error: {exc}",
-                    log_path=self._log_path,
-                )
+            stop_cb = self._on_stop
+
+            def _run_stop() -> None:
+                try:
+                    stop_cb()
+                except Exception as exc:
+                    append_bridge_log(
+                        f"FloatingStatusPill stop callback error: {exc}",
+                        log_path=self._log_path,
+                    )
+
+            # Defer stop off WM_RBUTTONUP so DestroyWindow/UnregisterClassW and IO-thread join
+            # never execute synchronously inside pill_hwnd's own WNDPROC unwind.
+            threading.Thread(
+                target=_run_stop,
+                name="origin-mcp-pill-stop",
+                daemon=True,
+            ).start()
 
     def _destroy_on_ui_thread(self, *, explicit: bool = True) -> None:
         with self._lock:
@@ -1304,8 +1394,6 @@ class FloatingStatusPill:
                 self._explicit_destroy = True
             hwnd = self._hwnd
             self._hwnd = None
-            class_name = self._class_name
-            self._class_name = None
             timer_id = self._timer_id
             self._timer_id = None
             hinstance = self._hinstance
@@ -1320,6 +1408,9 @@ class FloatingStatusPill:
             with contextlib.suppress(Exception):
                 self._user32.DestroyWindow(hwnd_ptr)
         self._release_gdi_objects()
+        with self._lock:
+            class_name = self._class_name
+            self._class_name = None
         if self._user32 is not None and class_name:
             with contextlib.suppress(Exception):
                 self._user32.UnregisterClassW(class_name, ctypes.c_void_p(hinstance))

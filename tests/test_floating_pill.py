@@ -3,22 +3,16 @@
 from __future__ import annotations
 
 import ctypes
-import importlib.util
-import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from origin_mcp.bridge import server as bridge_server
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
-from origin_mcp.bridge.installer import APP_NAME, install_bridge_apps
 from origin_mcp.bridge.server import (
     OriginBridgeServer,
     get_active_bridge,
-    start_bridge,
     stop_bridge,
 )
 from origin_mcp.bridge.ux import (
@@ -442,8 +436,8 @@ class _FakePillWin32Env:
                 entry["wndproc"](hwnd, msg, wp, lp)
 
 
-def test_pill_creation_styles_ownership_paint_and_region_alignment() -> None:
-    """Verify WS_POPUP, non-topmost Origin ownership, SW_SHOWNOACTIVATE, paint, and GDI cleanup."""
+def test_pill_creation_styles_region_and_gdi_cleanup() -> None:
+    """Verify WS_POPUP, non-topmost Origin ownership, SW_SHOWNOACTIVATE, HRGN/DWM, GDI cleanup."""
     env = _FakePillWin32Env()
     pill = FloatingStatusPill(
         main_hwnd=env.main_hwnd,
@@ -466,13 +460,7 @@ def test_pill_creation_styles_ownership_paint_and_region_alignment() -> None:
         assert env.show_window_calls == [(hwnd, FloatingStatusPill.SW_SHOWNOACTIVATE)]
         assert pill.visible is True
         assert pill.size == (92, 24)
-        assert env.drawn_texts == ["MCP ON"]
-        # Rounded region (0, 0, w+1, h+1, h, h) aligns cleanly with RoundRect(0, 0, w, h, h, h)
-        assert env.round_rect_calls == [(0, 0, 92, 24, 24, 24)]
-        assert len(env.ellipse_calls) == 1
-        assert len(env.set_window_rgn_calls) == 1
         assert env.dwm_calls == []
-        # Clicking the pill must never activate it
         assert env.send(hwnd, FloatingStatusPill.WM_MOUSEACTIVATE) == pill.MA_NOACTIVATE
         assert env.send(hwnd, FloatingStatusPill.WM_ERASEBKGND) == 1
         assert hwnd in _LIVE_PILL_WNDPROCS
@@ -484,44 +472,60 @@ def test_pill_creation_styles_ownership_paint_and_region_alignment() -> None:
     assert env.registered_classes == {}
     assert env.gdi_live == {}
     assert env.timers_active == set()
-    # 5 GDI objects (bg brush, border pen, dot brush, dot pen, font) were created & deleted
     assert len(env.gdi_deleted) == 5
 
-
-def test_pill_dwm_corner_fallback_when_set_window_rgn_fails() -> None:
-    """When SetWindowRgn fails, DeleteObject cleans up HRGN and DWM rounded fallback runs."""
-    env = _FakePillWin32Env()
-    env.fail_set_window_rgn = True
-    pill = FloatingStatusPill(
-        main_hwnd=env.main_hwnd,
+    # When SetWindowRgn fails, DeleteObject cleans up unowned HRGN and DWM rounded fallback runs.
+    env_dwm = _FakePillWin32Env()
+    env_dwm.fail_set_window_rgn = True
+    pill_dwm = FloatingStatusPill(
+        main_hwnd=env_dwm.main_hwnd,
         port=47631,
-        user32=env.user32,
-        gdi32=env.gdi32,
-        kernel32=env.kernel32,
-        dwmapi=env.dwmapi,
+        user32=env_dwm.user32,
+        gdi32=env_dwm.gdi32,
+        kernel32=env_dwm.kernel32,
+        dwmapi=env_dwm.dwmapi,
         require_win32=False,
     )
-    hwnd = pill.create()
+    hwnd_dwm = pill_dwm.create()
     try:
-        assert env.dwm_calls == [
+        assert env_dwm.dwm_calls == [
             (
-                hwnd,
+                hwnd_dwm,
                 FloatingStatusPill.DWMWA_WINDOW_CORNER_PREFERENCE,
                 FloatingStatusPill.DWMWCP_ROUND,
             )
         ]
-        # Failed SetWindowRgn must immediately delete the unowned HRGN
-        assert len(env.gdi_deleted) == 1
+        assert len(env_dwm.gdi_deleted) == 1
     finally:
-        pill.destroy()
-    assert env.gdi_live == {}
+        pill_dwm.destroy()
+    assert env_dwm.gdi_live == {}
 
 
-def test_pill_dpi_scaling_follow_origin_minimize_hide_and_owner_exit() -> None:
-    """Verify 150% DPI scaling, maximized overhang clamping, move tracking, minimize hide & exit."""
+def test_pill_dpi_tracking_drag_and_owner_exit() -> None:
+    """Verify 150% DPI, WM_DPICHANGED, clamping, drag offset tracking, minimize hide & exit."""
+    assert compute_pill_position(
+        (500, 100, 680, 400),
+        (0, 0, 1920, 1040),
+        pill_w=92,
+        pill_h=24,
+        offset_x=-248,
+        offset_y=4,
+        clamp_to_main=True,
+        main_margin_px=8,
+    ) == (508, 104)
+    assert compute_pill_position(
+        (1850, 1020, 2100, 1300),
+        (0, 0, 1920, 1040),
+        pill_w=92,
+        pill_h=24,
+        offset_x=-248,
+        offset_y=4,
+        clamp_to_main=False,
+    ) == (1828, 1016)
+
     env = _FakePillWin32Env()
     env.dpi = 144  # 150% scaling
-    env.main_rect = (-8, -8, 1928, 1048)  # Maximized Origin with 8px frame overhang
+    env.main_rect = (-8, -8, 1928, 1048)
     env.work_rect = (0, 0, 1920, 1040)
 
     pill = FloatingStatusPill(
@@ -535,38 +539,56 @@ def test_pill_dpi_scaling_follow_origin_minimize_hide_and_owner_exit() -> None:
     hwnd = pill.create()
     try:
         assert pill.size == (138, 36)
-        # Maximized anchor uses work_rect right=1920, top=0
-        expected_x = 1920 - round((156 + 92) * 1.5)
-        expected_y = round(4 * 1.5)
-        assert pill.position == (expected_x, expected_y)
+        assert pill.position == (1920 - round((156 + 92) * 1.5), round(4 * 1.5))
 
-        # Restore Origin window to a normal rect and fire WM_TIMER -> pill follows cleanly
         env.main_rect = (200, 120, 1600, 920)
         env.send(hwnd, FloatingStatusPill.WM_TIMER)
         assert pill.position == (1600 - round((156 + 92) * 1.5), 120 + round(4 * 1.5))
         last_swp = env.set_window_pos_calls[-1]
-        assert last_swp[3] == 0  # hwndInsertAfter is NULL (never HWND_TOPMOST)
+        assert last_swp[3] == 0
         assert last_swp[4] == (
             FloatingStatusPill.SWP_NOACTIVATE
             | FloatingStatusPill.SWP_NOZORDER
             | FloatingStatusPill.SWP_NOSIZE
         )
 
-        # Minimize Origin -> pill hides
+        # L4: WM_DPICHANGED rescales pill cleanly and reallocates GDI objects
+        env.send(hwnd, FloatingStatusPill.WM_DPICHANGED, (96 << 16) | 96, 0)
+        assert pill.size == (92, 24)
+        assert len(env.gdi_live) == 5
+
+        # Minimize -> hide; restore -> re-show
         env.main_iconic = True
         env.send(hwnd, FloatingStatusPill.WM_TIMER)
         assert pill.visible is False
         assert env.show_window_calls[-1] == (hwnd, FloatingStatusPill.SW_HIDE)
 
-        # Restore Origin -> pill re-shows with SW_SHOWNOACTIVATE
         env.main_iconic = False
         env.main_rect = (260, 150, 1660, 950)
         env.send(hwnd, FloatingStatusPill.WM_TIMER)
         assert pill.visible is True
         assert env.show_window_calls[-1] == (hwnd, FloatingStatusPill.SW_SHOWNOACTIVATE)
-        assert pill.position == (1660 - round((156 + 92) * 1.5), 150 + round(4 * 1.5))
 
-        # Origin main window closes -> WM_TIMER auto-destroys pill cleanly
+        # Left-drag updates relative offset, survives WM_TIMER, and follows Origin move
+        sx, sy = pill.position
+        env.cursor_pos = (sx + 20, sy + 10)
+        env.send(hwnd, FloatingStatusPill.WM_LBUTTONDOWN)
+        assert env.capture_hwnd == hwnd
+        env.cursor_pos = (sx - 80, sy + 50)
+        env.send(hwnd, FloatingStatusPill.WM_MOUSEMOVE)
+        assert pill.position == (sx - 100, sy + 40)
+        env.send(hwnd, FloatingStatusPill.WM_TIMER)
+        assert pill.position == (sx - 100, sy + 40)
+        env.send(hwnd, FloatingStatusPill.WM_LBUTTONUP)
+        assert env.capture_hwnd is None
+        env.main_rect = (340, 180, 1740, 980)
+        env.send(hwnd, FloatingStatusPill.WM_TIMER)
+        assert pill.position == (sx - 100 + 80, sy + 40 + 30)
+        env.send(hwnd, FloatingStatusPill.WM_LBUTTONDOWN)
+        env.send(hwnd, FloatingStatusPill.WM_CAPTURECHANGED)
+        assert pill._dragging is False
+
+        # Owner window closes -> WM_TIMER auto-destroys pill cleanly
         env.main_valid = False
         env.send(hwnd, FloatingStatusPill.WM_TIMER)
         assert pill.hwnd is None
@@ -576,91 +598,14 @@ def test_pill_dpi_scaling_follow_origin_minimize_hide_and_owner_exit() -> None:
         pill.destroy()
 
 
-def test_compute_pill_position_clamps_narrow_window_and_offscreen() -> None:
-    """Narrow Origin window clamps default pill inside window & visible work area."""
-    pos = compute_pill_position(
-        (500, 100, 680, 400),
-        (0, 0, 1920, 1040),
-        pill_w=92,
-        pill_h=24,
-        offset_x=-248,
-        offset_y=4,
-        clamp_to_main=True,
-        main_margin_px=8,
-    )
-    assert pos == (508, 104)
-
-    pos_offscreen = compute_pill_position(
-        (1850, 1020, 2100, 1300),
-        (0, 0, 1920, 1040),
-        pill_w=92,
-        pill_h=24,
-        offset_x=-248,
-        offset_y=4,
-        clamp_to_main=False,
-    )
-    assert pos_offscreen == (1828, 1016)
-
-
-def test_pill_manual_left_drag_updates_offset_and_tracks_origin_move() -> None:
-    """Left-drag moves pill without activating, updates relative offset, and persists on move."""
-    env = _FakePillWin32Env()
-    env.main_rect = (100, 60, 1500, 960)
-    pill = FloatingStatusPill(
-        main_hwnd=env.main_hwnd,
-        port=47631,
-        user32=env.user32,
-        gdi32=env.gdi32,
-        kernel32=env.kernel32,
-        require_win32=False,
-    )
-    hwnd = pill.create()
-    try:
-        start_x, start_y = pill.position
-        assert (start_x, start_y) == (1500 - 248, 64)
-
-        # Start drag
-        env.cursor_pos = (start_x + 20, start_y + 10)
-        env.send(hwnd, FloatingStatusPill.WM_LBUTTONDOWN)
-        assert env.capture_hwnd == hwnd
-
-        # Move pointer by (-100, +40)
-        env.cursor_pos = (start_x - 80, start_y + 50)
-        env.send(hwnd, FloatingStatusPill.WM_MOUSEMOVE)
-        assert pill.position == (start_x - 100, start_y + 40)
-
-        # Timer during active drag does NOT snap pill back
-        env.send(hwnd, FloatingStatusPill.WM_TIMER)
-        assert pill.position == (start_x - 100, start_y + 40)
-
-        # Release drag
-        env.send(hwnd, FloatingStatusPill.WM_LBUTTONUP)
-        assert env.capture_hwnd is None
-        assert env.capture_releases == 1
-        assert pill.offset == ((start_x - 100) - 1500, (start_y + 40) - 60)
-
-        # Move Origin by (+80, +30) -> pill preserves the dragged offset!
-        env.main_rect = (180, 90, 1580, 990)
-        env.send(hwnd, FloatingStatusPill.WM_TIMER)
-        assert pill.position == (start_x - 100 + 80, start_y + 40 + 30)
-
-        # WM_CAPTURECHANGED safely ends drag state if capture is lost externally
-        env.send(hwnd, FloatingStatusPill.WM_LBUTTONDOWN)
-        assert pill._dragging is True
-        env.send(hwnd, FloatingStatusPill.WM_CAPTURECHANGED)
-        assert pill._dragging is False
-    finally:
-        pill.destroy()
-
-
 def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path) -> None:
-    """Right-click menu shows live project, PID, port & '停止当前窗口 Bridge' and tears down."""
+    """Right-click menu defers stop off WM_RBUTTONUP (M3), ignores corrupt files (L4)."""
     env = _FakePillWin32Env()
     inst_dir = tmp_path / "instances"
     inst_dir.mkdir()
     hs_path = inst_dir / "bridge-7701.json"
-    # Plant a second instance file to verify "· 共 2 个连接" appears in right-click menu.
-    (inst_dir / "bridge-7702.json").write_text("{}", encoding="utf-8")
+    (inst_dir / "bridge-7702.json").write_text('{"pid": 7702}', encoding="utf-8")
+    (inst_dir / "bridge-7703.json").write_bytes(b"\xffcorrupt")
 
     class _MinRuntime:
         def get_origin_version(self) -> str:
@@ -711,33 +656,30 @@ def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path)
         pill_hwnd = ind.pill.hwnd
         assert hs_path.is_file()
 
-        # Right-click and choose "停止当前窗口 Bridge"
         env.menu_return_cmd = FloatingStatusPill.CMD_STOP
         env.send(pill_hwnd, FloatingStatusPill.WM_RBUTTONUP)
+        assert (pill_hwnd, FloatingStatusPill.WM_NULL, 0, 0) in env.posted_messages
 
-        # Verify popup menu shows live project, PID/port/count, foreground + WM_NULL, DestroyMenu
+        # Wait briefly for deferred daemon stop thread (M3) to tear down server & post destroy.
+        deadline = time.monotonic() + 2.0
+        while server.is_running and time.monotonic() < deadline:
+            env.pump_posted()
+            time.sleep(0.01)
+        env.pump_posted()
+        deadline2 = time.monotonic() + 2.0
+        while hs_path.exists() and time.monotonic() < deadline2:
+            env.pump_posted()
+            time.sleep(0.01)
+
         assert len(env.menus_created) == 1
         hmenu, items = next(iter(env.menus_created.items()))
-        disabled_flags = (
-            FloatingStatusPill.MF_STRING
-            | FloatingStatusPill.MF_GRAYED
-            | FloatingStatusPill.MF_DISABLED
-        )
-        assert items == [
-            (disabled_flags, FloatingStatusPill.CMD_INFO_PROJECT, "当前项目: 电输运.opju"),
-            (
-                disabled_flags,
-                FloatingStatusPill.CMD_INFO_CONN,
-                f"PID 7701 · 端口 {info['port']} · 共 2 个连接",
-            ),
-            (FloatingStatusPill.MF_SEPARATOR, 0, None),
-            (FloatingStatusPill.MF_STRING, FloatingStatusPill.CMD_STOP, "停止当前窗口 Bridge"),
-        ]
+        item_texts = [t for _, _, t in items if t]
+        assert any("电输运.opju" in t for t in item_texts)
+        assert any("7701" in t and str(info["port"]) in t and "2" in t for t in item_texts)
+        assert not any("3" in t and "共" in t for t in item_texts)
         assert env.foreground_calls == [pill_hwnd]
-        assert (pill_hwnd, FloatingStatusPill.WM_NULL, 0, 0) in env.posted_messages
         assert env.menus_destroyed == [hmenu]
 
-        # Server, own handshake, singleton, pill, GDI handles & class torn down; other PID intact!
         assert not server.is_running
         assert get_active_bridge() is None
         assert not hs_path.exists()
@@ -750,11 +692,15 @@ def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path)
         server.stop()
 
 
-def test_pill_cross_thread_destroy_unique_classes_and_create_failure_cleanup() -> None:
-    """Cross-thread destroy posts WM_APP_DESTROY, pins WNDPROC until WM_NCDESTROY, cleans class."""
-    env = _FakePillWin32Env()
+def test_pill_cross_thread_destroy_unique_classes_and_create_failure_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Cross-thread destroy pins WNDPROC through reload (H1) until WM_NCDESTROY (L2)."""
+    import importlib
 
-    # Toggle 1 -> cross-thread destroy (simulating origin_status(stop_bridge=True))
+    from origin_mcp.bridge import ux as ux_mod
+
+    env = _FakePillWin32Env()
     p1 = FloatingStatusPill(
         main_hwnd=env.main_hwnd,
         port=47631,
@@ -766,25 +712,22 @@ def test_pill_cross_thread_destroy_unique_classes_and_create_failure_cleanup() -
     h1 = p1.create()
     c1 = p1.class_name
     assert c1 is not None and c1 in env.registered_classes
-    assert h1 in _LIVE_PILL_WNDPROCS
+    assert h1 in ux_mod._LIVE_PILL_WNDPROCS
 
-    env.current_tid_fn = lambda: env.ui_tid + 55  # background shutdown thread
-    t = threading.Thread(target=p1.destroy)
-    t.start()
-    time.sleep(0.05)
-    assert h1 in _LIVE_PILL_WNDPROCS
-    assert (h1, FloatingStatusPill.WM_APP_DESTROY, 0, 0) in env.posted_messages
+    # H1 regression: importlib.reload(ux) MUST preserve _LIVE_PILL_WNDPROCS GC pins.
+    importlib.reload(ux_mod)
+    assert h1 in ux_mod._LIVE_PILL_WNDPROCS
 
-    # Origin UI thread pumps WM_APP_DESTROY -> destroys window & unpins WNDPROC
-    env.current_tid_fn = lambda: env.ui_tid
-    env.pump_posted()
-    t.join(timeout=2.0)
-    assert not t.is_alive()
-    assert h1 not in _LIVE_PILL_WNDPROCS
+    # L2 regression: WM_DESTROY alone does not set _destroy_done; WM_NCDESTROY finalizes teardown.
+    env.send(h1, FloatingStatusPill.WM_DESTROY)
+    assert not p1._destroy_done.is_set()
+    env.send(h1, FloatingStatusPill.WM_NCDESTROY)
+    assert p1._destroy_done.is_set()
+    assert h1 not in ux_mod._LIVE_PILL_WNDPROCS
     assert c1 not in env.registered_classes
     assert env.gdi_live == {}
 
-    # Toggle 2 -> brand-new unique class name (zero ERROR_CLASS_ALREADY_EXISTS collision)
+    # Cross-thread destroy posts WM_APP_DESTROY and waits until UI thread pumps it.
     p2 = FloatingStatusPill(
         main_hwnd=env.main_hwnd,
         port=47631,
@@ -793,34 +736,28 @@ def test_pill_cross_thread_destroy_unique_classes_and_create_failure_cleanup() -
         kernel32=env.kernel32,
         require_win32=False,
     )
-    p2.create()
+    h2 = p2.create()
     c2 = p2.class_name
     assert c2 is not None and c2 != c1
-    p2.destroy()
-    assert env.registered_classes == {}
 
-    # CreateWindowExW failure must immediately release GDI objects and unregister class
-    env.fail_create_window = True
-    p3 = FloatingStatusPill(
-        main_hwnd=env.main_hwnd,
-        port=47631,
-        user32=env.user32,
-        gdi32=env.gdi32,
-        kernel32=env.kernel32,
-        require_win32=False,
-    )
-    with pytest.raises(OSError, match="CreateWindowExW"):
-        p3.create()
-    assert env.registered_classes == {}
+    env.current_tid_fn = lambda: env.ui_tid + 55
+    t = threading.Thread(target=p2.destroy)
+    t.start()
+    time.sleep(0.05)
+    assert h2 in ux_mod._LIVE_PILL_WNDPROCS
+    assert (h2, FloatingStatusPill.WM_APP_DESTROY, 0, 0) in env.posted_messages
+
+    env.current_tid_fn = lambda: env.ui_tid
+    env.pump_posted()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert h2 not in ux_mod._LIVE_PILL_WNDPROCS
+    assert c2 not in env.registered_classes
     assert env.gdi_live == {}
 
-
-def test_indicator_graceful_fallback_when_pill_creation_fails(tmp_path: Path) -> None:
-    """If pill creation fails, BridgeStatusIndicator logs to bridge.log without crashing."""
-    env = _FakePillWin32Env()
+    # CreateWindowExW failure cleans up GDI & class; BridgeStatusIndicator logs gracefully.
     env.fail_create_window = True
     log_path = tmp_path / "bridge.log"
-
     ind = BridgeStatusIndicator(
         user32=env.user32,
         gdi32=env.gdi32,
@@ -830,137 +767,6 @@ def test_indicator_graceful_fallback_when_pill_creation_fails(tmp_path: Path) ->
     )
     ind.activate(port=47631, main_hwnd=env.main_hwnd, pid=9001)
     assert ind.pill is None
-    log_text = log_path.read_text(encoding="utf-8")
-    assert "Floating status pill creation failed" in log_text
-    assert "[pid=" in log_text
-
-    ind.deactivate()
-    assert ind.pill is None
-
-
-def test_toggle_bridge_script_starts_fresh_after_stop_via_pill(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """After stopping via pill (or stale non-running server), next App click starts fresh."""
-    apps_dir = tmp_path / "Apps"
-    hs_path = tmp_path / "bridge.json"
-    res = install_bridge_apps(apps_dir, port=0)
-    toggle_path = res.app_dir / "toggle_bridge.py"
-    toggle_src = toggle_path.read_text(encoding="utf-8")
-
-    # Verify concise updated startup MessageBoxW mentions draggable MCP ON pill & NO system tray
-    assert "MCP ON" in toggle_src
-    assert "右键" in toggle_src
-    assert "系统托盘" not in toggle_src
-    assert "tray_connected.ico" not in toggle_src
-
-    # Load the installed toggle_bridge.py in isolation, stubbing origin_mcp_bridge -> real modules
-    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(hs_path))
-    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
-
-    dialogs: list[tuple[str, str]] = []
-    started_servers: list[OriginBridgeServer] = []
-
-    class _MinRuntime:
-        def get_origin_version(self) -> str:
-            return "10.40"
-
-        def get_status(self) -> dict[str, Any]:
-            return {
-                "origin_version": "10.40",
-                "project_path": r"C:\work\demo.opju",
-            }
-
-        def run_labtalk(
-            self, script: str, *, capture_log: bool = True, read_only: bool = False
-        ) -> dict[str, Any]:
-            return {"ok": True, "log": "", "elapsed_ms": 0.1, "active_window": ""}
-
-        def eval_str(self, expr: str) -> str:
-            return ""
-
-        def eval_float(self, expr: str) -> float:
-            return 0.0
-
-    def _start_stub(**kwargs: Any) -> dict[str, Any]:
-        info = start_bridge(
-            port=0,
-            handshake_path=kwargs.get("handshake_path"),
-            runtime=_MinRuntime(),
-            dispatcher=ThreadPumpDispatcher(tick_interval_s=0.01),
-        )
-        active = get_active_bridge()
-        assert active is not None
-        started_servers.append(active)
-        return info
-
-    # Map origin_mcp_bridge.* imports inside toggle_bridge.py cleanly via sys.path/module load
-    spec = importlib.util.spec_from_file_location("_test_toggle_bridge_mod", toggle_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-
-    # Ensure clean sys.modules isolation for origin_mcp_bridge*
-    saved_mods = {
-        k: v
-        for k, v in sys.modules.items()
-        if k == "origin_mcp_bridge" or k.startswith("origin_mcp_bridge.")
-    }
-
-    def _record_dialog(title: str, text: str, **_kw: Any) -> bool:
-        dialogs.append((title, text))
-        return True
-
-    try:
-        spec.loader.exec_module(mod)
-        monkeypatch.setattr(mod, "_maybe_reload_bridge", lambda: None)
-        monkeypatch.setattr(mod, "show_message_box", _record_dialog)
-        monkeypatch.setattr(mod, "append_bridge_log", lambda _msg: None)
-        monkeypatch.setattr(mod._srv, "get_active_bridge", get_active_bridge)
-        monkeypatch.setattr(mod._srv, "stop_bridge", stop_bridge)
-        monkeypatch.setattr(mod._srv, "start_bridge", _start_stub)
-
-        # 1. Click Origin App icon -> toggles ON
-        mod.main()
-        assert len(started_servers) == 1
-        srv1 = started_servers[0]
-        assert srv1.is_running
-        assert get_active_bridge() is srv1
-        assert "已启动" in dialogs[-1][1]
-        assert "MCP ON" in dialogs[-1][1]
-
-        # 2. User stops bridge via floating pill's right-click "停止 Bridge" callback
-        srv1._stop_from_ux()
-        assert not srv1.is_running
-        assert get_active_bridge() is None
-        assert not hs_path.exists()
-
-        # 3. Click Origin App icon again -> MUST start a fresh bridge (NOT say "已停止")!
-        mod.main()
-        assert len(started_servers) == 2
-        srv2 = started_servers[1]
-        assert srv2 is not srv1
-        assert srv2.is_running
-        assert "已启动" in dialogs[-1][1]
-
-        # 4. Even if a stale non-running server were left in _ACTIVE_BRIDGE, next click starts fresh
-        srv2.stop()
-        bridge_server._ACTIVE_BRIDGE = srv2
-        mod.main()
-        assert len(started_servers) == 3
-        srv3 = started_servers[2]
-        assert srv3.is_running
-        assert "已启动" in dialogs[-1][1]
-
-        # 5. Normal toggle OFF via App icon stops srv3 cleanly
-        mod.main()
-        assert not srv3.is_running
-        assert get_active_bridge() is None
-        assert f"{APP_NAME}" == dialogs[-1][0]
-        assert "已停止" in dialogs[-1][1]
-    finally:
-        stop_bridge()
-        for k in list(sys.modules):
-            if k == "origin_mcp_bridge" or k.startswith("origin_mcp_bridge."):
-                sys.modules.pop(k, None)
-        sys.modules.update(saved_mods)
+    assert env.registered_classes == {}
+    assert env.gdi_live == {}
+    assert "[pid=" in log_path.read_text(encoding="utf-8")

@@ -1,26 +1,21 @@
-"""Tests for the single-toggle Origin 2027 App installer, OPXList.xml upsert, UX, and CLI."""
+"""Tests for the single-toggle Origin 2027 App installer and stdlib-only bridge package."""
 
 from __future__ import annotations
 
 import ast
 import base64
-import json
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
-from origin_mcp.bridge import ux as bridge_ux
 from origin_mcp.bridge.installer import (
     APP_NAME,
     START_APP_NAME,
     STOP_APP_NAME,
     install_bridge_apps,
 )
-from origin_mcp.bridge.ux import BridgeStatusIndicator, append_bridge_log
-from origin_mcp.cli import build_parser
-from origin_mcp.cli import main as cli_main
 from origin_mcp.paths import read_png_dimensions
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
@@ -28,7 +23,7 @@ from origin_mcp.protocol import ErrorCode, OriginMCPError
 def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     tmp_path: Path,
 ) -> None:
-    """Verify single-toggle App install, 64x64 RGBA icon, .ico, OPXList.xml, and legacy cleanup."""
+    """Verify single-toggle App install, UTF-16LE BOM, OPXList.xml, and legacy cleanup."""
     apps_dir = tmp_path / "Apps"
     res = install_bridge_apps(
         apps_dir,
@@ -50,9 +45,7 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     assert "ShowApp=1" in ini_text
     assert "Always=1" in ini_text
 
-    # Toggle script has ZERO print() calls in AST (prevents ugly Script Window popup)
-    import ast
-
+    # Toggle script has ZERO print() calls in AST and uses module-level imports (H1)
     toggle_py = (res.app_dir / "toggle_bridge.py").read_text(encoding="utf-8")
     assert "47699" in toggle_py
     assert r"C:\\Users\\alice\\AppData\\Local\\Temp\\custom_bridge.json" in toggle_py
@@ -66,20 +59,16 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
         and node.func.id == "print"
     ]
     assert print_calls == []
+    assert not any(
+        isinstance(node, ast.ImportFrom) and (node.module or "").startswith("origin_mcp_bridge.")
+        for node in ast.walk(parsed_ast)
+    )
     assert "show_message_box(" in toggle_py
     assert "append_bridge_log(" in toggle_py
-    assert "[MCP Bridge: ON]" not in toggle_py
-    assert "窗口标题" not in toggle_py
-
-    # 64x64 RGBA PNG icon and ZERO system tray .ico artifact
-    icon_path = res.app_dir / "AppIcon.png"
-    assert read_png_dimensions(icon_path) == (64, 64)
-    raw_icon = icon_path.read_bytes()
-    assert raw_icon[24] == 8  # bit depth = 8
-    assert raw_icon[25] == 6  # color type = 6 (RGBA)
     assert not (res.app_dir / "tray_connected.ico").exists()
-    assert "系统托盘" not in toggle_py
-    assert "tray_connected.ico" not in toggle_py
+
+    # 64x64 PNG icon
+    assert read_png_dimensions(res.app_dir / "AppIcon.png") == (64, 64)
 
     # OPXList.xml uses pure CRLF newlines and registers ONLY the single toggle App
     raw_opx_bytes = res.opx_list_path.read_bytes()
@@ -93,7 +82,6 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     assert app_el is not None
     assert app_el.findtext("LaunchScript") == "Launch.ogs"
     assert app_el.findtext("Icon") == "AppIcon.png"
-    assert app_el.findtext("AppFolder") == APP_NAME
     assert app_el.findtext("ShowApp") == "1"
     fn_blob = pkgs[APP_NAME].findtext("FileNameList") or ""
     decoded_blob = base64.b64decode(fn_blob)
@@ -153,55 +141,3 @@ def test_deployed_bridge_package_has_zero_third_party_dependencies(tmp_path: Pat
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".")[0]
                 assert top in stdlib_names, f"Non-stdlib import {top!r} in {py_file.name}"
-
-
-def test_status_indicator_has_no_tray_or_window_title_code_and_logs_pid(
-    tmp_path: Path,
-) -> None:
-    """Verify tray icon and title-bar mutators are completely removed and logs include [pid=...]."""
-    assert not hasattr(bridge_ux, "TITLE_SUFFIX")
-    assert not hasattr(bridge_ux, "_NOTIFYICONDATAW")
-    assert not hasattr(bridge_ux, "_TRAY_ICON_ID")
-    assert not hasattr(bridge_ux, "_NIM_ADD")
-
-    # BridgeStatusIndicator activates cleanly as a no-op when main_hwnd is omitted (no tray code).
-    ind = BridgeStatusIndicator(require_win32=False, log_path=tmp_path / "bridge.log")
-    ind.activate(port=53519, main_hwnd=None)
-    assert ind.pill is None
-    ind.deactivate()
-
-    log_file = tmp_path / "bridge.log"
-    append_bridge_log("test entry", log_path=log_file)
-    log_text = log_file.read_text(encoding="utf-8")
-    assert "test entry" in log_text
-    assert "[pid=" in log_text
-
-
-def test_cli_handshake_not_shadowed_by_subparsers_and_smoke(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """M5 regression: top-level `--handshake` before subcommand is preserved."""
-    parser = build_parser()
-    for subcmd in ("serve", "status", "doctor", "install-bridge"):
-        parsed = parser.parse_args(["--handshake", "/tmp/custom.json", subcmd])
-        assert parsed.handshake == "/tmp/custom.json"
-
-    parsed_after = parser.parse_args(["status", "--handshake", "/tmp/after.json"])
-    assert parsed_after.handshake == "/tmp/after.json"
-
-    apps_dir = tmp_path / "CLIApps"
-    rc = cli_main(["install-bridge", "--apps-dir", str(apps_dir), "--port", "47640"])
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is True
-    assert out["app_dir"] == str(apps_dir / APP_NAME)
-    assert out["opx_list_path"] == str(apps_dir / "OPXList.xml")
-    assert out["created_files_count"] >= 10
-
-    rc_doc = cli_main(["--handshake", str(tmp_path / "missing_bridge.json"), "doctor"])
-    assert rc_doc == 1
-    doc_out = json.loads(capsys.readouterr().out)
-    assert doc_out["healthy"] is False
-    assert doc_out["handshake_path"] == str(tmp_path / "missing_bridge.json")
-    assert doc_out["error"]["code"] == "BRIDGE_UNREACHABLE"

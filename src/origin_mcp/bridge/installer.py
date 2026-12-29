@@ -312,18 +312,8 @@ if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
 import origin_mcp_bridge.server as _srv  # noqa: E402
-from origin_mcp_bridge.ux import (  # noqa: E402
-    append_bridge_log,
-    format_project_display_name,
-    show_message_box,
-)
-from origin_mcp_bridge.wire import (  # noqa: E402
-    PROTOCOL_VERSION,
-    default_bridge_instance_path,
-    recv_frame,
-    remove_handshake_if_owned,
-    send_frame,
-)
+import origin_mcp_bridge.ux as _ux  # noqa: E402
+import origin_mcp_bridge.wire as _wire  # noqa: E402
 
 
 def _maybe_reload_bridge() -> None:
@@ -341,6 +331,15 @@ def _maybe_reload_bridge() -> None:
         mod = sys.modules.get(mod_name)
         if mod is not None:
             importlib.reload(mod)
+
+
+def _format_project_label(project_path: str) -> str:
+    fmt = getattr(_ux, "format_project_display_name", None)
+    if callable(fmt):
+        return str(fmt(project_path))
+    if project_path:
+        return Path(project_path).name
+    return "(untitled)"
 
 
 def _stop_via_rpc(hs_path: Path, *, expected_pid: int) -> dict[str, object] | None:
@@ -363,22 +362,24 @@ def _stop_via_rpc(hs_path: Path, *, expected_pid: int) -> dict[str, object] | No
     try:
         with socket.create_connection((host, port), timeout=1.5) as sock:
             sock.settimeout(1.5)
-            send_frame(
+            _wire.send_frame(
                 sock,
                 {{
-                    "protocol_version": PROTOCOL_VERSION,
+                    "protocol_version": _wire.PROTOCOL_VERSION,
                     "request_id": uuid.uuid4().hex,
                     "token": token,
                     "method": "stop_bridge",
                     "params": {{}},
                 }},
             )
-            resp = recv_frame(sock)
+            resp = _wire.recv_frame(sock)
             if bool(resp.get("ok")):
                 return info
             return None
     except Exception:
-        remove_handshake_if_owned(hs_path, expected_pid=expected_pid, expected_token=token)
+        remove_fn = getattr(_wire, "remove_handshake_if_owned", None)
+        if callable(remove_fn):
+            remove_fn(hs_path, expected_pid=expected_pid, expected_token=token)
         return None
 
 
@@ -386,24 +387,25 @@ def main() -> None:
     current_pid = os.getpid()
     hs_override = (os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE") or "").strip()
     hs_path = Path(hs_override) if hs_override else {hs_expr}
-    effective_hs = (
-        hs_path if hs_path is not None else default_bridge_instance_path(pid=current_pid)
-    )
 
     try:
-        # 1. If already running in THIS Origin process, toggle OFF cleanly.
+        # 1. If already running in THIS Origin process, toggle OFF cleanly (legacy-safe).
         active = _srv.get_active_bridge()
         if active is not None:
             if active.is_running:
                 stopped_port = active.port
-                stopped_pid = active.pid
-                proj_label, _ = active.get_live_project_info()
+                stopped_pid = int(getattr(active, "pid", current_pid))
+                get_proj = getattr(active, "get_live_project_info", None)
+                if callable(get_proj):
+                    proj_label, _ = get_proj()
+                else:
+                    proj_label = _format_project_label("")
                 _srv.stop_bridge()
-                append_bridge_log(
+                _ux.append_bridge_log(
                     f"Bridge toggled OFF (in-process, port={{stopped_port}}, "
                     f"project={{proj_label}})."
                 )
-                show_message_box(
+                _ux.show_message_box(
                     "{APP_NAME}",
                     "Origin MCP Bridge 已停止\\n\\n"
                     f"• 当前项目：{{proj_label}}\\n"
@@ -413,17 +415,27 @@ def main() -> None:
                 return
             _srv.stop_bridge()
 
+        # Reload updated modules BEFORE resolving v0.2.0+ attributes from _wire / _ux.
+        _maybe_reload_bridge()
+        default_inst_fn = getattr(_wire, "default_bridge_instance_path", None)
+        if hs_path is not None:
+            effective_hs = hs_path
+        elif callable(default_inst_fn):
+            effective_hs = Path(default_inst_fn(pid=current_pid))
+        else:
+            effective_hs = Path(_wire.default_bridge_handshake_path())
+
         # 2. Same-PID loopback fallback ONLY (verifies pid == os.getpid() before connecting).
         stopped_info = _stop_via_rpc(effective_hs, expected_pid=current_pid)
         if stopped_info is not None:
             stopped_port = int(stopped_info.get("port", 0))
-            proj_label = format_project_display_name(
+            proj_label = _format_project_label(
                 str(stopped_info.get("initial_project_path") or "")
             )
-            append_bridge_log(
+            _ux.append_bridge_log(
                 f"Bridge toggled OFF (same-PID loopback RPC, port={{stopped_port}})."
             )
-            show_message_box(
+            _ux.show_message_box(
                 "{APP_NAME}",
                 "Origin MCP Bridge 已停止\\n\\n"
                 f"• 当前项目：{{proj_label}}\\n"
@@ -432,8 +444,7 @@ def main() -> None:
             )
             return
 
-        # 3. Not running in this Origin window -> reload updated modules and toggle ON!
-        _maybe_reload_bridge()
+        # 3. Not running in this Origin window -> toggle ON with reloaded modules!
         port = int(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}"))
         info = _srv.start_bridge(
             port=port,
@@ -441,12 +452,12 @@ def main() -> None:
         )
         bound_port = int(info["port"])
         bound_pid = int(info["pid"])
-        proj_label = format_project_display_name(str(info.get("initial_project_path") or ""))
-        append_bridge_log(
+        proj_label = _format_project_label(str(info.get("initial_project_path") or ""))
+        _ux.append_bridge_log(
             f"Bridge toggled ON on {{info['host']}}:{{bound_port}} "
             f"(pid={{bound_pid}}, Origin={{info['origin_version']}}, project={{proj_label}})."
         )
-        show_message_box(
+        _ux.show_message_box(
             "{APP_NAME}",
             "Origin MCP Bridge 已启动\\n\\n"
             f"• 当前项目：{{proj_label}}\\n"
@@ -455,8 +466,8 @@ def main() -> None:
             "• 再次点击 Origin MCP Bridge 图标或右键浮标即可停止当前窗口 Bridge",
         )
     except Exception as exc:
-        append_bridge_log(f"Toggle error: {{exc}}\\n{{traceback.format_exc()}}")
-        show_message_box(
+        _ux.append_bridge_log(f"Toggle error: {{exc}}\\n{{traceback.format_exc()}}")
+        _ux.show_message_box(
             "{APP_NAME} — Error",
             f"Origin MCP Bridge 操作失败：\\n{{exc}}\\n\\n详见 bridge.log",
             is_error=True,

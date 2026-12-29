@@ -31,7 +31,7 @@ from origin_mcp.paths import (
 )
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.server import create_server
-from origin_mcp.tools.implementations import origin_status
+from origin_mcp.tools.implementations import origin_status, status_from_discovery
 
 
 def _configure_stdio_utf8() -> None:
@@ -224,7 +224,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         report["bridge_heartbeat"] = only.heartbeat.model_dump(mode="json")
 
     try:
-        st = origin_status(client, timeout_s=4.0)
+        st = status_from_discovery(client, disc)
         report["origin_status"] = st.model_dump(mode="json")
     except OriginMCPError as exc:
         report["error"] = exc.to_dict()

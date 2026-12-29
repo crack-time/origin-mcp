@@ -205,26 +205,45 @@ class OriginBridgeServer:
             self._started_at_iso = datetime.now(UTC).isoformat()
             self._running = True
 
-            payload = self.handshake_payload()
-            write_handshake_atomic(self._handshake_path, payload)
+            try:
+                payload = self.handshake_payload()
+                write_handshake_atomic(self._handshake_path, payload)
 
-            # Activate Origin-owned floating status pill.
-            with contextlib.suppress(Exception):
-                self._indicator.activate(
-                    port=self._bound_port,
-                    main_hwnd=getattr(self._dispatcher, "main_hwnd", None),
-                    pid=self._pid,
-                    on_stop=self._stop_from_ux,
-                    on_owner_close=self._stop_from_owner_close,
-                    get_status_info=self._get_pill_menu_info,
+                # Activate Origin-owned floating status pill.
+                with contextlib.suppress(Exception):
+                    self._indicator.activate(
+                        port=self._bound_port,
+                        main_hwnd=getattr(self._dispatcher, "main_hwnd", None),
+                        pid=self._pid,
+                        on_stop=self._stop_from_ux,
+                        on_owner_close=self._stop_from_owner_close,
+                        get_status_info=self._get_pill_menu_info,
+                    )
+
+                io_thread = threading.Thread(
+                    target=self._accept_loop,
+                    name="origin-mcp-bridge-io",
+                    daemon=True,
                 )
-
-            self._io_thread = threading.Thread(
-                target=self._accept_loop,
-                name="origin-mcp-bridge-io",
-                daemon=True,
-            )
-            self._io_thread.start()
+                self._io_thread = io_thread
+                io_thread.start()
+            except Exception:
+                self._running = False
+                self._stopping = False
+                self._server_sock = None
+                self._io_thread = None
+                with contextlib.suppress(Exception):
+                    self._indicator.deactivate()
+                with contextlib.suppress(OSError):
+                    sock.close()
+                with contextlib.suppress(Exception):
+                    self._dispatcher.stop()
+                remove_handshake_if_owned(
+                    self._handshake_path,
+                    expected_pid=self._pid,
+                    expected_token=self._token,
+                )
+                raise
             return payload
 
     def _bind_listener_socket(self) -> socket.socket:
@@ -306,38 +325,43 @@ class OriginBridgeServer:
         with _ACTIVE_LOCK:
             if _ACTIVE_BRIDGE is self:
                 _ACTIVE_BRIDGE = None
+        # Hold _shutdown_lock ONLY to flip state and atomically steal sock/io_thread so a
+        # concurrent UI-thread shutdown callback never deadlocks waiting on pill/dispatcher join.
         with self._shutdown_lock:
-            if not self._running and self._server_sock is None:
-                remove_handshake_if_owned(
-                    self._handshake_path,
-                    expected_pid=self._pid,
-                    expected_token=self._token,
-                )
-                return
+            sock = self._server_sock
+            io_thread = self._io_thread
+            was_active = self._running or sock is not None or io_thread is not None
             self._running = False
             self._stopping = True
             self._stop_event.set()
-
-            sock = self._server_sock
             self._server_sock = None
-            if sock is not None:
-                with contextlib.suppress(OSError):
-                    sock.close()
-
-            if self._io_thread is not None and self._io_thread is not threading.current_thread():
-                self._io_thread.join(timeout=2.0)
             self._io_thread = None
 
-            try:
-                with contextlib.suppress(Exception):
-                    self._indicator.deactivate()
-                self._dispatcher.stop()
-            finally:
-                remove_handshake_if_owned(
-                    self._handshake_path,
-                    expected_pid=self._pid,
-                    expected_token=self._token,
-                )
+        if not was_active:
+            remove_handshake_if_owned(
+                self._handshake_path,
+                expected_pid=self._pid,
+                expected_token=self._token,
+            )
+            return
+
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+        if io_thread is not None and io_thread is not threading.current_thread():
+            io_thread.join(timeout=2.0)
+
+        try:
+            with contextlib.suppress(Exception):
+                self._indicator.deactivate()
+            self._dispatcher.stop()
+        finally:
+            remove_handshake_if_owned(
+                self._handshake_path,
+                expected_pid=self._pid,
+                expected_token=self._token,
+            )
 
     def _accept_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -652,4 +676,7 @@ def stop_bridge() -> bool:
     return True
 
 
-atexit.register(stop_bridge)
+_ATEXIT_REGISTERED: bool = bool(globals().get("_ATEXIT_REGISTERED", False))
+if not _ATEXIT_REGISTERED:
+    atexit.register(stop_bridge)
+    _ATEXIT_REGISTERED = True

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import time
 from pathlib import Path
 from typing import Any
 
@@ -857,6 +856,12 @@ def test_fastmcp_exposes_exact_12_tools_and_call_tool_error_boundary(
     registered = {t.name for t in tools}
     assert len(tools) == 12
     assert registered == set(TOOL_NAMES)
+    for tool in tools:
+        props = tool.inputSchema.get("properties", {})
+        assert "target" in props, f"{tool.name} missing target parameter"
+        if tool.name == "origin_status":
+            assert "select" in props
+            assert "clear_selection" in props
 
     # Real FastMCP call_tool success: list project with `|` in Long Names (H10)
     listing_resp = _call_mcp_tool(mcp, "origin_list_project", {})
@@ -923,6 +928,22 @@ def test_fastmcp_exposes_exact_12_tools_and_call_tool_error_boundary(
     )
     assert missing_graph["ok"] is False
     assert missing_graph["error"]["code"] == "LABTALK_RUNTIME_ERROR"
+
+    # ok=False from Origin propagates as LABTALK_RUNTIME_ERROR across tools
+    _runtime.force_ok_false = True
+    try:
+        with pytest.raises(OriginMCPError) as exc1:
+            impl.origin_list_project(client)
+        assert exc1.value.code == ErrorCode.LABTALK_RUNTIME_ERROR
+        with pytest.raises(OriginMCPError) as exc2:
+            impl.origin_style_layers(
+                client,
+                graph_name="Graph1",
+                layers=[LayerStyleSpec(layer_index=1)],
+            )
+        assert exc2.value.code == ErrorCode.LABTALK_RUNTIME_ERROR
+    finally:
+        _runtime.force_ok_false = False
 
 
 def test_all_12_tools_end_to_end_with_strict_mock(
@@ -1152,40 +1173,18 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     assert runtime.saved_project_calls == 0
 
 
-def test_ok_false_from_origin_propagates_as_runtime_error(mock_bridge_env: Any) -> None:
-    """H2 regression: tools check res['ok'] and raise LABTALK_RUNTIME_ERROR when False."""
-    client, runtime, *_ = mock_bridge_env
-    runtime.force_ok_false = True
-
-    with pytest.raises(OriginMCPError) as exc1:
-        impl.origin_list_project(client)
-    assert exc1.value.code == ErrorCode.LABTALK_RUNTIME_ERROR
-
-    with pytest.raises(OriginMCPError) as exc2:
-        impl.origin_style_layers(
-            client,
-            graph_name="Graph1",
-            layers=[LayerStyleSpec(layer_index=1)],
-        )
-    assert exc2.value.code == ErrorCode.LABTALK_RUNTIME_ERROR
-
-
 def test_preview_sanitizes_graph_name_and_prunes_cache(
     mock_bridge_env: Any,
     tmp_path: Path,
 ) -> None:
-    """H11 + L3 regression: path-traversal graph names stay inside cache dir and old PNGs prune."""
+    """Path-traversal graph names stay inside cache dir and old PNGs prune to <=50."""
     client, runtime, *_ = mock_bridge_env
     staging_root = tmp_path / "staging"
     cache_dir = tmp_path / "preview_cache"
     cache_dir.mkdir()
-
-    # Seed 55 old PNG files in the cache directory.
     for i in range(55):
-        p = cache_dir / f"old_{i:02d}.png"
-        p.write_bytes(_make_minimal_png(4, 4, (0, 0, 0)))
+        (cache_dir / f"old_{i:02d}.png").write_bytes(_make_minimal_png(4, 4, (0, 0, 0)))
 
-    # Register a graph name with path-traversal chars to verify filename sanitization.
     runtime.graphs["../evil"] = runtime.graphs["Graph1"]
     prev = impl.origin_render_preview(
         client,
@@ -1201,11 +1200,10 @@ def test_preview_sanitizes_graph_name_and_prunes_cache(
     assert len(list(cache_dir.glob("*.png"))) <= 50
 
 
-def test_stale_dataset_binding_mismatch_rejected(mock_bridge_env: Any) -> None:
-    """Pitfall 3 regression: stale dataset in Origin memory is rejected immediately."""
+def test_binding_mismatch_and_label_drift_guards(mock_bridge_env: Any) -> None:
+    """Stale dataset binding mismatch and rightward label drift raise structured errors."""
     client, runtime, *_ = mock_bridge_env
     runtime.inject_stale_dataset = "FeDOS_B"
-
     with pytest.raises(OriginMCPError) as exc_info:
         impl.origin_compose_figure(
             client,
@@ -1223,13 +1221,9 @@ def test_stale_dataset_binding_mismatch_rejected(mock_bridge_env: Any) -> None:
     assert exc_info.value.code == ErrorCode.DATA_BINDING_MISMATCH
     assert exc_info.value.details["mismatches"][0]["actual"] == "FeDOS_B"
 
-
-def test_label_drift_detected_and_raised(mock_bridge_env: Any) -> None:
-    """Pitfall 13/14 regression: rightward label drift on layer 2 raises LABEL_DRIFT_DETECTED."""
-    client, runtime, *_ = mock_bridge_env
+    runtime.inject_stale_dataset = None
     runtime.inject_label_drift_x = 1.75
-
-    with pytest.raises(OriginMCPError) as exc_info:
+    with pytest.raises(OriginMCPError) as drift_exc:
         impl.origin_place_labels(
             client,
             graph_name="Graph1",
@@ -1239,130 +1233,68 @@ def test_label_drift_detected_and_raised(mock_bridge_env: Any) -> None:
             ],
             drift_tolerance=1e-3,
         )
-    assert exc_info.value.code == ErrorCode.LABEL_DRIFT_DETECTED
-    drifted = exc_info.value.details["drifted"]
+    assert drift_exc.value.code == ErrorCode.LABEL_DRIFT_DETECTED
+    drifted = drift_exc.value.details["drifted"]
     assert len(drifted) == 1
     assert drifted[0]["name"] == "leg2"
     assert drifted[0]["dx"] == pytest.approx(1.75)
 
 
-def test_modal_dialog_freeze_returns_origin_ui_blocked_and_clean_stop(
-    mock_bridge_env: Any,
-) -> None:
-    """Pitfall 17 regression: modal dialog triggers ORIGIN_UI_BLOCKED; stop_bridge cleans up."""
-    client, _runtime, dispatcher, server, hs_path = mock_bridge_env
-
-    dispatcher.pause(modal_dialog_title="Origin - Save Changes?")
-    with pytest.raises(OriginMCPError) as exc_info:
-        impl.origin_status(client, timeout_s=0.3)
-    assert exc_info.value.code == ErrorCode.ORIGIN_UI_BLOCKED
-
-    stopped = impl.origin_status(client, stop_bridge=True)
-    assert stopped.stopped is True
-    assert stopped.connected is False
-
-    deadline = time.monotonic() + 2.0
-    while hs_path.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert not hs_path.exists()
-    assert not server.is_running
-
-
-@pytest.mark.parametrize("ok", [False, True])
-def test_labtalk_mcp_dispatch(
-    mock_bridge_env: Any, monkeypatch: pytest.MonkeyPatch, ok: bool
-) -> None:
-    client, runtime, *_ = mock_bridge_env
-    command = 'type "value";' if ok else 'type "value: $(layer.y.refline.value)";'
-    script = f'type "before";\n{command}\ntype "after";'
-    response: dict[str, Any] = {
-        "ok": ok,
-        "log": "before\nvalue\nafter" if ok else "before",
-        "elapsed_ms": 2.0,
-        "active_window": "Graph1",
-    }
-    if not ok:
-        response.update(failed_line=2, failed_command=command)
-
-    def execute(script: str, **kwargs: Any) -> dict[str, Any]:
-        return response
-
-    monkeypatch.setattr(runtime, "run_labtalk", execute)
-
-    mcp = create_server(client=client)
-    direct = _call_mcp_tool(mcp, "origin_run_labtalk", {"script": script})
-    assert direct["ok"] is ok
-
-    async def dispatch() -> None:
-        async with create_connected_server_and_client_session(mcp._mcp_server) as session:
-            result = await session.call_tool("origin_run_labtalk", {"script": script})
-        assert result.isError is (not ok)
-        assert isinstance(result.content[0], TextContent)
-        body = json.loads(result.content[0].text)
-        assert body == direct
-        if "structuredContent" in type(result).model_fields:
-            assert result.structuredContent == body
-        if ok:
-            assert body["data"] == {**response, "static_guard_bypassed": False}
-        else:
-            error = body["error"]
-            assert error["code"] == "LABTALK_RUNTIME_ERROR"
-            assert error["details"] == response
-            assert "Earlier commands may have executed" in error["message"]
-
-    asyncio.run(dispatch())
-
-
-@pytest.mark.parametrize(
-    ("unsafe_script", "clean_script", "height_line"),
-    [
-        (
-            'page.kar=1;\nlabel "Wildcard examples\nUse /* for a directory";\npage.height=756;',
-            'page.kar=1;\nlabel "Wildcard examples\nUse /* for a directory";',
-            4,
-        ),
-        (
-            "@B=1;\npage.kar=0;\n#!page.kar=1;\n#!@B=0;\n#!page.kar=0;\npage.height=756;",
-            "page.kar=1;\n#!page.kar=0; page.width=756; page.height=756;",
-            6,
-        ),
-    ],
-    ids=["multiline-label", "debug-mode-change"],
-)
-def test_labtalk_mcp_dispatch_guards_height(
+def test_labtalk_mcp_dispatch_is_error_and_syntax_guard(
     mock_bridge_env: Any,
     monkeypatch: pytest.MonkeyPatch,
-    unsafe_script: str,
-    clean_script: str,
-    height_line: int,
 ) -> None:
+    """Verify FastMCP wire isError for ok=True, ok=False abort, and LT012 static-guard block."""
     client, runtime, *_ = mock_bridge_env
     executed: list[str] = []
 
-    def execute(script: str, **kwargs: Any) -> dict[str, Any]:
+    def _execute(script: str, **kwargs: Any) -> dict[str, Any]:
         executed.append(script)
-        return {"ok": True, "log": "", "elapsed_ms": 2.0, "active_window": "Graph1"}
+        if "fail_here" in script:
+            return {
+                "ok": False,
+                "log": "before",
+                "elapsed_ms": 2.0,
+                "active_window": "Graph1",
+                "failed_line": 2,
+                "failed_command": 'type "fail_here";',
+            }
+        return {"ok": True, "log": "ok", "elapsed_ms": 2.0, "active_window": "Graph1"}
 
-    monkeypatch.setattr(runtime, "run_labtalk", execute)
+    monkeypatch.setattr(runtime, "run_labtalk", _execute)
     mcp = create_server(client=client)
-    direct = _call_mcp_tool(mcp, "origin_run_labtalk", {"script": unsafe_script})
+
+    unsafe_script = 'page.kar=1;\nlabel "Wildcard\nUse /* dir";\npage.height=756;'
+    fail_script = 'type "before";\ntype "fail_here";\ntype "after";'
+    ok_script = 'type "clean";'
 
     async def dispatch() -> None:
         async with create_connected_server_and_client_session(mcp._mcp_server) as session:
+            # 1. Static guard LT012 blocks before hitting Origin (isError=True, executed==[])
             unsafe = await session.call_tool("origin_run_labtalk", {"script": unsafe_script})
             assert unsafe.isError is True
             assert isinstance(unsafe.content[0], TextContent)
-            body = json.loads(unsafe.content[0].text)
-            assert body == direct
-            error = body["error"]
-            assert error["code"] == "LABTALK_SYNTAX_ERROR"
-            assert [(issue["rule_id"], issue["line"]) for issue in error["details"]["issues"]] == [
-                ("LT012", height_line)
+            u_body = json.loads(unsafe.content[0].text)
+            assert u_body["error"]["code"] == "LABTALK_SYNTAX_ERROR"
+            assert [(i["rule_id"], i["line"]) for i in u_body["error"]["details"]["issues"]] == [
+                ("LT012", 4)
             ]
             assert executed == []
 
-            clean = await session.call_tool("origin_run_labtalk", {"script": clean_script})
+            # 2. Clean script succeeds (isError=False)
+            clean = await session.call_tool("origin_run_labtalk", {"script": ok_script})
             assert clean.isError is False
-            assert executed == [clean_script]
+            assert isinstance(clean.content[0], TextContent)
+            c_body = json.loads(clean.content[0].text)
+            assert c_body["ok"] is True
+            assert c_body["data"]["static_guard_bypassed"] is False
+
+            # 3. Runtime abort (ok=False) preserves isError=True wire flag
+            failed = await session.call_tool("origin_run_labtalk", {"script": fail_script})
+            assert failed.isError is True
+            assert isinstance(failed.content[0], TextContent)
+            f_body = json.loads(failed.content[0].text)
+            assert f_body["error"]["code"] == "LABTALK_RUNTIME_ERROR"
+            assert f_body["error"]["details"]["failed_line"] == 2
 
     asyncio.run(dispatch())

@@ -23,8 +23,12 @@ T = TypeVar("T")
 # Module-level WNDPROC pin table keyed by HWND integer value.
 # Prevents Python GC from freeing a live ctypes WNDPROC thunk while Win32 still
 # owns the HWND_MESSAGE window; entries are removed ONLY inside WM_NCDESTROY.
-_LIVE_WNDPROCS_LOCK = threading.Lock()
-_LIVE_WNDPROCS: dict[int, tuple[Any, Any]] = {}
+# Preserved across importlib.reload() so live windows never lose GC pins.
+_LIVE_WNDPROCS_LOCK: threading.Lock = globals().get("_LIVE_WNDPROCS_LOCK") or threading.Lock()
+_existing_wndprocs = globals().get("_LIVE_WNDPROCS")
+_LIVE_WNDPROCS: dict[int, tuple[Any, Any]] = (
+    _existing_wndprocs if isinstance(_existing_wndprocs, dict) else {}
+)
 
 
 @dataclass(frozen=True)
@@ -443,6 +447,9 @@ class Win32MessagePumpDispatcher(UiDispatcher):
                     self._teardown_on_ui_thread()
                     return 0
                 if msg == self.WM_ENDSESSION:
+                    # NOTE: HWND_MESSAGE windows do not receive broadcast WM_ENDSESSION on real
+                    # Windows (top-level FloatingStatusPill handles OS shutdown/logoff); keep this
+                    # handler only as a defensive fallback / direct-dispatch hook.
                     if wp:
                         with self._lock:
                             cb = self._on_shutdown
