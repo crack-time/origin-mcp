@@ -6,6 +6,23 @@
 
 Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and **Windows embedded single-toggle bridge App (`Origin MCP Bridge`)**, engineered for deterministic scientific plotting in both **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** setups.
 
+## First install (recommended)
+
+Paste this into an AI coding assistant that can run local commands, or use the [manual setup](#manual-setup).
+
+```text
+Deploy origin-mcp on this machine. Identify my MCP client and where it launches stdio servers (Windows or WSL). Ask if unclear.
+In that environment, install missing Git, uv and Python 3.11+ where possible. Ensure the tool directory is on PATH and run these commands.
+uv tool install git+https://github.com/crack-time/origin-mcp@v0.2.0
+origin-mcp install-bridge --replace
+Check the installer's ok result, Launch.ogs under app_dir and the Origin MCP Bridge entry in opx_list_path.
+Merge origin-mcp serve into the client's actual config format, preserving other settings. Read it back and verify the executable resolves for the client.
+Run origin-mcp doctor and report version, runtime mode and paths. BRIDGE_UNREACHABLE is expected before activation.
+Never close or restart Origin or enable the bridge, even for tests. If needed, tell me to refresh the gallery or save open projects before restarting Origin myself.
+I choose whether to click Origin MCP Bridge in the Apps Gallery of each window.
+Only after I enable it, you may check connectivity with read-only origin-mcp status.
+```
+
 ---
 
 ## Why a Clean-Room 12-Tool Architecture?
@@ -85,23 +102,16 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 
 ---
 
-## Installation
+## Manual setup
 
-`origin-mcp` supports **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** as first-class runtime modes, auto-detected at startup (`win-to-win` vs `wsl-to-win`).
-
-### 1. Install `origin-mcp`
-
-**Native Windows (PowerShell / cmd.exe, Python 3.11+):**
-
-```powershell
-uv tool install git+https://github.com/crack-time/origin-mcp
-```
-
-**WSL / Linux (Bash / zsh, Python 3.11+):**
+Use Git, uv and Python 3.11+ where your MCP client launches servers (Windows or WSL).
 
 ```bash
-uv tool install git+https://github.com/crack-time/origin-mcp
+uv tool install git+https://github.com/crack-time/origin-mcp@v0.2.0
+origin-mcp install-bridge --replace
 ```
+
+For upgrades, stop running bridges, install the desired version and rerun `origin-mcp install-bridge --replace`. It replaces the current App and removes the legacy two-App installation.
 
 **Development / editable install (either platform):**
 
@@ -111,27 +121,11 @@ cd /path/to/origin-mcp
 uv sync --dev
 ```
 
-### 2. Install the Windows Origin Embedded Bridge App
+From a dev checkout, prefix `origin-mcp` commands with `uv run`.
 
-Run from **Windows PowerShell** (auto-detects `%LOCALAPPDATA%\OriginLab\Apps`) or **WSL** (auto-detects `/mnt/c/Users/<user>/AppData/Local/OriginLab/Apps`). This generates the `Origin MCP Bridge` single-toggle App + 64x64 RGBA icon, registers it in `OPXList.xml`, and cleans up any legacy two-app install when `--replace` is passed:
+### Configure your MCP client
 
-```bash
-origin-mcp install-bridge --replace
-```
-
-*(If running from a dev checkout without `uv tool install`, prefix commands with `uv run`.)*
-
-### 3. Toggle the Bridge Inside Origin 2026/2027
-
-1. Restart Origin (or refresh the Apps Gallery) so **Origin MCP Bridge** appears.
-2. Click **Origin MCP Bridge** in the Apps Gallery to toggle **ON** for that Origin window (repeat in as many Origin windows as needed):
-   - A native confirmation dialog reports the current project name, PID, and active loopback port.
-   - An Origin-owned draggable **`MCP ON`** floating status pill appears near that Origin window's top-right caption area (right-click to inspect live project/PID/port or click **停止当前窗口 Bridge**).
-3. Click **Origin MCP Bridge** again, right-click the **`MCP ON`** pill -> **停止当前窗口 Bridge**, close the Origin window, or run `origin-mcp status --stop [--target <selector|all>]` to stop cleanly.
-
-### 4. Configure Your MCP Client
-
-Add `origin-mcp` as a stdio MCP server in your client configuration (for example, Claude Code, Codex, Antigravity, or any MCP-compatible client):
+Add the stdio server `origin-mcp serve` using your client's format. Preserve existing settings. These JSON examples apply to clients using `mcpServers`.
 
 **Native Windows (`win-to-win`):**
 
@@ -185,15 +179,21 @@ Or invoke a local dev checkout via `uv` on either platform:
 }
 ```
 
+### Optional per-window activation
+
+If the App is missing, refresh the Apps Gallery. If a restart is needed, save open projects before restarting Origin yourself. Click **Origin MCP Bridge** in the Apps Gallery only in the Origin 2026/2027 windows you choose. **MCP ON** indicates activation. Click the App again to stop it.
+
 ---
 
 ## Diagnostics & Live Verification
+
+`doctor` cannot confirm App registration. Check the installer returned `ok: true`, `app_dir` contains `Launch.ogs`, and `OPXList.xml` at `opx_list_path` includes `Label="Origin MCP Bridge"`. With no live bridge, `doctor` exits 1 with `BRIDGE_UNREACHABLE`. That alone does not indicate installation failure.
 
 ```bash
 # Check runtime_mode (win-to-win / wsl-to-win), path detection, Apps dir, per-PID registry, and all live bridges
 origin-mcp doctor
 
-# List all live Origin instances (or inspect a specific one with --target)
+# After activation, list live bridges (or inspect a specific one with --target)
 origin-mcp status
 origin-mcp status --target "示例.opju"
 

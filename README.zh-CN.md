@@ -6,6 +6,23 @@
 
 从零设计、面向论文发表级的 **Origin / OriginPro (2026/2027) MCP 服务器**与 **Windows 内置单开关桥接应用（`Origin MCP Bridge`）**，专为 **原生 Windows（Win-to-Win）** 与 **WSL-to-Windows（WSL-to-Win）** 环境下的确定性科研绘图打造。
 
+## 首次安装（推荐）
+
+将以下指令复制给能在本机执行命令的 AI 编程助手。也可以[手动安装](#手动安装)。
+
+```text
+请直接在本机部署 origin-mcp。找出我使用的 MCP 客户端及其启动 stdio 服务的环境（Windows 或 WSL），不确定时先问我。
+在该环境中尽可能补装 Git、uv 和 Python 3.11+，确保工具目录在 PATH 中，再执行以下命令。
+uv tool install git+https://github.com/crack-time/origin-mcp@v0.2.0
+origin-mcp install-bridge --replace
+核对安装结果中的 ok、app_dir 下的 Launch.ogs 和 opx_list_path 中的 Origin MCP Bridge 注册项。
+按客户端实际格式合并 origin-mcp serve 配置，保留其他设置，回读配置并核实启动路径。
+运行 origin-mcp doctor，报告版本、运行模式和路径。启用前出现 BRIDGE_UNREACHABLE 属正常现象。
+不要关闭或重启 Origin，也不要开启桥接器，包括测试时。如有需要，提醒我刷新应用库或先保存打开的项目再自行重启 Origin。
+由我决定是否在选定窗口的 Apps Gallery 点击 Origin MCP Bridge。
+仅在我启用后，才可用 origin-mcp status 只读验证连接。
+```
+
 ---
 
 ## 为什么采用精简的 12 工具净室架构？
@@ -83,23 +100,16 @@
 
 ---
 
-## 安装指南
+## 手动安装
 
-`origin-mcp` 原生支持 **Windows（Win-to-Win）** 与 **WSL-to-Windows（WSL-to-Win）** 两种一等运行模式，并在启动时自动检测（`win-to-win` 或 `wsl-to-win`）。
-
-### 1. 安装 `origin-mcp`
-
-**原生 Windows（PowerShell / cmd.exe，Python 3.11+）：**
-
-```powershell
-uv tool install git+https://github.com/crack-time/origin-mcp
-```
-
-**WSL / Linux（Bash / zsh，Python 3.11+）：**
+在 MCP 客户端启动服务的环境（Windows 或 WSL）中准备 Git、uv 和 Python 3.11+。
 
 ```bash
-uv tool install git+https://github.com/crack-time/origin-mcp
+uv tool install git+https://github.com/crack-time/origin-mcp@v0.2.0
+origin-mcp install-bridge --replace
 ```
+
+升级时先停止正在运行的桥接器，安装目标版本后重新运行 `origin-mcp install-bridge --replace`。该命令会替换现有应用并清理旧版双应用。
 
 **开发 / 可编辑模式安装（双平台通用）：**
 
@@ -109,27 +119,11 @@ cd /path/to/origin-mcp
 uv sync --dev
 ```
 
-### 2. 安装 Windows Origin 内置桥接应用
+开发环境中请在 `origin-mcp` 命令前加 `uv run`。
 
-在 **Windows PowerShell**（自动检测 `%LOCALAPPDATA%\OriginLab\Apps`）或 **WSL**（自动检测 `/mnt/c/Users/<user>/AppData/Local/OriginLab/Apps`）中运行以下命令。该命令会生成 `Origin MCP Bridge` 单开关应用与 64x64 RGBA 图标，在 `OPXList.xml` 中完成注册，并在传入 `--replace` 时自动清理旧版双应用安装：
+### 配置 MCP 客户端
 
-```bash
-origin-mcp install-bridge --replace
-```
-
-*（如果未通过 `uv tool install` 安装、而是直接在开发仓库中运行，请在命令前加上 `uv run`。）*
-
-### 3. 在 Origin 2026/2027 中启停桥接器
-
-1. 重启 Origin（或刷新应用库 Apps Gallery），即可看到 **Origin MCP Bridge**。
-2. 点击应用库中的 **Origin MCP Bridge** 即可切换当前 Origin 窗口为 **开启（ON）**（可在任意多个 Origin 窗口中重复操作）：
-   - 原生确认弹窗会报告当前项目名称、PID 与活跃回环端口。
-   - 该 Origin 窗口右上角标题栏附近会出现归属于该窗口、可拖动的 **`MCP ON`** 浮动状态胶囊（右键可查看实时项目/PID/端口，或点击 **停止当前窗口 Bridge**）。
-3. 再次点击 **Origin MCP Bridge**、右键 **`MCP ON`** 胶囊并点击 **停止当前窗口 Bridge**、直接关闭该 Origin 窗口，或运行 `origin-mcp status --stop [--target <selector|all>]`，均可优雅停止桥接器。
-
-### 4. 配置 MCP 客户端
-
-在你的 MCP 客户端（如 Claude Code、Codex、Antigravity 或任意兼容 MCP 的客户端）配置中将 `origin-mcp` 添加为 stdio MCP 服务器：
+按客户端格式添加 stdio 服务 `origin-mcp serve`，保留其他设置。以下示例适用于使用 `mcpServers` 的 JSON 配置。
 
 **原生 Windows（`win-to-win`）：**
 
@@ -183,15 +177,21 @@ origin-mcp install-bridge --replace
 }
 ```
 
+### 按需启用桥接器
+
+如果应用未显示，请刷新 Apps Gallery。若需重启 Origin，请先保存打开的项目，再自行重启。在你选择的 Origin 2026/2027 窗口中点击 **Origin MCP Bridge** 即可启用。出现 **MCP ON** 表示已开启，再次点击应用即可关闭。
+
 ---
 
 ## 诊断与实时验证
+
+`doctor` 无法确认应用注册。请检查安装结果中 `ok` 是否为 `true`、`app_dir` 下是否有 `Launch.ogs`，以及 `opx_list_path` 指向的 `OPXList.xml` 是否含有 `Label="Origin MCP Bridge"`。没有在线桥接器时，`doctor` 返回退出码 1 和 `BRIDGE_UNREACHABLE`，这本身不表示安装失败。
 
 ```bash
 # 检查运行模式（win-to-win / wsl-to-win）、路径检测、Apps 目录、按 PID 注册表及全部在线桥接器状态
 origin-mcp doctor
 
-# 列出全部在线 Origin 实例（或通过 --target 检查指定实例）
+# 启用后列出在线桥接器（或通过 --target 检查指定实例）
 origin-mcp status
 origin-mcp status --target "示例.opju"
 
