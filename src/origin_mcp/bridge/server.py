@@ -121,17 +121,8 @@ class OriginBridgeServer:
             except Exception:
                 self._origin_version = "unknown"
 
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                sock.bind((self._host, self._requested_port))
-                sock.listen(16)
-                sock.settimeout(0.2)
-                self._bound_port = int(sock.getsockname()[1])
-            except Exception:
-                sock.close()
-                self._dispatcher.stop()
-                raise
+            sock = self._bind_listener_socket()
+            self._bound_port = int(sock.getsockname()[1])
 
             self._server_sock = sock
             self._started_monotonic = time.monotonic()
@@ -148,6 +139,41 @@ class OriginBridgeServer:
             )
             self._io_thread.start()
             return payload
+
+    def _bind_listener_socket(self) -> socket.socket:
+        """Bind loopback TCP socket, automatically falling back to OS ephemeral port 0.
+
+        On Windows with Hyper-V / WSL2 enabled, fixed high ports can fall inside Windows'
+        dynamic excluded port ranges (WinError 10013 / EACCES) or be occupied (EADDRINUSE).
+        Falling back to ``(host, 0)`` guarantees a clean non-excluded port recorded in
+        ``bridge.json``. On fatal bind failure, stops the UI dispatcher to avoid leaking
+        Win32 timers or message windows.
+        """
+        candidate_ports = (
+            [self._requested_port]
+            if self._requested_port == 0
+            else [
+                self._requested_port,
+                0,
+            ]
+        )
+        last_exc: OSError | None = None
+        for port in candidate_ports:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((self._host, port))
+                sock.listen(16)
+                sock.settimeout(0.2)
+                return sock
+            except OSError as exc:
+                last_exc = exc
+                with contextlib.suppress(OSError):
+                    sock.close()
+
+        self._dispatcher.stop()
+        assert last_exc is not None
+        raise last_exc
 
     def handshake_payload(self) -> dict[str, Any]:
         """Return the handshake JSON dictionary written to ``bridge.json``."""

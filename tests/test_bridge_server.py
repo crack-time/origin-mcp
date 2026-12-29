@@ -338,3 +338,83 @@ def test_embedded_origin_runtime_dirty_check_pe_search_and_clean_doc() -> None:
         rt.run_labtalk("BOOM_SCRIPT;", capture_log=True)
     assert fake_op.notes_created[-1].destroyed is True
     assert any(c.startswith("type.redirection = 1;") for c in fake_op.commands[-2:])
+
+
+def test_port_bind_permission_error_falls_back_to_ephemeral_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WinError 10013 / EACCES on fixed port automatically falls back to OS ephemeral port 0."""
+    hs_path = tmp_path / "bridge.json"
+    runtime = _FakeRuntime()
+    dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
+
+    orig_bind = socket.socket.bind
+    attempted_ports: list[int] = []
+
+    def _patched_bind(self_sock: socket.socket, addr: Any) -> None:
+        if isinstance(addr, tuple) and len(addr) == 2:
+            port = int(addr[1])
+            attempted_ports.append(port)
+            if port == 47631:
+                raise PermissionError(13, "WinError 10013 excluded Hyper-V port")
+        orig_bind(self_sock, addr)
+
+    monkeypatch.setattr(socket.socket, "bind", _patched_bind)
+
+    server = OriginBridgeServer(
+        runtime=runtime,
+        dispatcher=dispatcher,
+        port=47631,
+        handshake_path=hs_path,
+    )
+    info = server.start()
+    try:
+        assert attempted_ports == [47631, 0]
+        assert info["port"] == server.port
+        assert server.port > 0
+        assert server.port != 47631
+        assert hs_path.is_file()
+
+        # Client discovers the actual ephemeral port from bridge.json and connects cleanly.
+        client = OriginBridgeClient(handshake_path=hs_path)
+        hb = client.heartbeat()
+        assert hb.alive is True
+    finally:
+        server.stop()
+
+
+def test_fatal_bind_failure_stops_dispatcher_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If even ephemeral port 0 bind fails, dispatcher.stop() is called to avoid Win32 leaks."""
+    hs_path = tmp_path / "bridge.json"
+    runtime = _FakeRuntime()
+    dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
+
+    stop_called = False
+    orig_stop = dispatcher.stop
+
+    def _tracked_stop() -> None:
+        nonlocal stop_called
+        stop_called = True
+        orig_stop()
+
+    monkeypatch.setattr(dispatcher, "stop", _tracked_stop)
+
+    def _always_fail_bind(_self_sock: socket.socket, _addr: Any) -> None:
+        raise PermissionError(13, "Fatal socket bind failure")
+
+    monkeypatch.setattr(socket.socket, "bind", _always_fail_bind)
+
+    server = OriginBridgeServer(
+        runtime=runtime,
+        dispatcher=dispatcher,
+        port=47631,
+        handshake_path=hs_path,
+    )
+    with pytest.raises(PermissionError, match="Fatal socket bind failure"):
+        server.start()
+    assert stop_called is True
+    assert not hs_path.exists()

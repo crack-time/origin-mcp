@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import math
 import os
 import shutil
 import struct
@@ -12,6 +13,7 @@ import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
 from origin_mcp.protocol import ErrorCode, OriginMCPError
@@ -54,6 +56,219 @@ def _make_minimal_png(width: int, height: int, rgb: tuple[int, int, int]) -> byt
         + _chunk(b"IDAT", zlib.compress(raw, level=9))
         + _chunk(b"IEND", b"")
     )
+
+
+def _encode_rgba_png(width: int, height: int, rgba_rows: list[bytes]) -> bytes:
+    """Encode 8-bit RGBA scanlines (color type 6) into a valid PNG byte buffer."""
+    raw = b"".join(b"\x00" + row for row in rgba_rows)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw, level=9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _sdf_rounded_box(
+    px: float, py: float, cx: float, cy: float, hx: float, hy: float, r: float
+) -> float:
+    """Signed distance to an axis-aligned rounded rectangle (negative inside)."""
+    qx = abs(px - cx) - (hx - r)
+    qy = abs(py - cy) - (hy - r)
+    outside = math.hypot(max(qx, 0.0), max(qy, 0.0))
+    inside = min(max(qx, qy), 0.0)
+    return outside + inside - r
+
+
+def _sdf_triangle(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    cx: float,
+    cy: float,
+) -> float:
+    """Exact signed distance to a 2D triangle (negative inside)."""
+    verts = ((ax, ay, bx, by), (bx, by, cx, cy), (cx, cy, ax, ay))
+    min_dist_sq = float("inf")
+    winding_sign = -1.0
+    # Compute signed area orientation so winding is consistent.
+    area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    orient = 1.0 if area >= 0.0 else -1.0
+    all_inside = True
+    for x0, y0, x1, y1 in verts:
+        ex, ey = x1 - x0, y1 - y0
+        wx, wy = px - x0, py - y0
+        denom = ex * ex + ey * ey
+        t = max(0.0, min(1.0, (wx * ex + wy * ey) / denom)) if denom > 0 else 0.0
+        dx, dy = wx - ex * t, wy - ey * t
+        dist_sq = dx * dx + dy * dy
+        if dist_sq < min_dist_sq:
+            min_dist_sq = dist_sq
+        cross = (ex * wy - ey * wx) * orient
+        if cross < 0.0:
+            all_inside = False
+    winding_sign = -1.0 if all_inside else 1.0
+    return winding_sign * math.sqrt(min_dist_sq)
+
+
+def _blend_over(
+    dst: tuple[float, float, float, float],
+    src_rgb: tuple[float, float, float],
+    src_a: float,
+) -> tuple[float, float, float, float]:
+    """Porter-Duff source-over alpha compositing in straight float channels (0..255, alpha 0..1)."""
+    if src_a <= 0.0:
+        return dst
+    dr, dg, db, da = dst
+    out_a = src_a + da * (1.0 - src_a)
+    if out_a <= 1e-6:
+        return (0.0, 0.0, 0.0, 0.0)
+    inv = 1.0 - src_a
+    out_r = (src_rgb[0] * src_a + dr * da * inv) / out_a
+    out_g = (src_rgb[1] * src_a + dg * da * inv) / out_a
+    out_b = (src_rgb[2] * src_a + db * da * inv) / out_a
+    return (out_r, out_g, out_b, out_a)
+
+
+def _make_bridge_icon_png(kind: Literal["start", "stop"], *, size: int = 64) -> bytes:
+    """Render a 4x supersampled anti-aliased 64x64 RGBA PNG App icon using pure stdlib."""
+    ss = 4
+    inv_ss = 1.0 / ss
+    inv_samples = 1.0 / (ss * ss)
+
+    # Palette definitions (top_rgb -> bottom_rgb)
+    if kind == "start":
+        top_rgb = (21.0, 101.0, 192.0)  # #1565C0 scientific royal blue
+        bot_rgb = (13.0, 148.0, 136.0)  # #0D9488 scientific teal
+    else:
+        top_rgb = (198.0, 40.0, 40.0)  # #C62828 crimson red
+        bot_rgb = (229.0, 57.0, 53.0)  # #E53935 coral red
+
+    # Badge geometry in 64x64 logical space
+    scale = size / 64.0
+    cx = 32.0 * scale
+    cy = 31.2 * scale
+    half = 26.5 * scale
+    radius = 13.5 * scale
+
+    rows: list[bytes] = []
+    for y in range(size):
+        row = bytearray(size * 4)
+        for x in range(size):
+            acc_r = 0.0
+            acc_g = 0.0
+            acc_b = 0.0
+            acc_a = 0.0
+            for sy in range(ss):
+                py = y + (sy + 0.5) * inv_ss
+                # Normalize to 64x64 design coordinates
+                ny = py / scale
+                for sx in range(ss):
+                    px = x + (sx + 0.5) * inv_ss
+                    nx = px / scale
+
+                    pixel: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+                    # 1. Soft drop shadow underneath badge
+                    d_shadow = (
+                        _sdf_rounded_box(px, py - 2.0 * scale, cx, cy, half, half, radius) / scale
+                    )
+                    if d_shadow < 4.0:
+                        sh_a = max(0.0, min(1.0, (4.0 - d_shadow) / 4.5))
+                        pixel = _blend_over(pixel, (10.0, 20.0, 35.0), 0.24 * sh_a * sh_a)
+
+                    # 2. Main rounded-square badge body with smooth gradient & top-left sheen
+                    d_badge = _sdf_rounded_box(px, py, cx, cy, half, half, radius) / scale
+                    if d_badge <= 0.0:
+                        t = max(0.0, min(1.0, (ny - 5.0) / 53.0))
+                        # Subtle diagonal shift for richness
+                        t_diag = max(0.0, min(1.0, 0.78 * t + 0.22 * ((nx - 5.0) / 53.0)))
+                        br = top_rgb[0] * (1.0 - t_diag) + bot_rgb[0] * t_diag
+                        bg = top_rgb[1] * (1.0 - t_diag) + bot_rgb[1] * t_diag
+                        bb = top_rgb[2] * (1.0 - t_diag) + bot_rgb[2] * t_diag
+                        pixel = _blend_over(pixel, (br, bg, bb), 1.0)
+
+                        # Soft radial sheen in upper-left quadrant
+                        dist_sheen = math.hypot((nx - 20.0) / 30.0, (ny - 15.0) / 24.0)
+                        if dist_sheen < 1.0:
+                            sheen = (1.0 - dist_sheen) ** 2 * 0.16
+                            pixel = _blend_over(pixel, (255.0, 255.0, 255.0), sheen)
+
+                        # Subtle 1.2 px inner highlight rim
+                        if d_badge > -1.35:
+                            rim_a = 0.30 * (1.0 - 0.55 * t)
+                            pixel = _blend_over(pixel, (255.0, 255.0, 255.0), rim_a)
+
+                        # 3. Background scientific motif inside badge
+                        if kind == "start":
+                            # Subtle scientific spectrum curve + baseline across lower half
+                            if 11.5 <= nx <= 52.5:
+                                curve_y = (
+                                    47.5
+                                    - 9.5 * math.exp(-(((nx - 21.0) / 6.2) ** 2))
+                                    - 5.5 * math.exp(-(((nx - 42.5) / 5.5) ** 2))
+                                )
+                                if abs(ny - curve_y) < 1.15:
+                                    pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.30)
+                                elif abs(ny - 49.0) < 0.7:
+                                    pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.22)
+                        else:
+                            # Subtle translucent circular ring accent behind Stop square
+                            ring_d = abs(math.hypot(nx - 32.0, ny - 31.2) - 18.5)
+                            if ring_d < 1.1:
+                                pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.22)
+
+                        # 4. Crisp foreground symbol with subtle shadow
+                        if kind == "start":
+                            # Optically centered-right rounded Play triangle
+                            d_play_sh = (
+                                _sdf_triangle(nx, ny - 1.3, 24.5, 18.5, 24.5, 43.9, 46.2, 31.2)
+                                - 1.4
+                            )
+                            if d_play_sh <= 1.2:
+                                sh = max(0.0, min(1.0, (1.2 - d_play_sh) / 2.2))
+                                pixel = _blend_over(pixel, (8.0, 35.0, 60.0), 0.28 * sh)
+
+                            d_play = _sdf_triangle(nx, ny, 24.5, 18.5, 24.5, 43.9, 46.2, 31.2) - 1.4
+                            if d_play <= 0.0:
+                                pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.98)
+                        else:
+                            # Centered crisp rounded Stop square
+                            d_sq_sh = _sdf_rounded_box(nx, ny - 1.3, 32.0, 31.2, 11.2, 11.2, 3.6)
+                            if d_sq_sh <= 1.2:
+                                sh = max(0.0, min(1.0, (1.2 - d_sq_sh) / 2.2))
+                                pixel = _blend_over(pixel, (80.0, 10.0, 10.0), 0.28 * sh)
+
+                            d_sq = _sdf_rounded_box(nx, ny, 32.0, 31.2, 11.2, 11.2, 3.6)
+                            if d_sq <= 0.0:
+                                pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.98)
+
+                    # Premultiply for accurate supersampled box filtering
+                    pa = pixel[3]
+                    acc_r += pixel[0] * pa
+                    acc_g += pixel[1] * pa
+                    acc_b += pixel[2] * pa
+                    acc_a += pa
+
+            avg_a = acc_a * inv_samples
+            idx = x * 4
+            if avg_a > 1e-6:
+                row[idx] = max(0, min(255, round(acc_r * inv_samples / avg_a)))
+                row[idx + 1] = max(0, min(255, round(acc_g * inv_samples / avg_a)))
+                row[idx + 2] = max(0, min(255, round(acc_b * inv_samples / avg_a)))
+                row[idx + 3] = max(0, min(255, round(avg_a * 255.0)))
+        rows.append(bytes(row))
+
+    return _encode_rgba_png(size, size, rows)
 
 
 def _render_package_ini(*, pkg_id: int, name: str, description: str) -> bytes:
@@ -112,6 +327,7 @@ def _render_start_script(*, port: int, windows_handshake_path: str | None) -> st
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 from pathlib import Path
@@ -120,14 +336,30 @@ _APP_DIR = Path(__file__).resolve().parent
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
-from origin_mcp_bridge.server import start_bridge  # noqa: E402
+import origin_mcp_bridge.server as _srv  # noqa: E402
+
+
+def _maybe_reload_bridge() -> None:
+    """Reload updated bridge modules when no bridge is currently active in-process."""
+    if _srv.get_active_bridge() is not None:
+        return
+    for mod_name in (
+        "origin_mcp_bridge.wire",
+        "origin_mcp_bridge.runtime",
+        "origin_mcp_bridge.dispatcher",
+        "origin_mcp_bridge.server",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            importlib.reload(mod)
 
 
 def main() -> None:
+    _maybe_reload_bridge()
     port = int(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}"))
     handshake_override = os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE")
     hs_path = Path(handshake_override) if handshake_override else {hs_expr}
-    info = start_bridge(port=port, handshake_path=hs_path)
+    info = _srv.start_bridge(port=port, handshake_path=hs_path)
     print(
         f"[origin-mcp] Bridge listening on {{info['host']}}:{{info['port']}} "
         f"(pid={{info['pid']}}, Origin={{info['origin_version']}})"
@@ -446,9 +678,7 @@ def install_bridge_apps(
         start_created,
     )
     _write_text(start_dir / "Launch.ogs", _render_start_ogs(), start_created)
-    _write_bytes(
-        start_dir / "AppIcon.png", _make_minimal_png(32, 32, (26, 115, 232)), start_created
-    )
+    _write_bytes(start_dir / "AppIcon.png", _make_bridge_icon_png("start"), start_created)
     _write_text(
         start_dir / "start_bridge.py",
         _render_start_script(port=port, windows_handshake_path=win_handshake),
@@ -474,7 +704,7 @@ def install_bridge_apps(
         stop_created,
     )
     _write_text(stop_dir / "Launch.ogs", _render_stop_ogs(), stop_created)
-    _write_bytes(stop_dir / "AppIcon.png", _make_minimal_png(32, 32, (217, 48, 37)), stop_created)
+    _write_bytes(stop_dir / "AppIcon.png", _make_bridge_icon_png("stop"), stop_created)
     _write_text(
         stop_dir / "stop_bridge.py",
         _render_stop_script(windows_handshake_path=win_handshake),

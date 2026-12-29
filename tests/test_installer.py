@@ -51,8 +51,12 @@ def test_install_bridge_apps_fresh_opxlist_bom_handshake_and_replace(tmp_path: P
     assert "/mnt/c/" not in start_py
     assert "/mnt/c/" not in stop_py
 
-    assert read_png_dimensions(res.start_app_dir / "AppIcon.png") == (32, 32)
-    assert read_png_dimensions(res.stop_app_dir / "AppIcon.png") == (32, 32)
+    # Verify 64x64 RGBA PNG icons (IHDR color type 6 = RGBA, transparent corners)
+    for icon_path in (res.start_app_dir / "AppIcon.png", res.stop_app_dir / "AppIcon.png"):
+        assert read_png_dimensions(icon_path) == (64, 64)
+        raw_icon = icon_path.read_bytes()
+        assert raw_icon[24] == 8  # bit depth = 8
+        assert raw_icon[25] == 6  # color type = 6 (RGBA)
 
     # Verify OPXList.xml uses pure CRLF newlines (N5c), schema, and double-null base64 FileNameList
     raw_opx_bytes = res.opx_list_path.read_bytes()
