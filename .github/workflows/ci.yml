@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies
+        run: |
+          uv python install 3.12
+          uv sync --locked
+
+      - name: Lint with ruff
+        run: uv run --locked ruff check src tests
+
+      - name: Check formatting with ruff
+        run: uv run --locked ruff format --check src tests
+
+      - name: Type-check with mypy
+        run: uv run --locked mypy --strict src tests
+
+      - name: Run tests with pytest
+        run: uv run --locked pytest -o addopts='' -q -ra
