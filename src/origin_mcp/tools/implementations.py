@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import math
 import shutil
 import tempfile
@@ -12,9 +14,11 @@ from typing import Any
 
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.labtalk import (
+    FIELD_SEP,
     SENTINEL,
     CornerTickCheckResult,
     assert_labtalk_safe,
+    build_activate_window_lines,
     build_export_graph_script,
     build_import_table_script,
     build_inspect_graph_script,
@@ -29,6 +33,7 @@ from origin_mcp.labtalk import (
     page_units_to_mm,
     pt_to_curve_width,
     sanitize_labtalk_identifier,
+    sanitize_template_name,
     tick_mode_to_bitmask,
     validate_corner_minor_tick,
 )
@@ -66,6 +71,7 @@ from origin_mcp.tools.models import (
     WorkbookSummary,
 )
 from origin_mcp.wsl_path import (
+    _safe_filename,
     is_windows_path,
     read_png_dimensions,
     stage_file_for_origin,
@@ -73,27 +79,81 @@ from origin_mcp.wsl_path import (
     windows_to_wsl_path,
 )
 
+# OriginLab `wks.col.type` integer codes (verified against Origin 2027).
 _DESIGNATION_CODE: dict[ColumnDesignation, int] = {
     "Y": 1,
-    "Label": 2,
+    "Disregard": 2,
     "YErr": 3,
     "X": 4,
-    "Disregard": 5,
+    "Label": 5,
     "Z": 6,
     "XErr": 7,
 }
 
+_PREVIEW_MAX_FILES = 50
+
 
 def _parse_sentinel_records(log_text: str) -> list[list[str]]:
-    """Extract all ``__OMCP__|...`` structured records from captured LabTalk output."""
+    """Extract all ``__OMCP__\\x1f...`` structured records from captured LabTalk output."""
     records: list[list[str]] = []
-    prefix = f"{SENTINEL}|"
+    prefix = f"{SENTINEL}{FIELD_SEP}"
     for raw_line in log_text.splitlines():
-        line = raw_line.strip()
+        # Strip only spaces/tabs/CR/LF — Python's bare .strip() strips \x1f (Unicode whitespace)!
+        line = raw_line.strip(" \t\r\n")
         if not line.startswith(prefix):
             continue
-        records.append(line.split("|")[1:])
+        records.append(line.split(FIELD_SEP)[1:])
     return records
+
+
+def _run_and_check(
+    client: OriginBridgeClient,
+    script: str,
+    *,
+    capture_log: bool = True,
+    read_only: bool = False,
+    timeout: float | None = None,
+    operation: str = "LabTalk execution",
+) -> dict[str, Any]:
+    """Run LabTalk and raise ``LABTALK_RUNTIME_ERROR`` whenever Origin returns ``ok=False``."""
+    res = client.run_labtalk(
+        script,
+        capture_log=capture_log,
+        read_only=read_only,
+        timeout=timeout,
+    )
+    if not res.get("ok", False):
+        raise OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            f"{operation} failed in Origin (lt_exec returned False).",
+            details={"log": str(res.get("log") or ""), "active_window": res.get("active_window")},
+        )
+    return res
+
+
+def _assert_active_window_matches(
+    actual_name: str,
+    expected_name: str,
+    *,
+    kind: str = "graph",
+) -> None:
+    if not actual_name or actual_name.strip().lower() != expected_name.strip().lower():
+        raise OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            (
+                f"Target {kind} '{expected_name}' could not be activated "
+                f"(Origin active page is '{actual_name}')."
+            ),
+            details={"expected": expected_name, "actual": actual_name, "kind": kind},
+            hint=f"Verify the {kind} short name via `origin_list_project`.",
+        )
+
+
+def _safe_page_units_to_mm(value: float, unit: int) -> float:
+    try:
+        return page_units_to_mm(value, unit)
+    except ValueError as exc:
+        raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
 
 
 def _safe_float(value: str, default: float = 0.0) -> float:
@@ -121,14 +181,34 @@ def _split_dataset_ref(dataset_name: str) -> tuple[str, str]:
 
 
 def _resolve_col_letter(col_spec: int | str) -> tuple[int, str]:
-    if isinstance(col_spec, int):
-        return col_spec, column_index_to_letter(col_spec)
-    cleaned = col_spec.strip()
-    if cleaned.isdigit():
-        idx = int(cleaned)
-        return idx, column_index_to_letter(idx)
-    idx = column_letter_to_index(cleaned)
-    return idx, cleaned.upper()
+    try:
+        if isinstance(col_spec, int):
+            return col_spec, column_index_to_letter(col_spec)
+        cleaned = col_spec.strip()
+        if cleaned.isdigit():
+            idx = int(cleaned)
+            return idx, column_index_to_letter(idx)
+        idx = column_letter_to_index(cleaned)
+        return idx, cleaned.upper()
+    except ValueError as exc:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            str(exc),
+            details={"column": col_spec},
+        ) from exc
+
+
+def _prune_preview_dir(preview_dir: Path, *, max_files: int = _PREVIEW_MAX_FILES) -> None:
+    """Keep default preview cache bounded by removing oldest PNGs beyond *max_files*."""
+    with contextlib.suppress(OSError):
+        pngs = sorted(
+            preview_dir.glob("*.png"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in pngs[max_files:]:
+            with contextlib.suppress(OSError):
+                stale.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +286,9 @@ def origin_status(
 def origin_list_project(client: OriginBridgeClient) -> ProjectListing:
     """List all graphs and workbooks in the active Origin project with exact PE folder paths."""
     script = build_list_project_script()
-    res = client.run_labtalk(script, capture_log=True)
+    res = _run_and_check(
+        client, script, capture_log=True, read_only=True, operation="origin_list_project"
+    )
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     graphs: list[GraphSummary] = []
@@ -222,8 +304,8 @@ def origin_list_project(client: OriginBridgeClient) -> ProjectListing:
                     short_name=rec[1],
                     long_name=rec[2],
                     folder=rec[3],
-                    width_mm=round(page_units_to_mm(w_raw, unit), 3),
-                    height_mm=round(page_units_to_mm(h_raw, unit), 3),
+                    width_mm=round(_safe_page_units_to_mm(w_raw, unit), 3),
+                    height_mm=round(_safe_page_units_to_mm(h_raw, unit), 3),
                     page_unit=unit,
                     nlayers=_safe_int(rec[7], 1),
                 )
@@ -250,7 +332,9 @@ def origin_list_project(client: OriginBridgeClient) -> ProjectListing:
 def origin_inspect_graph(client: OriginBridgeClient, *, graph_name: str) -> GraphInspection:
     """Inspect a graph's exact physical layer geometry, axis ticks, plotted datasets, and labels."""
     script = build_inspect_graph_script(graph_name)
-    res = client.run_labtalk(script, capture_log=True)
+    res = _run_and_check(
+        client, script, capture_log=True, read_only=True, operation="origin_inspect_graph"
+    )
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     page_info: dict[str, Any] | None = None
@@ -266,8 +350,8 @@ def origin_inspect_graph(client: OriginBridgeClient, *, graph_name: str) -> Grap
                 "short_name": rec[1],
                 "long_name": rec[2],
                 "folder": rec[3],
-                "width_mm": round(page_units_to_mm(_safe_float(rec[4]), unit), 3),
-                "height_mm": round(page_units_to_mm(_safe_float(rec[5]), unit), 3),
+                "width_mm": round(_safe_page_units_to_mm(_safe_float(rec[4]), unit), 3),
+                "height_mm": round(_safe_page_units_to_mm(_safe_float(rec[5]), unit), 3),
                 "page_unit": unit,
                 "nlayers": _safe_int(rec[7], 0),
             }
@@ -352,6 +436,8 @@ def origin_inspect_graph(client: OriginBridgeClient, *, graph_name: str) -> Grap
             details={"graph_name": graph_name, "log": res.get("log", "")},
         )
 
+    _assert_active_window_matches(str(page_info["short_name"]), graph_name, kind="graph")
+
     return GraphInspection(
         short_name=page_info["short_name"],
         long_name=page_info["long_name"],
@@ -390,7 +476,7 @@ def origin_import_table(
             long_name=long_name,
             sparklines=sparklines,
         )
-        res = client.run_labtalk(script, capture_log=True)
+        res = _run_and_check(client, script, capture_log=True, operation="origin_import_table")
 
     records = _parse_sentinel_records(str(res.get("log") or ""))
     imp_rec: list[str] | None = None
@@ -457,6 +543,26 @@ def origin_import_table(
 # ---------------------------------------------------------------------------
 
 
+def _validate_non_overlapping_ranges(ranges: Sequence[RowRangeSpec]) -> list[RowRangeSpec]:
+    """Validate that row deletion ranges do not overlap and return them sorted descending."""
+    sorted_asc = sorted(ranges, key=lambda r: (r.start_row, r.end_row))
+    for prev, curr in itertools.pairwise(sorted_asc):
+        if curr.start_row <= prev.end_row:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                (
+                    f"Overlapping row deletion ranges [{prev.start_row}:{prev.end_row}] and "
+                    f"[{curr.start_row}:{curr.end_row}] are not allowed."
+                ),
+                details={
+                    "first": [prev.start_row, prev.end_row],
+                    "second": [curr.start_row, curr.end_row],
+                },
+                hint="Merge overlapping row ranges before calling `origin_edit_worksheet`.",
+            )
+    return list(reversed(sorted_asc))
+
+
 def origin_edit_worksheet(
     client: OriginBridgeClient,
     *,
@@ -467,9 +573,14 @@ def origin_edit_worksheet(
     delete_rows: Sequence[RowRangeSpec] = (),
 ) -> EditWorksheetResult:
     """Safely derive columns, update metadata/designations, and delete full rows across all cols."""
+    ordered_deletes = _validate_non_overlapping_ranges(delete_rows)
+
+    fs = "%(__fs$)"
     lines: list[str] = [
-        f'win -a "{escape_labtalk_string(book_name)}";',
+        "string __fs$ = char(31)$;",
+        *build_activate_window_lines(book_name),
         f"page.active = {sheet_index};",
+        "int __rows_before = wks.maxrows;",
     ]
 
     for spec in derived_columns:
@@ -498,34 +609,39 @@ def origin_edit_worksheet(
             desig_code = _DESIGNATION_CODE[meta.designation]
             lines.append(f"wks.col{col_idx}.type = {desig_code};")
 
-    # Sort descending so deleting earlier rows never shifts subsequent ranges.
-    total_deleted = 0
-    for rng in sorted(delete_rows, key=lambda r: (r.start_row, r.end_row), reverse=True):
-        lines.append(f"wdelrows irng:=1:$(wks.ncols)[{rng.start_row}:{rng.end_row}];")
-        total_deleted += rng.end_row - rng.start_row + 1
+    # Delete descending with explicit `method:=del del:=<count> skip:=0 start:=<r1> end:=<r2>`.
+    for rng in ordered_deletes:
+        count = rng.end_row - rng.start_row + 1
+        lines.append(
+            f"wdelrows irng:=1:$(wks.ncols) method:=del del:={count} "
+            f"skip:=0 start:={rng.start_row} end:={rng.end_row};"
+        )
 
     lines.extend(
         [
             "int __nrows = wks.maxrows;",
             "int __ncols = wks.ncols;",
-            f'type "{SENTINEL}|WKS|%(page.name$)|$(__nrows)|$(__ncols)";',
+            f'type "{SENTINEL}{fs}WKS{fs}%(page.name$){fs}$(__nrows){fs}'
+            f'$(__ncols){fs}$(__rows_before)";',
             "for (int __ci = 1; __ci <= __ncols; __ci++) {",
-            f'    type "{SENTINEL}|COL|$(__ci)|%(col($(__ci))[L]$)|'
-            '%(col($(__ci))[U]$)|%(col($(__ci))[C]$)";',
+            "    string __cl$ = col(__ci)[L]$;",
+            "    string __cu$ = col(__ci)[U]$;",
+            "    string __cc$ = col(__ci)[C]$;",
+            f'    type "{SENTINEL}{fs}COL{fs}$(__ci){fs}%(__cl$){fs}%(__cu$){fs}%(__cc$)";',
             "}",
         ]
     )
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
 
-    res = client.run_labtalk(script, capture_log=True)
+    res = _run_and_check(client, script, capture_log=True, operation="origin_edit_worksheet")
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     wks_rec: list[str] | None = None
     columns: list[ColumnSummary] = []
     for rec in records:
         kind = rec[0] if rec else ""
-        if kind == "WKS" and len(rec) >= 4:
+        if kind == "WKS" and len(rec) >= 5:
             wks_rec = rec
         elif kind == "COL" and len(rec) >= 5:
             idx = _safe_int(rec[1], 1)
@@ -546,13 +662,19 @@ def origin_edit_worksheet(
             details={"book_name": book_name, "log": res.get("log", "")},
         )
 
+    _assert_active_window_matches(wks_rec[1], book_name, kind="workbook")
+
+    rows_after = _safe_int(wks_rec[2], 0)
+    rows_before = _safe_int(wks_rec[4], rows_after)
+    actual_deleted = max(0, rows_before - rows_after)
+
     return EditWorksheetResult(
         book_name=wks_rec[1],
         sheet_index=sheet_index,
-        rows=_safe_int(wks_rec[2], 0),
+        rows=rows_after,
         cols=_safe_int(wks_rec[3], 0),
         derived_columns_added=len(derived_columns),
-        rows_deleted=total_deleted,
+        rows_deleted=actual_deleted,
         columns=columns,
     )
 
@@ -578,13 +700,27 @@ def origin_compose_figure(
             "origin_compose_figure requires at least one layer specification.",
         )
 
+    seen_layers: set[int] = set()
+    for spec in layers:
+        if spec.layer_index in seen_layers:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"Duplicate layer_index {spec.layer_index} in origin_compose_figure.",
+                details={"layer_index": spec.layer_index},
+            )
+        seen_layers.add(spec.layer_index)
+        for plot in spec.plots:
+            sanitize_labtalk_identifier(plot.book_short_name, field_name="book_short_name")
+
+    safe_template = sanitize_template_name(template)
     ordered = sorted(layers, key=lambda spec: spec.layer_index)
     max_layer = max(spec.layer_index for spec in ordered)
 
-    lines: list[str] = []
+    fs = "%(__fs$)"
+    lines: list[str] = ["string __fs$ = char(31)$;"]
     if folder:
         lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
-    lines.append(f"win -t p {escape_labtalk_string(template)};")
+    lines.append(f"win -t p {safe_template};")
     lines.append("string __gn$ = page.name$;")
     if long_name:
         lines.append(f'page.longname$ = "{escape_labtalk_string(long_name)}";')
@@ -604,8 +740,15 @@ def origin_compose_figure(
         )
         for plot in spec.plots:
             _, y_letter = _resolve_col_letter(plot.y_col)
-            dataset_ref = f"{plot.book_short_name}_{y_letter}"
-            lines.append(f"layer -i200 {dataset_ref};")
+            _, x_letter = _resolve_col_letter(plot.x_col)
+            if x_letter == "A":
+                dataset_ref = f"{plot.book_short_name}_{y_letter}"
+                lines.append(f"layer -i200 {dataset_ref};")
+            else:
+                lines.append(
+                    f"plotxy iy:=[{plot.book_short_name}]1!({x_letter},{y_letter}) "
+                    f"plot:=200 ogl:=[%(__gn$)]{spec.layer_index}!;"
+                )
 
     if fit_page:
         lines.append("pfit2l margin:=tight;")
@@ -614,27 +757,29 @@ def origin_compose_figure(
     lines.append('string __gfp$ = "";')
     lines.append("pe_path page:=page.name$ path:=__gfp$;")
     lines.append(
-        f'type "{SENTINEL}|COMPOSED|%(__gn$)|%(page.longname$)|%(__gfp$)|'
-        '$(page.width)|$(page.height)|$(page.unit)|$(page.nlayers)";'
+        f'type "{SENTINEL}{fs}COMPOSED{fs}%(__gn$){fs}%(page.longname$){fs}%(__gfp$){fs}'
+        f'$(page.width){fs}$(page.height){fs}$(page.unit){fs}$(page.nlayers)";'
     )
     for spec in ordered:
         lines.append(f"layer -s {spec.layer_index};")
         for p_idx in range(1, len(spec.plots) + 1):
             lines.append(f"layer.plot = {p_idx};")
             lines.append('string __yn$ = "%C";')
-            lines.append('string __xn$ = "%(xof(%C))";')
-            lines.append("int __npts = count(%C, 1);")
+            lines.append("%A = xof(%C);")
+            lines.append('string __xn$ = "%A";')
+            lines.append("int __npts = %C.GetSize();")
             lines.append("int __mid = int((__npts + 1) / 2);")
             lines.append("if (__mid < 1) __mid = 1;")
             lines.append(
-                f'type "{SENTINEL}|BIND|{spec.layer_index}|{p_idx}|%(__xn$)|%(__yn$)|$(__npts)|'
-                f'$(xof(%C)[1])|$(%C[1])|$(xof(%C)[__mid])|$(%C[__mid])|$(xof(%C)[__npts])|$(%C[__npts])";'
+                f'type "{SENTINEL}{fs}BIND{fs}{spec.layer_index}{fs}{p_idx}{fs}%(__xn$){fs}'
+                f"%(__yn$){fs}$(__npts){fs}$(xof(%C)[1]){fs}$(%C[1]){fs}"
+                f'$(xof(%C)[__mid]){fs}$(%C[__mid]){fs}$(xof(%C)[__npts]){fs}$(%C[__npts])";'
             )
 
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
 
-    res = client.run_labtalk(script, capture_log=True)
+    res = _run_and_check(client, script, capture_log=True, operation="origin_compose_figure")
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     composed_rec: list[str] | None = None
@@ -772,8 +917,8 @@ def origin_compose_figure(
         long_name=composed_rec[2],
         folder=composed_rec[3],
         nlayers=_safe_int(composed_rec[7], len(ordered)),
-        width_mm=round(page_units_to_mm(_safe_float(composed_rec[4]), unit), 3),
-        height_mm=round(page_units_to_mm(_safe_float(composed_rec[5]), unit), 3),
+        width_mm=round(_safe_page_units_to_mm(_safe_float(composed_rec[4]), unit), 3),
+        height_mm=round(_safe_page_units_to_mm(_safe_float(composed_rec[5]), unit), 3),
         verified_bindings=verified,
     )
 
@@ -797,7 +942,11 @@ def origin_style_layers(
             "origin_style_layers requires at least one LayerStyleSpec.",
         )
 
-    lines: list[str] = [f'win -a "{escape_labtalk_string(graph_name)}";']
+    fs = "%(__fs$)"
+    lines: list[str] = [
+        "string __fs$ = char(31)$;",
+        *build_activate_window_lines(graph_name),
+    ]
     corner_checks: list[CornerTickCheckResult] = []
     warnings: list[str] = []
 
@@ -810,10 +959,7 @@ def origin_style_layers(
             th = spec.box_thickness_pt
             lines.append(f"layer.x.thickness = {th:g}; layer.y.thickness = {th:g};")
             if spec.closed_box:
-                lines.append(
-                    f"layer.x2.show = 1; layer.y2.show = 1; "
-                    f"layer.x2.thickness = {th:g}; layer.y2.thickness = {th:g};"
-                )
+                lines.append(f"layer.x2.thickness = {th:g}; layer.y2.thickness = {th:g};")
 
         x_mask = tick_mode_to_bitmask(spec.x_major_ticks, spec.x_minor_tick_dir)
         y_mask = tick_mode_to_bitmask(spec.y_major_ticks, spec.y_minor_tick_dir)
@@ -857,16 +1003,30 @@ def origin_style_layers(
         for curve in spec.curves:
             lines.append(f"layer.plot = {curve.plot_index};")
             if curve.color_hex is not None:
-                lt_col = hex_to_labtalk_color(curve.color_hex)
+                try:
+                    lt_col = hex_to_labtalk_color(curve.color_hex)
+                except ValueError as exc:
+                    raise OriginMCPError(
+                        ErrorCode.INVALID_REQUEST,
+                        str(exc),
+                        details={"color_hex": curve.color_hex},
+                    ) from exc
                 lines.append(f"set %C -c {lt_col};")
             if curve.width_pt is not None:
-                lt_w = pt_to_curve_width(curve.width_pt)
+                try:
+                    lt_w = pt_to_curve_width(curve.width_pt)
+                except ValueError as exc:
+                    raise OriginMCPError(
+                        ErrorCode.INVALID_REQUEST,
+                        str(exc),
+                        details={"width_pt": curve.width_pt},
+                    ) from exc
                 lines.append(f"set %C -w {lt_w};")
 
         if spec.remove_default_titles:
-            lines.append("if (exist(xb)) { label -r xb; }")
-            lines.append("if (exist(yl)) { label -r yl; }")
-            lines.append("if (exist(legend)) { label -r legend; }")
+            lines.append("if (exist(xb, 16) == 16) { label -r xb; }")
+            lines.append("if (exist(yl, 16) == 16) { label -r yl; }")
+            lines.append("if (exist(legend, 16) == 16) { label -r legend; }")
 
         if check_corner_minor_ticks:
             if (
@@ -875,12 +1035,15 @@ def origin_style_layers(
                 and spec.x_inc is not None
                 and spec.x_minor_ticks is not None
             ):
-                chk_x = validate_corner_minor_tick(
-                    axis_from=spec.x_from,
-                    axis_to=spec.x_to,
-                    inc=spec.x_inc,
-                    minor_ticks=spec.x_minor_ticks,
-                )
+                try:
+                    chk_x = validate_corner_minor_tick(
+                        axis_from=spec.x_from,
+                        axis_to=spec.x_to,
+                        inc=spec.x_inc,
+                        minor_ticks=spec.x_minor_ticks,
+                    )
+                except ValueError as exc:
+                    raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
                 corner_checks.append(chk_x)
                 if not chk_x.lands_on_minor_tick:
                     warnings.append(f"Layer {spec.layer_index} X-axis: {chk_x.message}")
@@ -890,22 +1053,36 @@ def origin_style_layers(
                 and spec.y_inc is not None
                 and spec.y_minor_ticks is not None
             ):
-                chk_y = validate_corner_minor_tick(
-                    axis_from=spec.y_from,
-                    axis_to=spec.y_to,
-                    inc=spec.y_inc,
-                    minor_ticks=spec.y_minor_ticks,
-                )
+                try:
+                    chk_y = validate_corner_minor_tick(
+                        axis_from=spec.y_from,
+                        axis_to=spec.y_to,
+                        inc=spec.y_inc,
+                        minor_ticks=spec.y_minor_ticks,
+                    )
+                except ValueError as exc:
+                    raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
                 corner_checks.append(chk_y)
                 if not chk_y.lands_on_minor_tick:
                     warnings.append(f"Layer {spec.layer_index} Y-axis: {chk_y.message}")
 
+    lines.append(f'type "{SENTINEL}{fs}STYLED{fs}%(page.name$)";')
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
-    client.run_labtalk(script, capture_log=True)
+    res = _run_and_check(client, script, capture_log=True, operation="origin_style_layers")
+
+    records = _parse_sentinel_records(str(res.get("log") or ""))
+    styled_rec = next((r for r in records if r and r[0] == "STYLED" and len(r) >= 2), None)
+    if styled_rec is None:
+        raise OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            f"origin_style_layers on '{graph_name}' returned no STYLED completion sentinel.",
+            details={"graph_name": graph_name, "log": res.get("log", "")},
+        )
+    _assert_active_window_matches(styled_rec[1], graph_name, kind="graph")
 
     return StyleLayersResult(
-        graph_name=graph_name,
+        graph_name=styled_rec[1],
         styled_layers=[s.layer_index for s in layers],
         corner_tick_checks=corner_checks,
         warnings=warnings,
@@ -936,6 +1113,7 @@ def origin_place_labels(
     for lbl in labels:
         sanitize_labtalk_identifier(lbl.name, field_name="label.name")
 
+    fs = "%(__fs$)"
     round_trips = 0
     width_mm: float | None = None
     height_mm: float | None = None
@@ -944,29 +1122,54 @@ def origin_place_labels(
     if run_pfit2l_first:
         pfit_script = build_pfit2l_script(graph_name, margin=pfit2l_margin)
         assert_labtalk_safe(pfit_script)
-        pfit_res = client.run_labtalk(pfit_script, capture_log=True)
+        pfit_res = _run_and_check(
+            client, pfit_script, capture_log=True, operation="origin_place_labels(pfit2l)"
+        )
         round_trips += 1
-        for rec in _parse_sentinel_records(str(pfit_res.get("log") or "")):
-            if rec and rec[0] == "PFIT2L" and len(rec) >= 5:
-                unit = _safe_int(rec[4], 3)
-                width_mm = round(page_units_to_mm(_safe_float(rec[2]), unit), 3)
-                height_mm = round(page_units_to_mm(_safe_float(rec[3]), unit), 3)
+        pfit_rec = next(
+            (
+                r
+                for r in _parse_sentinel_records(str(pfit_res.get("log") or ""))
+                if r and r[0] == "PFIT2L" and len(r) >= 5
+            ),
+            None,
+        )
+        if pfit_rec is None:
+            raise OriginMCPError(
+                ErrorCode.LABTALK_RUNTIME_ERROR,
+                f"Stage 1 pfit2l on '{graph_name}' returned no PFIT2L confirmation.",
+                details={"graph_name": graph_name, "log": pfit_res.get("log", "")},
+            )
+        _assert_active_window_matches(pfit_rec[1], graph_name, kind="graph")
+        unit = _safe_int(pfit_rec[4], 3)
+        width_mm = round(_safe_page_units_to_mm(_safe_float(pfit_rec[2]), unit), 3)
+        height_mm = round(_safe_page_units_to_mm(_safe_float(pfit_rec[3]), unit), 3)
 
     # Resolve any physical `dy_mm` offsets using each layer's live (y.from, y.to, height_mm).
     needs_geometry = any(lbl.dy_mm is not None for lbl in labels)
     layer_geom: dict[int, tuple[float, float, float]] = {}
     if needs_geometry:
         unique_layers = sorted({lbl.layer_index for lbl in labels if lbl.dy_mm is not None})
-        geom_lines = [f'win -a "{escape_labtalk_string(graph_name)}";']
+        geom_lines = [
+            "string __fs$ = char(31)$;",
+            *build_activate_window_lines(graph_name),
+        ]
         for li in unique_layers:
             geom_lines.append(f"layer -s {li};")
             geom_lines.append("layer.unit = 4;")
             geom_lines.append(
-                f'type "{SENTINEL}|LGEOM|{li}|$(layer.y.from)|$(layer.y.to)|$(layer.height)";'
+                f'type "{SENTINEL}{fs}LGEOM{fs}{li}{fs}$(layer.y.from){fs}'
+                f'$(layer.y.to){fs}$(layer.height)";'
             )
         geom_script = "\n".join(geom_lines) + "\n"
         assert_labtalk_safe(geom_script)
-        geom_res = client.run_labtalk(geom_script, capture_log=True)
+        geom_res = _run_and_check(
+            client,
+            geom_script,
+            capture_log=True,
+            read_only=True,
+            operation="origin_place_labels(read_geometry)",
+        )
         round_trips += 1
         for rec in _parse_sentinel_records(str(geom_res.get("log") or "")):
             if rec and rec[0] == "LGEOM" and len(rec) >= 5:
@@ -990,23 +1193,31 @@ def origin_place_labels(
                     details={"graph_name": graph_name, "layer_index": lbl.layer_index},
                 )
             y_from, y_to, h_mm = geom
-            target_y = compute_physical_offset_y(
-                y_from=y_from,
-                y_to=y_to,
-                height_mm=h_mm,
-                dy_mm=lbl.dy_mm,
-                edge=lbl.dy_edge,
-            )
+            try:
+                target_y = compute_physical_offset_y(
+                    y_from=y_from,
+                    y_to=y_to,
+                    height_mm=h_mm,
+                    dy_mm=lbl.dy_mm,
+                    edge=lbl.dy_edge,
+                )
+            except ValueError as exc:
+                raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
         resolved_targets.append((lbl, lbl.x, target_y))
 
-    # Stage 2: Dedicated round-trip with 2-step label creation and NO pfit2l afterwards,
-    # followed immediately by Stage 3 coordinate readback.
-    place_lines: list[str] = [f'win -a "{escape_labtalk_string(graph_name)}";']
+    # Stage 2: Dedicated round-trip with safe 2-step creation (`label -s -n <name>;` + `.text$`)
+    # and NO pfit2l afterwards, followed immediately by Stage 3 coordinate readback.
+    place_lines: list[str] = [
+        "string __fs$ = char(31)$;",
+        *build_activate_window_lines(graph_name),
+        f'type "{SENTINEL}{fs}PLACE_PAGE{fs}%(page.name$)";',
+    ]
     for lbl, tx, ty in resolved_targets:
         place_lines.append(f"layer -s {lbl.layer_index};")
-        place_lines.append(f"if (exist({lbl.name})) {{ label -r {lbl.name}; }}")
-        text_esc = lbl.text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "%(CRLF)")
-        place_lines.append(f"label -s -n {lbl.name} {text_esc};")
+        place_lines.append(f"if (exist({lbl.name}, 16) == 16) {{ label -r {lbl.name}; }}")
+        text_esc = escape_labtalk_string(lbl.text)
+        place_lines.append(f"label -s -n {lbl.name};")
+        place_lines.append(f'{lbl.name}.text$ = "{text_esc}";')
         place_lines.append(
             f"{lbl.name}.attach = {lbl.attach}; "
             f"{lbl.name}.fsize = {lbl.fsize_pt:g}; "
@@ -1019,17 +1230,24 @@ def origin_place_labels(
     for lbl, _, _ in resolved_targets:
         place_lines.append(f"layer -s {lbl.layer_index};")
         place_lines.append(
-            f'type "{SENTINEL}|LBLREAD|{lbl.layer_index}|{lbl.name}|'
-            f'$({lbl.name}.x)|$({lbl.name}.y)";'
+            f'type "{SENTINEL}{fs}LBLREAD{fs}{lbl.layer_index}{fs}{lbl.name}{fs}'
+            f'$({lbl.name}.x){fs}$({lbl.name}.y)";'
         )
 
     place_script = "\n".join(place_lines) + "\n"
     assert_labtalk_safe(place_script)
-    place_res = client.run_labtalk(place_script, capture_log=True)
+    place_res = _run_and_check(
+        client, place_script, capture_log=True, operation="origin_place_labels"
+    )
     round_trips += 1
 
+    records = _parse_sentinel_records(str(place_res.get("log") or ""))
+    page_rec = next((r for r in records if r and r[0] == "PLACE_PAGE" and len(r) >= 2), None)
+    if page_rec is not None:
+        _assert_active_window_matches(page_rec[1], graph_name, kind="graph")
+
     actual_coords: dict[tuple[int, str], tuple[float, float]] = {}
-    for rec in _parse_sentinel_records(str(place_res.get("log") or "")):
+    for rec in records:
         if rec and rec[0] == "LBLREAD" and len(rec) >= 5:
             actual_coords[(_safe_int(rec[1], 1), rec[2])] = (
                 _safe_float(rec[3]),
@@ -1124,10 +1342,14 @@ def origin_merge_graphs(
         )
 
     n_cols = cols if cols is not None else math.ceil(len(names) / max(1, rows))
-    graphs_expr = build_merge_graph_list(names)
-    keep_flag = 1 if keep_sources else 0
+    try:
+        graphs_expr = build_merge_graph_list(names)
+    except ValueError as exc:
+        raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
 
-    lines: list[str] = []
+    keep_flag = 1 if keep_sources else 0
+    fs = "%(__fs$)"
+    lines: list[str] = ["string __fs$ = char(31)$;"]
     if folder:
         lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
     lines.append(
@@ -1144,13 +1366,13 @@ def origin_merge_graphs(
     lines.append('string __mfp$ = "";')
     lines.append("pe_path page:=page.name$ path:=__mfp$;")
     lines.append(
-        f'type "{SENTINEL}|MERGED|%(page.name$)|%(page.longname$)|%(__mfp$)|'
-        '$(page.width)|$(page.height)|$(page.unit)|$(page.nlayers)";'
+        f'type "{SENTINEL}{fs}MERGED{fs}%(page.name$){fs}%(page.longname$){fs}%(__mfp$){fs}'
+        f'$(page.width){fs}$(page.height){fs}$(page.unit){fs}$(page.nlayers)";'
     )
 
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
-    res = client.run_labtalk(script, capture_log=True)
+    res = _run_and_check(client, script, capture_log=True, operation="origin_merge_graphs")
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     merged_rec = next((r for r in records if r and r[0] == "MERGED" and len(r) >= 8), None)
@@ -1169,8 +1391,8 @@ def origin_merge_graphs(
         source_graphs=names,
         keep_sources=keep_sources,
         nlayers=_safe_int(merged_rec[7], len(names)),
-        width_mm=round(page_units_to_mm(_safe_float(merged_rec[4]), unit), 3),
-        height_mm=round(page_units_to_mm(_safe_float(merged_rec[5]), unit), 3),
+        width_mm=round(_safe_page_units_to_mm(_safe_float(merged_rec[4]), unit), 3),
+        height_mm=round(_safe_page_units_to_mm(_safe_float(merged_rec[5]), unit), 3),
     )
 
 
@@ -1186,19 +1408,26 @@ def origin_render_preview(
     output_path: str | None = None,
     max_width_px: int = 1600,
     staging_root: Path | None = None,
+    preview_cache_dir: Path | None = None,
 ) -> RenderPreviewResult:
     """Activate graph, export PNG preview to a WSL-accessible path, and return dimensions."""
     if max_width_px <= 0:
         raise OriginMCPError(ErrorCode.INVALID_REQUEST, "max_width_px must be > 0.")
 
+    using_default_cache = output_path is None
     if output_path is not None:
         dest_path = (
             windows_to_wsl_path(output_path) if is_windows_path(output_path) else Path(output_path)
         )
     else:
-        preview_dir = Path(tempfile.gettempdir()) / "origin-mcp-previews"
+        preview_dir = (
+            preview_cache_dir
+            if preview_cache_dir is not None
+            else Path(tempfile.gettempdir()) / "origin-mcp-previews"
+        )
         preview_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = preview_dir / f"{graph_name}_{uuid.uuid4().hex[:8]}.png"
+        safe_name = _safe_filename(f"{graph_name}_{uuid.uuid4().hex[:8]}.png", default_ext="png")
+        dest_path = preview_dir / safe_name
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     stem = f"preview_{uuid.uuid4().hex[:8]}"
@@ -1212,7 +1441,11 @@ def origin_render_preview(
             width_px=max_width_px,
         )
         assert_labtalk_safe(script)
-        res = client.run_labtalk(script, capture_log=True)
+        res = _run_and_check(
+            client, script, capture_log=True, read_only=True, operation="origin_render_preview"
+        )
+        actual_graph, width_mm, height_mm = _extract_export_meta(str(res.get("log") or ""))
+        _assert_active_window_matches(actual_graph, graph_name, kind="graph")
 
         exported_file = staged_dir.wsl_path / f"{stem}.png"
         if not exported_file.is_file():
@@ -1223,11 +1456,13 @@ def origin_render_preview(
             )
         shutil.copy2(exported_file, dest_path)
 
+    if using_default_cache:
+        _prune_preview_dir(dest_path.parent)
+
     pixel_w, pixel_h = read_png_dimensions(dest_path)
-    width_mm, height_mm = _extract_export_dimensions(str(res.get("log") or ""))
 
     return RenderPreviewResult(
-        graph_name=graph_name,
+        graph_name=actual_graph,
         image_path=str(dest_path),
         width_mm=width_mm,
         height_mm=height_mm,
@@ -1254,21 +1489,40 @@ def origin_export_figure(
     staging_root: Path | None = None,
 ) -> ExportFigureResult:
     """Export final publication figure (default PNG-only; PDF only when explicitly requested)."""
-    if dpi <= 0:
-        raise OriginMCPError(ErrorCode.INVALID_REQUEST, "dpi must be positive.")
+    if fmt == "png" and dpi <= 0:
+        raise OriginMCPError(ErrorCode.INVALID_REQUEST, "dpi must be positive for PNG export.")
 
     dest_path = (
         windows_to_wsl_path(output_path) if is_windows_path(output_path) else Path(output_path)
     )
+    if dest_path.suffix and dest_path.suffix.lower() != f".{fmt}":
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            (
+                f"Output path extension '{dest_path.suffix}' does not match requested "
+                f"format '{fmt}'."
+            ),
+            details={"output_path": output_path, "format": fmt},
+            hint=(
+                f"Use a '.{fmt}' output path or pass fmt='{dest_path.suffix.lstrip('.').lower()}'."
+            ),
+        )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Read physical page width first so PNG export hits exact physical DPI pixel dimensions.
+    fs = "%(__fs$)"
     dim_script = (
-        f'win -a "{escape_labtalk_string(graph_name)}";\n'
-        f'type "{SENTINEL}|EXPORT|%(page.name$)|$(page.width)|$(page.height)|$(page.unit)";\n'
+        "string __fs$ = char(31)$;\n"
+        + "\n".join(build_activate_window_lines(graph_name))
+        + "\n"
+        + f'type "{SENTINEL}{fs}EXPORT{fs}%(page.name$){fs}$(page.width){fs}'
+        + f'$(page.height){fs}$(page.unit)";\n'
     )
-    dim_res = client.run_labtalk(dim_script, capture_log=True)
-    width_mm, height_mm = _extract_export_dimensions(str(dim_res.get("log") or ""))
+    dim_res = _run_and_check(
+        client, dim_script, capture_log=True, read_only=True, operation="origin_export_figure(size)"
+    )
+    actual_graph, width_mm, height_mm = _extract_export_meta(str(dim_res.get("log") or ""))
+    _assert_active_window_matches(actual_graph, graph_name, kind="graph")
 
     computed_width_px = width_px
     if fmt == "png" and computed_width_px is None and width_mm > 0:
@@ -1285,7 +1539,11 @@ def origin_export_figure(
             dpi=dpi if fmt == "png" else None,
         )
         assert_labtalk_safe(script)
-        exp_res = client.run_labtalk(script, capture_log=True)
+        exp_res = _run_and_check(
+            client, script, capture_log=True, read_only=True, operation="origin_export_figure"
+        )
+        exp_graph, exp_w_mm, exp_h_mm = _extract_export_meta(str(exp_res.get("log") or ""))
+        _assert_active_window_matches(exp_graph, graph_name, kind="graph")
 
         exported_file = staged_dir.wsl_path / f"{stem}.{fmt}"
         if not exported_file.is_file():
@@ -1296,7 +1554,6 @@ def origin_export_figure(
             )
         shutil.copy2(exported_file, dest_path)
 
-    exp_w_mm, exp_h_mm = _extract_export_dimensions(str(exp_res.get("log") or ""))
     if exp_w_mm > 0 and exp_h_mm > 0:
         width_mm, height_mm = exp_w_mm, exp_h_mm
 
@@ -1306,10 +1563,10 @@ def origin_export_figure(
         pixel_w, pixel_h = read_png_dimensions(dest_path)
 
     return ExportFigureResult(
-        graph_name=graph_name,
+        graph_name=exp_graph,
         output_path=str(dest_path),
         format=fmt,
-        dpi=dpi,
+        dpi=dpi if fmt == "png" else None,
         width_mm=width_mm,
         height_mm=height_mm,
         pixel_width=pixel_w,
@@ -1317,14 +1574,14 @@ def origin_export_figure(
     )
 
 
-def _extract_export_dimensions(log_text: str) -> tuple[float, float]:
+def _extract_export_meta(log_text: str) -> tuple[str, float, float]:
     for rec in _parse_sentinel_records(log_text):
         if rec and rec[0] == "EXPORT" and len(rec) >= 5:
             unit = _safe_int(rec[4], 3)
-            w_mm = round(page_units_to_mm(_safe_float(rec[2]), unit), 3)
-            h_mm = round(page_units_to_mm(_safe_float(rec[3]), unit), 3)
-            return w_mm, h_mm
-    return 0.0, 0.0
+            w_mm = round(_safe_page_units_to_mm(_safe_float(rec[2]), unit), 3)
+            h_mm = round(_safe_page_units_to_mm(_safe_float(rec[3]), unit), 3)
+            return rec[1], w_mm, h_mm
+    return "", 0.0, 0.0
 
 
 # ---------------------------------------------------------------------------

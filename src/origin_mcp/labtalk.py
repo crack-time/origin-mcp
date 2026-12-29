@@ -15,11 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 SENTINEL = "__OMCP__"
+FIELD_SEP = "\x1f"  # ASCII Unit Separator (emitted via LabTalk `char(31)$`)
 
 TickDirection = Literal["none", "in", "out", "both"]
 
 _HEX_COLOR_RE = re.compile(r"^#?(?P<hex>[0-9A-Fa-f]{6})$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_TEMPLATE_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _COL_LETTER_RE = re.compile(r"^[A-Za-z]+$")
 
 # Static guard regexes targeting verified Origin 2027 LabTalk failure modes.
@@ -37,16 +39,18 @@ _INT_COLOR_ASSIGN_RE = re.compile(
     re.IGNORECASE,
 )
 _INVALID_AXIS_PROP_RE = re.compile(
-    r"\blayer\d*\.(?:x|y|x2|y2|z)\.(?:tlen|majorTickLen|minorTickLen|showAxes|opposite)\b",
+    r"\blayer\d*\.(?:x|y|x2|y2|z)\.(?:tlen|majorTickLen|minorTickLen|showAxes|opposite|show)\b",
     re.IGNORECASE,
 )
 _PE_DIR_RE = re.compile(r"(?:^|[;\s])pe_dir\b", re.IGNORECASE)
-_WDELROWS_SINGLE_COL_RE = re.compile(
-    r"\bwdelrows\b[^\n;]*\birng\s*:=\s*(?:col\([^)]+\)\[\d+:\d+\]|\d+:\d+)\b",
+_WDELROWS_CMD_RE = re.compile(r"(?:^|[;\s])wdelrows\b([^\n;]*)", re.IGNORECASE)
+_WDELROWS_BAD_IRNG_RE = re.compile(
+    r"\birng\s*:=\s*(?:col\([^)]+\)\[\d+:\d+\]|\d+:\d+\b|[^\s;]+\[\d+:\d+\])",
     re.IGNORECASE,
 )
-_PFIT2L_NUMERIC_MARGIN_RE = re.compile(
-    r"\bpfit2l\b[^\n;]*\bmargin\s*:=\s*[+-]?\d+(?:\.\d+)?\b",
+_WDELROWS_SKIP_ZERO_RE = re.compile(r"\bskip\s*:=\s*0\b", re.IGNORECASE)
+_PFIT2L_MARGIN_RE = re.compile(
+    r"\bpfit2l\b[^\n;]*\bmargin\s*:=\s*([^\s;]+)",
     re.IGNORECASE,
 )
 _IMPCSV_RE = re.compile(r"(?:^|[;\s])impCSV\b", re.IGNORECASE)
@@ -54,17 +58,20 @@ _MERGE_GRAPH_SPACE_GRAPHS_RE = re.compile(
     r'\bmerge_graph\b[^\n;]*\bgraphs\s*:=\s*"[^"\n]+\s+[^"\n]+"',
     re.IGNORECASE,
 )
-_PAGE_WIDTH_SET_RE = re.compile(r"\bpage\.width\s*=", re.IGNORECASE)
 _PAGE_HEIGHT_SET_RE = re.compile(r"\bpage\.height\s*=", re.IGNORECASE)
 _PFIT2L_CMD_RE = re.compile(r"(?:^|[;\s])pfit2l\b", re.IGNORECASE)
 _LABEL_POS_RE = re.compile(r"\b[A-Za-z_]\w*\.(?:x|y)\s*=|\blabel\s+-s\b", re.IGNORECASE)
+_LAYER_SIZE_SET_RE = re.compile(r"\blayer\d*\.(?:width|height)\s*=", re.IGNORECASE)
 _LINUX_PATH_CMD_RE = re.compile(
-    r'\b(?:impASC|impCSV|expGraph|save|open)\b[^\n;]*"/(?:home|mnt|tmp|var|etc|usr)/',
+    r'\b(?:impASC|impCSV|impExcel|expGraph|expASC|save|open)\b[^\n;]*"/(?:home|mnt|tmp|var|etc|usr)/',
     re.IGNORECASE,
 )
-_LOOP_OPEN_RE = re.compile(r"\b(?:for|loop|repeat)\s*\(", re.IGNORECASE)
+_LOOP_OPEN_RE = re.compile(r"\b(?:for|loop|repeat)\s*\(|\bdoc\s+-e\s+[A-Za-z]+", re.IGNORECASE)
 _LABEL_REMOVE_RE = re.compile(r"\blabel\s+-r\s+([A-Za-z_]\w*)", re.IGNORECASE)
-_EXIST_GUARD_RE = re.compile(r"\bexist\s*\(", re.IGNORECASE)
+_EXIST_OBJ_GUARD_RE = re.compile(
+    r"\bexist\s*\(\s*([A-Za-z_]\w*)\s*,\s*16\s*\)",
+    re.IGNORECASE,
+)
 
 
 class LabTalkLintIssue(BaseModel):
@@ -182,12 +189,23 @@ def escape_labtalk_string(text: str) -> str:
 
 
 def sanitize_labtalk_identifier(name: str, *, field_name: str = "identifier") -> str:
-    """Validate a strict LabTalk object/label identifier (alphanumeric + underscore)."""
+    """Validate a strict LabTalk object/label/book identifier (alphanumeric + underscore)."""
     if not _SAFE_IDENT_RE.match(name):
         raise OriginMCPError(
             ErrorCode.INVALID_REQUEST,
             f"Invalid LabTalk {field_name} '{name}': must match [A-Za-z_][A-Za-z0-9_]*.",
             details={field_name: name},
+        )
+    return name
+
+
+def sanitize_template_name(name: str) -> str:
+    """Validate an Origin graph template name (rejecting spaces, quotes, semicolons, newlines)."""
+    if not _SAFE_TEMPLATE_RE.match(name):
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            f"Invalid Origin template name '{name}': must match [A-Za-z0-9_.-]+.",
+            details={"template": name},
         )
     return name
 
@@ -262,9 +280,14 @@ def validate_corner_minor_tick(
 
     With ``minor_ticks = m`` (e.g. ``m = 1`` for alternating major/minor), each major interval
     ``inc`` is divided into ``m + 1`` sub-intervals of size ``minor_step = inc / (m + 1)``.
-    An endpoint ``axis_to`` lands on a minor tick when ``(axis_to - axis_from) / minor_step``
-    is an integer that is NOT a multiple of ``m + 1``.
+    In Origin, major ticks sit at multiples of ``inc`` anchored at 0 when 0 is aligned, so
+    ``axis_to`` is evaluated against the global ``inc`` grid (``axis_to / minor_step``),
+    while ``steps_from_start`` consistently reports ``(axis_to - axis_from) / minor_step``.
     """
+    if axis_to <= axis_from:
+        raise ValueError(
+            f"axis_to ({axis_to}) must be strictly greater than axis_from ({axis_from})."
+        )
     if inc <= 0:
         raise ValueError(f"Axis increment must be positive, got {inc}.")
     if minor_ticks < 0:
@@ -273,12 +296,11 @@ def validate_corner_minor_tick(
     subdivisions = minor_ticks + 1
     minor_step = inc / subdivisions
     span = axis_to - axis_from
-    steps = span / minor_step
-    nearest = round(steps)
-    on_grid = math.isclose(steps, nearest, rel_tol=0.0, abs_tol=tol)
+    steps_from_start = span / minor_step
 
     if minor_ticks == 0:
-        on_major = on_grid
+        nearest = round(steps_from_start)
+        on_major = math.isclose(steps_from_start, nearest, rel_tol=0.0, abs_tol=tol)
         return CornerTickCheckResult(
             axis_from=axis_from,
             axis_to=axis_to,
@@ -287,21 +309,10 @@ def validate_corner_minor_tick(
             lands_on_minor_tick=False,
             lands_on_major_tick=on_major,
             minor_step=minor_step,
-            steps_from_start=steps,
+            steps_from_start=steps_from_start,
             message="minor_ticks=0 has no minor ticks; endpoint cannot land on a minor tick.",
         )
 
-    # Note: in Origin, major ticks start at axis_from (or 0 if aligned; here we measure
-    # relative to axis_from, which matches Origin's default scale origin when from is a
-    # minor-tick offset like [-0.5, 4.5] with inc=1 -> steps=10 -> wait!).
-    # Wait: let's handle BOTH symmetric/zero-anchored ticks (like [-5, 5] inc=2, [-0.5, 4.5] inc=1,
-    # [-0.1, 0.7] inc=0.2, [-1, 5] inc=2) cleanly!
-    # In Origin, major ticks sit at multiples of `inc` anchored at 0 when 0 is within/aligned
-    # (e.g. for [-0.5, 4.5] with inc=1, major ticks are 0, 1, 2, 3, 4 and minor ticks are
-    # -0.5, 0.5, 1.5, 2.5, 3.5, 4.5; for [-5, 5] with inc=2, major ticks are -4, -2, 0, 2, 4
-    # and minor ticks are -5, -3, -1, 1, 3, 5; for [-0.1, 0.7] with inc=0.2, major ticks are
-    # 0.0, 0.2, 0.4, 0.6 and minor ticks are -0.1, 0.1, 0.3, 0.5, 0.7!).
-    # Therefore `axis_to` is evaluated against the global `inc` grid (`axis_to / minor_step`).
     zero_steps = axis_to / minor_step
     zero_nearest = round(zero_steps)
     zero_on_grid = math.isclose(zero_steps, zero_nearest, rel_tol=0.0, abs_tol=tol)
@@ -332,7 +343,7 @@ def validate_corner_minor_tick(
         lands_on_minor_tick=on_minor,
         lands_on_major_tick=on_major,
         minor_step=minor_step,
-        steps_from_start=zero_steps,
+        steps_from_start=steps_from_start,
         message=msg,
     )
 
@@ -349,6 +360,9 @@ def _strip_line_comment(line: str) -> str:
     while i < len(line):
         ch = line[i]
         if ch == '"':
+            if in_quotes and i + 1 < len(line) and line[i + 1] == '"':
+                i += 2
+                continue
             in_quotes = not in_quotes
         elif not in_quotes and ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
             return line[:i]
@@ -356,25 +370,49 @@ def _strip_line_comment(line: str) -> str:
     return line
 
 
+def _mask_quoted_strings(code: str) -> str:
+    """Replace contents of double-quoted literals with empty quotes to avoid false positives."""
+    out: list[str] = []
+    in_quotes = False
+    i = 0
+    while i < len(code):
+        ch = code[i]
+        if ch == '"':
+            if in_quotes and i + 1 < len(code) and code[i + 1] == '"':
+                i += 2
+                continue
+            in_quotes = not in_quotes
+            out.append('"')
+        elif not in_quotes:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     """Inspect a LabTalk script for known Origin 2027 syntax traps and silent-failure pitfalls."""
     issues: list[LabTalkLintIssue] = []
     lines = script.splitlines()
 
-    brace_loop_depth = 0
+    brace_depth = 0
+    loop_depths: list[int] = []
     pending_loop_body = False
-    has_page_width_set = False
-    has_page_height_set = False
-    page_height_line = 1
+    # Track guarded `if (exist(name, 16))` scopes across single-line and multi-line blocks:
+    # list of (target_brace_depth, guarded_name_lower)
+    exist_guard_blocks: list[tuple[int, str]] = []
+    pending_exist_guard: str | None = None
+
     pfit2l_lines: list[int] = []
     label_pos_lines: list[int] = []
+    layer_size_lines: list[int] = []
 
     for lineno, raw_line in enumerate(lines, start=1):
         code = _strip_line_comment(raw_line).strip()
         if not code:
             continue
+        masked = _mask_quoted_strings(code)
 
-        if _C_ARRAY_INIT_RE.search(code):
+        if _C_ARRAY_INIT_RE.search(masked):
             issues.append(
                 LabTalkLintIssue(
                     rule_id="LT001",
@@ -385,6 +423,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
+        # LabTalk evaluates `$(...)` inside double quotes too, so scan unmasked `code`.
         if _PY_FMT_SPEC_RE.search(code):
             issues.append(
                 LabTalkLintIssue(
@@ -396,7 +435,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
-        if _LABEL_A_N_COLLISION_RE.search(code):
+        if _LABEL_A_N_COLLISION_RE.search(masked):
             issues.append(
                 LabTalkLintIssue(
                     rule_id="LT003",
@@ -404,13 +443,13 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     message="Combining `label -a` and `-n` on one line renders literal `-n name`.",
                     snippet=code,
                     fix_hint=(
-                        "Create with `label -s -n <name> <text>;` first, then set "
-                        "`<name>.attach = 2; <name>.x = ...; <name>.y = ...;`."
+                        'Create with `label -s -n <name>; <name>.text$ = "...";` first, then '
+                        "set `<name>.attach = 2; <name>.x = ...; <name>.y = ...;`."
                     ),
                 )
             )
 
-        if _INT_COLOR_ASSIGN_RE.search(code):
+        if _INT_COLOR_ASSIGN_RE.search(masked):
             issues.append(
                 LabTalkLintIssue(
                     rule_id="LT004",
@@ -423,21 +462,21 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
-        if _INVALID_AXIS_PROP_RE.search(code):
+        if _INVALID_AXIS_PROP_RE.search(masked):
             issues.append(
                 LabTalkLintIssue(
                     rule_id="LT005",
                     line=lineno,
                     message=(
                         "Invalid LabTalk axis property "
-                        "(`tlen`, `majorTickLen`, `showAxes`, or `opposite`)."
+                        "(`tlen`, `majorTickLen`, `showAxes`, `opposite`, or `.show`)."
                     ),
                     snippet=code,
                     fix_hint="Use `tickLength`, `mtickLength`, `ticks` (0/5/10), and `showLabels`.",
                 )
             )
 
-        if _PE_DIR_RE.search(code):
+        if _PE_DIR_RE.search(masked):
             issues.append(
                 LabTalkLintIssue(
                     rule_id="LT006",
@@ -451,32 +490,46 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
-        if _WDELROWS_SINGLE_COL_RE.search(code):
-            issues.append(
-                LabTalkLintIssue(
-                    rule_id="LT007",
-                    line=lineno,
-                    message="Single-column `wdelrows` desynchronizes X and Y columns.",
-                    snippet=code,
-                    fix_hint=(
-                        "Delete across all columns (`irng:=1:$(wks.ncols)[r1:r2]`) "
-                        "or use `origin_edit_worksheet`."
-                    ),
+        wdel_match = _WDELROWS_CMD_RE.search(masked)
+        if wdel_match is not None:
+            wdel_args = wdel_match.group(1)
+            if _WDELROWS_BAD_IRNG_RE.search(wdel_args) or not _WDELROWS_SKIP_ZERO_RE.search(
+                wdel_args
+            ):
+                issues.append(
+                    LabTalkLintIssue(
+                        rule_id="LT007",
+                        line=lineno,
+                        message=(
+                            "Unsafe `wdelrows` (single-column/bracketed range or missing "
+                            "`skip:=0`, which defaults to alternating row deletion)."
+                        ),
+                        snippet=code,
+                        fix_hint=(
+                            "Use `wdelrows irng:=1:$(wks.ncols) method:=del del:=<count> "
+                            "skip:=0 start:=<r1> end:=<r2>;` or `origin_edit_worksheet`."
+                        ),
+                    )
                 )
-            )
 
-        if _PFIT2L_NUMERIC_MARGIN_RE.search(code):
-            issues.append(
-                LabTalkLintIssue(
-                    rule_id="LT009",
-                    line=lineno,
-                    message="`pfit2l margin:=<number>` fails; `margin` requires a keyword.",
-                    snippet=code,
-                    fix_hint="Use `pfit2l margin:=tight;` (or `page` / `border`).",
+        pfit_m = _PFIT2L_MARGIN_RE.search(masked)
+        if pfit_m is not None:
+            margin_val = pfit_m.group(1).strip().lower()
+            if margin_val not in {"tight", "border"}:
+                issues.append(
+                    LabTalkLintIssue(
+                        rule_id="LT009",
+                        line=lineno,
+                        message=(
+                            f"`pfit2l margin:={pfit_m.group(1)}` is invalid; Origin only accepts "
+                            "`tight` or `border`."
+                        ),
+                        snippet=code,
+                        fix_hint="Use `pfit2l margin:=tight;` or `pfit2l margin:=border;`.",
+                    )
                 )
-            )
 
-        if _IMPCSV_RE.search(code):
+        if _IMPCSV_RE.search(masked):
             issues.append(
                 LabTalkLintIssue(
                     rule_id="LT010",
@@ -502,6 +555,23 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
+        if _PAGE_HEIGHT_SET_RE.search(masked):
+            issues.append(
+                LabTalkLintIssue(
+                    rule_id="LT012",
+                    line=lineno,
+                    message=(
+                        "Setting `page.height` directly triggers Origin's aspect-ratio lock "
+                        "and silently alters `page.width`."
+                    ),
+                    snippet=code,
+                    fix_hint=(
+                        "Set layer geometries in mm (`layer.unit = 4`) "
+                        "and run `pfit2l margin:=tight;`."
+                    ),
+                )
+            )
+
         if _LINUX_PATH_CMD_RE.search(code):
             issues.append(
                 LabTalkLintIssue(
@@ -513,73 +583,73 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
-        if _PAGE_WIDTH_SET_RE.search(code):
-            has_page_width_set = True
-        if _PAGE_HEIGHT_SET_RE.search(code):
-            has_page_height_set = True
-            page_height_line = lineno
-
-        if _PFIT2L_CMD_RE.search(code):
+        if _PFIT2L_CMD_RE.search(masked):
             pfit2l_lines.append(lineno)
-        if _LABEL_POS_RE.search(code):
+        if _LABEL_POS_RE.search(masked):
             label_pos_lines.append(lineno)
+        if _LAYER_SIZE_SET_RE.search(masked):
+            layer_size_lines.append(lineno)
 
-        # Track loop blocks to detect unguarded `label -r <name>` inside loops (LT008).
-        opens_loop = bool(_LOOP_OPEN_RE.search(code))
-        open_braces = code.count("{")
-        close_braces = code.count("}")
+        # Check exist(<name>, 16) guards on this line (single-line or opening a block).
+        exist_matches = [m.group(1).lower() for m in _EXIST_OBJ_GUARD_RE.finditer(masked)]
+        active_guards = {name for _, name in exist_guard_blocks}
+        active_guards.update(exist_matches)
+        if pending_exist_guard is not None:
+            active_guards.add(pending_exist_guard)
 
-        in_loop_here = brace_loop_depth > 0 or pending_loop_body or opens_loop
+        opens_loop = bool(_LOOP_OPEN_RE.search(masked))
+        in_loop_here = bool(loop_depths) or pending_loop_body or opens_loop
+
         if in_loop_here:
-            rem_match = _LABEL_REMOVE_RE.search(code)
-            if rem_match and not _EXIST_GUARD_RE.search(code):
-                issues.append(
-                    LabTalkLintIssue(
-                        rule_id="LT008",
-                        line=lineno,
-                        message=(
-                            f"Unguarded `label -r {rem_match.group(1)}` inside a loop aborts "
-                            "the entire script if any layer lacks that text object."
-                        ),
-                        snippet=code,
-                        fix_hint=(
-                            f"Guard with `if (exist({rem_match.group(1)})) "
-                            f"{{ label -r {rem_match.group(1)}; }}` "
-                            "or remove only on known layers."
-                        ),
+            for rem_match in _LABEL_REMOVE_RE.finditer(masked):
+                target_name = rem_match.group(1)
+                if target_name.lower() not in active_guards:
+                    issues.append(
+                        LabTalkLintIssue(
+                            rule_id="LT008",
+                            line=lineno,
+                            message=(
+                                f"Unguarded `label -r {target_name}` inside a loop aborts "
+                                "the entire script if any layer lacks that text object."
+                            ),
+                            snippet=code,
+                            fix_hint=(
+                                f"Guard with `if (exist({target_name}, 16) == 16) "
+                                f"{{ label -r {target_name}; }}`."
+                            ),
+                        )
                     )
-                )
+
+        # Update brace depth, loop stack, and exist-guard block stack.
+        open_braces = masked.count("{")
+        close_braces = masked.count("}")
 
         if opens_loop:
             if open_braces > close_braces:
-                brace_loop_depth += open_braces - close_braces
+                loop_depths.append(brace_depth)
                 pending_loop_body = False
-            elif open_braces == 0 and ";" not in code[code.find(")") :]:
+            elif open_braces == 0 and close_braces == 0:
                 pending_loop_body = True
         elif pending_loop_body:
-            if open_braces > 0:
-                brace_loop_depth += open_braces - close_braces
-                pending_loop_body = False
-            else:
-                pending_loop_body = False
-        elif brace_loop_depth > 0:
-            brace_loop_depth = max(0, brace_loop_depth + open_braces - close_braces)
+            if open_braces > close_braces:
+                loop_depths.append(brace_depth)
+            pending_loop_body = False
 
-    if has_page_width_set and has_page_height_set:
-        issues.append(
-            LabTalkLintIssue(
-                rule_id="LT012",
-                line=page_height_line,
-                message=(
-                    "Setting both `page.width` and `page.height` directly "
-                    "triggers aspect-ratio lock corruption."
-                ),
-                snippet="page.width = ...; page.height = ...;",
-                fix_hint=(
-                    "Set layer geometries in mm (`layer.unit = 4`) and run `pfit2l margin:=tight;`."
-                ),
-            )
-        )
+        if exist_matches:
+            guard_name = exist_matches[-1]
+            if open_braces > close_braces:
+                exist_guard_blocks.append((brace_depth, guard_name))
+                pending_exist_guard = None
+            elif open_braces == 0 and close_braces == 0:
+                pending_exist_guard = guard_name
+        elif pending_exist_guard is not None:
+            if open_braces > close_braces:
+                exist_guard_blocks.append((brace_depth, pending_exist_guard))
+            pending_exist_guard = None
+
+        brace_depth = max(0, brace_depth + open_braces - close_braces)
+        loop_depths = [d for d in loop_depths if d < brace_depth]
+        exist_guard_blocks = [(d, n) for d, n in exist_guard_blocks if d < brace_depth]
 
     if pfit2l_lines and label_pos_lines:
         issues.append(
@@ -596,6 +666,21 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     "then place and verify labels in a separate round-trip "
                     "(or use `origin_place_labels`)."
                 ),
+            )
+        )
+
+    # Pitfall 13: attached labels positioned BEFORE resizing layer.width / layer.height jump.
+    if label_pos_lines and layer_size_lines and min(label_pos_lines) < max(layer_size_lines):
+        issues.append(
+            LabTalkLintIssue(
+                rule_id="LT015",
+                line=min(label_pos_lines),
+                message=(
+                    "Attached labels are positioned before `layer.width`/`layer.height` resize, "
+                    "which causes `attach = 2` labels to jump."
+                ),
+                snippet="label positioning before layer.width / layer.height",
+                fix_hint="Set all `layer.width`/`layer.height` dimensions before placing labels.",
             )
         )
 
@@ -623,66 +708,85 @@ def assert_labtalk_safe(script: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def build_activate_window_lines(window_name: str, *, var_name: str = "__omcp_win") -> list[str]:
+    """Emit safe LabTalk lines activating *window_name* without literal-quoted ``win -a``."""
+    esc = escape_labtalk_string(window_name)
+    return [
+        f'string {var_name}$ = "{esc}";',
+        f"win -a %({var_name}$);",
+    ]
+
+
 def build_list_project_script() -> str:
     """Build LabTalk script listing all graphs and workbooks with exact PE paths."""
+    fs = "%(__fs$)"
     return (
+        "string __fs$ = char(31)$;\n"
         "doc -e P {\n"
         "    string __s$ = page.name$;\n"
         "    string __ln$ = page.longname$;\n"
         '    string __fp$ = "";\n'
         "    pe_path page:=page.name$ path:=__fp$;\n"
-        f'    type "{SENTINEL}|GRAPH|%(__s$)|%(__ln$)|%(__fp$)|'
-        '$(page.width)|$(page.height)|$(page.unit)|$(page.nlayers)";\n'
+        f'    type "{SENTINEL}{fs}GRAPH{fs}%(__s$){fs}%(__ln$){fs}%(__fp$){fs}'
+        f'$(page.width){fs}$(page.height){fs}$(page.unit){fs}$(page.nlayers)";\n'
         "}\n"
         "doc -e W {\n"
         "    string __ws$ = page.name$;\n"
         "    string __wln$ = page.longname$;\n"
         '    string __wfp$ = "";\n'
         "    pe_path page:=page.name$ path:=__wfp$;\n"
-        f'    type "{SENTINEL}|BOOK|%(__ws$)|%(__wln$)|%(__wfp$)|$(wks.maxrows)|$(wks.ncols)";\n'
+        f'    type "{SENTINEL}{fs}BOOK{fs}%(__ws$){fs}%(__wln$){fs}%(__wfp$){fs}'
+        f'$(wks.maxrows){fs}$(wks.ncols)";\n'
         "}\n"
     )
 
 
 def build_inspect_graph_script(graph_name: str) -> str:
     """Build LabTalk script for deep readback of a graph's layers, datasets, and text labels."""
-    g_esc = escape_labtalk_string(graph_name)
+    fs = "%(__fs$)"
+    act = "\n".join(build_activate_window_lines(graph_name))
     return (
-        f'win -a "{g_esc}";\n'
+        "string __fs$ = char(31)$;\n"
+        f"{act}\n"
         "string __gn$ = page.name$;\n"
         "string __gln$ = page.longname$;\n"
         'string __gfp$ = "";\n'
         "pe_path page:=page.name$ path:=__gfp$;\n"
-        f'type "{SENTINEL}|PAGE|%(__gn$)|%(__gln$)|%(__gfp$)|'
-        '$(page.width)|$(page.height)|$(page.unit)|$(page.nlayers)";\n'
+        f'type "{SENTINEL}{fs}PAGE{fs}%(__gn$){fs}%(__gln$){fs}%(__gfp$){fs}'
+        f'$(page.width){fs}$(page.height){fs}$(page.unit){fs}$(page.nlayers)";\n'
         "int __nl = page.nlayers;\n"
         "for (int __li = 1; __li <= __nl; __li++) {\n"
         "    layer -s $(__li);\n"
         "    int __prev_unit = layer.unit;\n"
         "    layer.unit = 4;\n"
-        f'    type "{SENTINEL}|LAYER|$(__li)|$(layer.left)|$(layer.top)|'
-        "$(layer.width)|$(layer.height)|$(layer.fixed)|$(layer.x.from)|$(layer.x.to)|"
-        "$(layer.y.from)|$(layer.y.to)|$(layer.x.inc)|$(layer.y.inc)|"
-        "$(layer.x.minorTicks)|$(layer.y.minorTicks)|$(layer.x.ticks)|$(layer.y.ticks)|"
-        "$(layer.x.tickLength)|$(layer.x.mtickLength)|$(layer.y.tickLength)|$(layer.y.mtickLength)|"
-        '$(layer.x.showLabels)|$(layer.y.showLabels)|$(layer.x.label.pt)|$(layer.y.label.pt)";\n'
+        f'    type "{SENTINEL}{fs}LAYER{fs}$(__li){fs}$(layer.left){fs}$(layer.top){fs}'
+        f"$(layer.width){fs}$(layer.height){fs}$(layer.fixed){fs}$(layer.x.from){fs}"
+        f"$(layer.x.to){fs}$(layer.y.from){fs}$(layer.y.to){fs}$(layer.x.inc){fs}"
+        f"$(layer.y.inc){fs}$(layer.x.minorTicks){fs}$(layer.y.minorTicks){fs}"
+        f"$(layer.x.ticks){fs}$(layer.y.ticks){fs}$(layer.x.tickLength){fs}"
+        f"$(layer.x.mtickLength){fs}$(layer.y.tickLength){fs}$(layer.y.mtickLength){fs}"
+        f"$(layer.x.showLabels){fs}$(layer.y.showLabels){fs}$(layer.x.label.pt){fs}"
+        f'$(layer.y.label.pt)";\n'
         "    layer.unit = __prev_unit;\n"
         "    int __np = layer.count;\n"
         "    for (int __pi = 1; __pi <= __np; __pi++) {\n"
         "        layer.plot = __pi;\n"
         '        string __yname$ = "%C";\n'
-        '        string __xname$ = "%(xof(%C))";\n'
-        "        int __npts = count(%C, 1);\n"
+        "        %A = xof(%C);\n"
+        '        string __xname$ = "%A";\n'
+        "        int __npts = %C.GetSize();\n"
         "        int __mid = int((__npts + 1) / 2);\n"
         "        if (__mid < 1) __mid = 1;\n"
-        f'        type "{SENTINEL}|PLOT|$(__li)|$(__pi)|%(__xname$)|%(__yname$)|$(__npts)|'
-        "$(xof(%C)[1])|$(%C[1])|$(xof(%C)[__mid])|$(%C[__mid])|"
-        '$(xof(%C)[__npts])|$(%C[__npts])";\n'
+        f'        type "{SENTINEL}{fs}PLOT{fs}$(__li){fs}$(__pi){fs}%(__xname$){fs}%(__yname$){fs}'
+        f"$(__npts){fs}$(xof(%C)[1]){fs}$(%C[1]){fs}$(xof(%C)[__mid]){fs}$(%C[__mid]){fs}"
+        f'$(xof(%C)[__npts]){fs}$(%C[__npts])";\n'
         "    }\n"
-        "    doc -e LB {\n"
-        "        string __lbn$ = %B;\n"
-        f'        type "{SENTINEL}|LABEL|$(__li)|%(__lbn$)|$(%(%B).x)|$(%(%B).y)|'
-        '$(%(%B).fsize)|$(%(%B).rotate)|$(%(%B).attach)";\n'
+        "    doc -e G {\n"
+        "        if (%B.type == 2) {\n"
+        '            string __lbn$ = "%B";\n'
+        f'            type "{SENTINEL}{fs}LABEL{fs}$(__li){fs}%(__lbn$){fs}$(%B.x){fs}$(%B.y){fs}'
+        f'$(%B.fsize){fs}$(%B.rotate){fs}$(%B.attach)";\n'
+        "        }\n"
         "    }\n"
         "}\n"
     )
@@ -697,7 +801,8 @@ def build_import_table_script(
     sparklines: bool = False,
 ) -> str:
     """Build clean ``impASC`` import script that captures real ``page.name$`` and samples rows."""
-    lines: list[str] = []
+    fs = "%(__fs$)"
+    lines: list[str] = ["string __fs$ = char(31)$;"]
     if folder:
         lines.append(f'pe_cd "{escape_labtalk_string(folder)}";')
     safe_book = escape_labtalk_string(book_name)
@@ -715,33 +820,43 @@ def build_import_table_script(
     lines.append("int __mid = int((__nrows + 1) / 2);")
     lines.append("if (__mid < 1) __mid = 1;")
     lines.append(
-        f'type "{SENTINEL}|IMPORT|%(__bn$)|%(page.longname$)|%(__fp$)|$(__nrows)|$(__ncols)";'
+        f'type "{SENTINEL}{fs}IMPORT{fs}%(__bn$){fs}%(page.longname$){fs}%(__fp$){fs}'
+        f'$(__nrows){fs}$(__ncols)";'
     )
     lines.append("for (int __ci = 1; __ci <= __ncols; __ci++) {")
-    lines.append(
-        f'    type "{SENTINEL}|COL|$(__ci)|%(col($(__ci))[L]$)|'
-        '%(col($(__ci))[U]$)|%(col($(__ci))[C]$)";'
-    )
+    lines.append("    string __cl$ = col(__ci)[L]$;")
+    lines.append("    string __cu$ = col(__ci)[U]$;")
+    lines.append("    string __cc$ = col(__ci)[C]$;")
+    lines.append(f'    type "{SENTINEL}{fs}COL{fs}$(__ci){fs}%(__cl$){fs}%(__cu$){fs}%(__cc$)";')
     lines.append("}")
     lines.append("if (__nrows >= 1 && __ncols >= 2) {")
-    lines.append(f'    type "{SENTINEL}|SAMPLE|first|1|$(col(1)[1])|$(col(2)[1])";')
-    lines.append(f'    type "{SENTINEL}|SAMPLE|mid|$(__mid)|$(col(1)[__mid])|$(col(2)[__mid])";')
+    lines.append(f'    type "{SENTINEL}{fs}SAMPLE{fs}first{fs}1{fs}$(col(1)[1]){fs}$(col(2)[1])";')
     lines.append(
-        f'    type "{SENTINEL}|SAMPLE|last|$(__nrows)|$(col(1)[__nrows])|$(col(2)[__nrows])";'
+        f'    type "{SENTINEL}{fs}SAMPLE{fs}mid{fs}$(__mid){fs}'
+        f'$(col(1)[__mid]){fs}$(col(2)[__mid])";'
+    )
+    lines.append(
+        f'    type "{SENTINEL}{fs}SAMPLE{fs}last{fs}$(__nrows){fs}'
+        f'$(col(1)[__nrows]){fs}$(col(2)[__nrows])";'
     )
     lines.append("}")
     return "\n".join(lines) + "\n"
 
 
 def build_pfit2l_script(
-    graph_name: str, *, margin: Literal["tight", "page", "border"] = "tight"
+    graph_name: str,
+    *,
+    margin: Literal["tight", "border"] = "tight",
 ) -> str:
     """Build Stage-1 ``pfit2l`` script meant to run in its own isolated bridge round-trip."""
-    g_esc = escape_labtalk_string(graph_name)
+    fs = "%(__fs$)"
+    act = "\n".join(build_activate_window_lines(graph_name))
     return (
-        f'win -a "{g_esc}";\n'
+        "string __fs$ = char(31)$;\n"
+        f"{act}\n"
         f"pfit2l margin:={margin};\n"
-        f'type "{SENTINEL}|PFIT2L|%(page.name$)|$(page.width)|$(page.height)|$(page.unit)";\n'
+        f'type "{SENTINEL}{fs}PFIT2L{fs}%(page.name$){fs}$(page.width){fs}'
+        f'$(page.height){fs}$(page.unit)";\n'
     )
 
 
@@ -755,7 +870,8 @@ def build_export_graph_script(
     dpi: int | None = None,
 ) -> str:
     """Build silent, overwrite-safe ``expGraph`` export script."""
-    g_esc = escape_labtalk_string(graph_name)
+    fs = "%(__fs$)"
+    act = "\n".join(build_activate_window_lines(graph_name))
     dir_clean = windows_dir.rstrip("\\") if len(windows_dir) > 3 else windows_dir
     dir_esc = escape_labtalk_string(dir_clean)
     stem_esc = escape_labtalk_string(filename_stem)
@@ -774,7 +890,9 @@ def build_export_graph_script(
 
     cmd = " ".join(parts) + ";"
     return (
-        f'win -a "{g_esc}";\n'
+        "string __fs$ = char(31)$;\n"
+        f"{act}\n"
         f"{cmd}\n"
-        f'type "{SENTINEL}|EXPORT|%(page.name$)|$(page.width)|$(page.height)|$(page.unit)";\n'
+        f'type "{SENTINEL}{fs}EXPORT{fs}%(page.name$){fs}$(page.width){fs}'
+        f'$(page.height){fs}$(page.unit)";\n'
     )

@@ -1,4 +1,4 @@
-"""Unit tests for OriginBridgeServer threading, serialization, heartbeat under stall, and stop."""
+"""Unit tests for OriginBridgeServer threading, serialization, stall vs busy, and runtime."""
 
 from __future__ import annotations
 
@@ -13,7 +13,12 @@ import pytest
 
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.runtime import EmbeddedOriginRuntime
-from origin_mcp.bridge.server import OriginBridgeServer
+from origin_mcp.bridge.server import (
+    OriginBridgeServer,
+    get_active_bridge,
+    start_bridge,
+    stop_bridge,
+)
 from origin_mcp.bridge.wire import PROTOCOL_VERSION, recv_frame, send_frame
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.protocol import ErrorCode, OriginMCPError
@@ -28,6 +33,7 @@ class _FakeRuntime:
         self.max_concurrent_calls = 0
         self._lock = threading.Lock()
         self.delay_s = 0.0
+        self.call_count = 0
 
     def get_origin_version(self) -> str:
         return "10.40"
@@ -47,9 +53,12 @@ class _FakeRuntime:
     def eval_float(self, expr: str) -> float:
         return 42.5
 
-    def run_labtalk(self, script: str, *, capture_log: bool = True) -> dict[str, Any]:
+    def run_labtalk(
+        self, script: str, *, capture_log: bool = True, read_only: bool = False
+    ) -> dict[str, Any]:
         tid = threading.get_ident()
         with self._lock:
+            self.call_count += 1
             self.active_calls += 1
             self.max_concurrent_calls = max(self.max_concurrent_calls, self.active_calls)
             self.ui_thread_ids.append(tid)
@@ -123,8 +132,8 @@ def test_bridge_server_auth_serialization_and_clean_shutdown(tmp_path: Path) -> 
         server.stop()
 
 
-def test_heartbeat_succeeds_immediately_during_modal_dialog_ui_stall(tmp_path: Path) -> None:
-    """Pitfall 17 regression: modal dialog blocks UI thread while IO heartbeat stays alive."""
+def test_heartbeat_and_cancelled_zombie_during_modal_dialog_ui_stall(tmp_path: Path) -> None:
+    """Pitfall 17 + H7 regression: modal dialog -> ORIGIN_UI_BLOCKED; timed-out task cancelled."""
     hs_path = tmp_path / "bridge.json"
     runtime = _FakeRuntime()
     dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
@@ -137,7 +146,6 @@ def test_heartbeat_succeeds_immediately_during_modal_dialog_ui_stall(tmp_path: P
     server.start()
     try:
         client = OriginBridgeClient(handshake_path=hs_path, heartbeat_timeout_s=1.0)
-        # Simulate a modal dialog blocking Origin's UI thread.
         dispatcher.pause(modal_dialog_title="Python script may be running")
 
         t0 = time.monotonic()
@@ -148,29 +156,75 @@ def test_heartbeat_succeeds_immediately_during_modal_dialog_ui_stall(tmp_path: P
         assert hb.modal_dialog_title == "Python script may be running"
         assert elapsed < 0.5
 
-        # UI-thread RPC times out and reports ORIGIN_UI_BLOCKED (NOT BRIDGE_UNREACHABLE).
         with pytest.raises(OriginMCPError) as exc_info:
-            client.run_labtalk('type "hello";', timeout=0.2)
+            client.run_labtalk('type "zombie";', timeout=0.15)
         assert exc_info.value.code == ErrorCode.ORIGIN_UI_BLOCKED
         assert exc_info.value.hint is not None
 
-        # After user dismisses modal dialog, UI thread recovers cleanly.
+        # Resume UI thread: the timed-out zombie task MUST NOT execute!
         dispatcher.resume()
+        time.sleep(0.08)
+        assert runtime.call_count == 0
+
+        # Fresh request after dismissal succeeds cleanly.
         res = client.run_labtalk('type "recovered";', timeout=2.0)
         assert res["ok"] is True
         assert "recovered" in res["log"]
+        assert runtime.call_count == 1
     finally:
         dispatcher.resume()
         server.stop()
 
 
-def test_embedded_origin_runtime_captures_log_and_restores_state_on_error() -> None:
-    """Verify EmbeddedOriginRuntime uses hidden Notes redirection and cleans up in finally."""
+def test_slow_busy_ui_returns_timeout_not_origin_ui_blocked(tmp_path: Path) -> None:
+    """M2 regression: legitimate long-running LabTalk returns TIMEOUT, not ORIGIN_UI_BLOCKED."""
+    hs_path = tmp_path / "bridge.json"
+    runtime = _FakeRuntime()
+    runtime.delay_s = 0.6
+    dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
+    server = OriginBridgeServer(
+        runtime=runtime,
+        dispatcher=dispatcher,
+        port=0,
+        handshake_path=hs_path,
+    )
+    server.start()
+    try:
+        client = OriginBridgeClient(handshake_path=hs_path, heartbeat_timeout_s=1.0)
+        with pytest.raises(OriginMCPError) as exc_info:
+            client.run_labtalk('type "slow_import";', timeout=0.15)
+        assert exc_info.value.code == ErrorCode.TIMEOUT
+        assert exc_info.value.details.get("ui_busy") is True
+        assert exc_info.value.details.get("ui_blocked") is False
+    finally:
+        server.stop()
+
+
+def test_stop_bridge_clears_active_singleton_before_deferred_teardown(tmp_path: Path) -> None:
+    """M4 regression: stop_bridge RPC clears _ACTIVE_BRIDGE immediately before deferred stop."""
+    hs_path = tmp_path / "bridge.json"
+    runtime = _FakeRuntime()
+    dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
+    try:
+        start_bridge(port=0, handshake_path=hs_path, runtime=runtime, dispatcher=dispatcher)
+        assert get_active_bridge() is not None
+        client = OriginBridgeClient(handshake_path=hs_path)
+        resp = client.stop_bridge()
+        assert resp["stopped"] is True
+        # Immediately cleared (zero 30 ms race window!).
+        assert get_active_bridge() is None
+    finally:
+        stop_bridge()
+
+
+def test_embedded_origin_runtime_show_false_none_check_pwd_cleanup_and_clean_doc() -> None:
+    """C8 + H8 regression: Notes.show=False, new_notes()->None error, pwd cleanup, doc -s."""
 
     class _FakeNotes:
         def __init__(self, name: str) -> None:
             self.name = name
             self.text = ""
+            self.show = True
             self.destroyed = False
 
         def destroy(self) -> None:
@@ -181,22 +235,33 @@ def test_embedded_origin_runtime_captures_log_and_restores_state_on_error() -> N
             self.commands: list[str] = []
             self.notes_created: list[_FakeNotes] = []
             self.fail_on_user_script = False
+            self.return_none_notes = False
 
         def lt_float(self, expr: str) -> float:
             return 10.40 if expr == "@V" else 0.0
 
         def lt_int(self, expr: str) -> int:
-            return 1 if expr == "type.redirection" else 0
+            if expr == "type.redirection":
+                return 1
+            if expr == "doc.modified":
+                return 0
+            return 0
 
         def get_lt_str(self, name: str) -> str:
-            return {"%H": "Graph7", "%X": r"C:\proj\\", "%G": "demo", "type.notes$": "OldNote"}.get(
-                name, ""
-            )
+            return {
+                "%H": "Graph7",
+                "%X": r"C:\proj\\",
+                "%G": "demo",
+                "type.notes$": "OldNote",
+                "__omcp_pwd": "/Results",
+            }.get(name, "")
 
         def get_show(self) -> bool:
             return True
 
-        def new_notes(self, name: str = "") -> _FakeNotes:
+        def new_notes(self, name: str = "") -> _FakeNotes | None:
+            if self.return_none_notes:
+                return None
             n = _FakeNotes(name or "Notes1")
             self.notes_created.append(n)
             return n
@@ -215,18 +280,30 @@ def test_embedded_origin_runtime_captures_log_and_restores_state_on_error() -> N
     st = rt.get_status()
     assert st["origin_version"] == "10.40"
     assert st["active_window"] == "Graph7"
+    assert st["active_folder"] == "/Results"
+    assert any("del -vs __omcp_pwd$;" in c for c in fake_op.commands)
 
-    res = rt.run_labtalk('type "captured_line";', capture_log=True)
+    res = rt.run_labtalk('type "captured_line";', capture_log=True, read_only=True)
     assert res["ok"] is True
     assert res["log"] == "captured_line\n"
+    assert fake_op.notes_created[-1].show is False
     assert fake_op.notes_created[-1].destroyed is True
-    assert any("type.redirection = 2;" in c for c in fake_op.commands)
-    assert any("type.redirection = 1;" in c for c in fake_op.commands)
-    assert any('win -a "Graph7";' in c for c in fake_op.commands)
+    # C8: No literal-quoted `win -a "Graph7"`! Uses string variable substitution.
+    assert not any('win -a "' in c for c in fake_op.commands)
+    assert any("win -a %(__omcp_prev$);" in c for c in fake_op.commands)
+    # H8: Never emits invalid `win -h 1 <name>`; restores clean doc state on read_only=True.
+    assert not any("win -h 1 OMCPlog" in c for c in fake_op.commands)
+    assert "doc -s;" in fake_op.commands
+
+    # H8: If op.new_notes() returns None, raise explicitly instead of silently dropping logs.
+    fake_op.return_none_notes = True
+    with pytest.raises(RuntimeError, match="returned None"):
+        rt.run_labtalk('type "lost";', capture_log=True)
+    fake_op.return_none_notes = False
 
     # Even when user script throws, Notes window is destroyed and redirection restored.
     fake_op.fail_on_user_script = True
     with pytest.raises(RuntimeError, match="Origin LabTalk exception"):
         rt.run_labtalk("BOOM_SCRIPT;", capture_log=True)
     assert fake_op.notes_created[-1].destroyed is True
-    assert fake_op.commands[-1].startswith("type.redirection = 1;")
+    assert any(c.startswith("type.redirection = 1;") for c in fake_op.commands[-2:])

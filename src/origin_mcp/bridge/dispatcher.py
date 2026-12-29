@@ -12,12 +12,19 @@ import queue
 import sys
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 T = TypeVar("T")
+
+# Module-level WNDPROC pin table keyed by HWND integer value.
+# Prevents Python GC from freeing a live ctypes WNDPROC thunk while Win32 still
+# owns the HWND_MESSAGE window; entries are removed ONLY inside WM_NCDESTROY.
+_LIVE_WNDPROCS_LOCK = threading.Lock()
+_LIVE_WNDPROCS: dict[int, tuple[Any, Any]] = {}
 
 
 @dataclass(frozen=True)
@@ -34,17 +41,38 @@ class UiHealthSnapshot:
 
 
 class _WorkItem(Generic[T]):
-    """Queued UI-thread callable with synchronous completion event."""
+    """Queued UI-thread callable with atomic cancellation and completion signaling."""
 
-    __slots__ = ("done", "error", "fn", "result")
+    __slots__ = ("_cancelled", "_started", "_state_lock", "done", "error", "fn", "result")
 
     def __init__(self, fn: Callable[[], T]) -> None:
         self.fn = fn
         self.done = threading.Event()
         self.result: T | None = None
         self.error: BaseException | None = None
+        self._state_lock = threading.Lock()
+        self._cancelled = False
+        self._started = False
+
+    @property
+    def cancelled(self) -> bool:
+        with self._state_lock:
+            return self._cancelled
+
+    def cancel(self) -> bool:
+        """Atomically mark this item cancelled if it has not started running yet."""
+        with self._state_lock:
+            if self._started:
+                return False
+            self._cancelled = True
+            return True
 
     def run(self) -> None:
+        with self._state_lock:
+            if self._cancelled:
+                self.done.set()
+                return
+            self._started = True
         try:
             self.result = self.fn()
         except BaseException as exc:
@@ -76,8 +104,8 @@ class UiDispatcher(ABC):
 class ThreadPumpDispatcher(UiDispatcher):
     """Portable single-thread UI pump for unit tests and non-Windows environments.
 
-    Supports ``pause()`` / ``resume()`` and ``set_modal_dialog()`` to deterministically
-    simulate Origin modal-dialog UI freezes while the TCP IO thread remains responsive.
+    Supports ``pause()`` / ``resume()`` to deterministically simulate Origin modal-dialog
+    UI freezes while the TCP IO thread remains responsive.
     """
 
     def __init__(self, *, tick_interval_s: float = 0.02) -> None:
@@ -152,6 +180,9 @@ class ThreadPumpDispatcher(UiDispatcher):
                 continue
             if item is None:
                 break
+            if item.cancelled:
+                item.done.set()
+                continue
             # Re-check pause state right before executing (simulates modal dialog appearing).
             if not self._unpaused_event.is_set():
                 self._queue.put(item)
@@ -170,9 +201,13 @@ class ThreadPumpDispatcher(UiDispatcher):
     def submit(self, fn: Callable[[], T], *, timeout: float) -> T:
         if self._stop_event.is_set():
             raise RuntimeError("Origin bridge dispatcher is stopped.")
+        # Same-thread fast path avoids self-deadlock if called from the pump thread itself.
+        if self._thread is not None and threading.current_thread() is self._thread:
+            return fn()
         item: _WorkItem[T] = _WorkItem(fn)
         self._queue.put(item)
         if not item.done.wait(timeout=timeout):
+            item.cancel()
             raise TimeoutError(f"UI-thread execution timed out after {timeout:.2f}s.")
         if item.error is not None:
             raise item.error
@@ -196,36 +231,51 @@ class ThreadPumpDispatcher(UiDispatcher):
             )
 
 
+def _win32_callback_factory() -> Any:
+    """Return ``ctypes.WINFUNCTYPE`` on Windows or ``ctypes.CFUNCTYPE`` for unit-test mocks."""
+    return getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+
+
 class Win32MessagePumpDispatcher(UiDispatcher):
     """Windows Origin 2027 native UI-thread dispatcher using ``HWND_MESSAGE`` + ``SetTimer``.
 
-    Architecture:
-    - ``start()`` MUST be called on Origin's main Win32 UI thread (e.g. from ``Launch.ogs``).
-    - Creates a hidden message-only window (``HWND_MESSAGE``) owned by Origin's UI thread
-      plus a 50 ms ``SetTimer`` watchdog.
-    - Background TCP threads enqueue work into ``self._queue`` and immediately invoke
-      ``PostMessageW(hwnd, WM_APP_WORK, 0, 0)`` for sub-millisecond wakeup on the UI thread.
-    - Before running any Origin API call, the UI callback verifies:
-      1. Re-entrancy guard (``self._in_pump``) is clear so LabTalk commands that pump
-         messages internally cannot trigger nested execution.
-      2. Origin's main window is still enabled (``IsWindowEnabled(main_hwnd)``). When a
-         modal dialog disables Origin's main window, the pump does NOT re-enter ``PyOrigin``
-         and records ``ui_blocked=True`` plus the active popup dialog title for immediate
-         reporting via the IO-thread ``heartbeat`` RPC.
-    - ``stop()`` kills the timer and destroys the hidden window cleanly on the UI thread,
-      leaving zero lingering hooks when closing Origin.
+    Safety & x64 guarantees:
+    - All Win32 API ``argtypes`` / ``restype`` signatures are declared in ``_bind_win32_api``
+      BEFORE any Win32 call is issued (prevents 64-bit pointer truncation / OverflowError).
+    - Same-thread ``submit()`` executes directly without self-deadlocking Origin's UI thread.
+    - ``(self, wndproc_ref)`` is pinned in module-level ``_LIVE_WNDPROCS`` until ``WM_NCDESTROY``
+      fires, preventing GC use-after-free crashes if cross-thread ``stop()`` times out.
+    - ``_WorkItem.cancel()`` prevents timed-out tasks from executing later as zombie mutations.
+    - ``_check_modal_dialog()`` runs before every dequeued item and lazily re-discovers
+      Origin's main window if unavailable at startup.
     """
 
-    WM_TIMER = 0x0113
     WM_DESTROY = 0x0002
+    WM_NCDESTROY = 0x0082
+    WM_TIMER = 0x0113
     WM_APP_WORK = 0x8001
     WM_APP_STOP = 0x8002
     HWND_MESSAGE = ctypes.c_void_p(-3)
+    GW_OWNER = 4
     GW_ENABLEDPOPUP = 6
+    GWL_EXSTYLE = -20
+    WS_EX_TOOLWINDOW = 0x00000080
+    ERROR_CLASS_ALREADY_EXISTS = 1410
     TIMER_ID = 0x4F4D  # 'OM'
 
-    def __init__(self, *, watchdog_ms: int = 50) -> None:
+    def __init__(
+        self,
+        *,
+        watchdog_ms: int = 50,
+        user32: Any | None = None,
+        kernel32: Any | None = None,
+        require_win32: bool = True,
+    ) -> None:
         self._watchdog_ms = watchdog_ms
+        self._injected_user32 = user32
+        self._injected_kernel32 = kernel32
+        self._require_win32 = require_win32
+
         self._queue: queue.Queue[_WorkItem[Any]] = queue.Queue()
         self._lock = threading.Lock()
         self._stopped = False
@@ -237,51 +287,31 @@ class Win32MessagePumpDispatcher(UiDispatcher):
         self._last_tick = time.monotonic()
 
         self._hwnd: int | None = None
+        self._hinstance: int | None = None
         self._main_hwnd: int | None = None
         self._class_name: str | None = None
         self._ui_thread_id: int | None = None
         self._wndproc_ref: Any = None
+        self._wndproc_type: Any = None
+        self._enum_proc_type: Any = None
+        self._wndclass_struct: Any = None
         self._timer_id: int | None = None
         self._destroy_done = threading.Event()
         self._user32: Any = None
         self._kernel32: Any = None
 
-    def start(self) -> None:
-        if sys.platform != "win32":
-            raise RuntimeError("Win32MessagePumpDispatcher requires Windows (win32).")
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._user32 = user32
-        self._kernel32 = kernel32
-
-        self._ui_thread_id = int(kernel32.GetCurrentThreadId())
-        self._main_hwnd = self._find_origin_main_window()
-
+    def _bind_win32_api(self, user32: Any, kernel32: Any) -> None:
+        """Declare exact x64-safe ``argtypes`` and ``restype`` for every Win32 API used."""
+        cb_factory = _win32_callback_factory()
         lresult = ctypes.c_ssize_t
         wparam = ctypes.c_size_t
         lparam = ctypes.c_ssize_t
         hwnd_t = ctypes.c_void_p
         uint_t = ctypes.c_uint
+        dword_t = ctypes.c_uint32
 
-        wndproc_type = ctypes.WINFUNCTYPE(lresult, hwnd_t, uint_t, wparam, lparam)
-
-        user32.DefWindowProcW.argtypes = [hwnd_t, uint_t, wparam, lparam]
-        user32.DefWindowProcW.restype = lresult
-        user32.PostMessageW.argtypes = [hwnd_t, uint_t, wparam, lparam]
-        user32.PostMessageW.restype = ctypes.c_int
-        user32.SetTimer.argtypes = [hwnd_t, ctypes.c_size_t, uint_t, ctypes.c_void_p]
-        user32.SetTimer.restype = ctypes.c_size_t
-        user32.KillTimer.argtypes = [hwnd_t, ctypes.c_size_t]
-        user32.KillTimer.restype = ctypes.c_int
-        user32.DestroyWindow.argtypes = [hwnd_t]
-        user32.DestroyWindow.restype = ctypes.c_int
-        user32.IsWindowEnabled.argtypes = [hwnd_t]
-        user32.IsWindowEnabled.restype = ctypes.c_int
-        user32.GetWindow.argtypes = [hwnd_t, uint_t]
-        user32.GetWindow.restype = hwnd_t
-        user32.GetWindowTextW.argtypes = [hwnd_t, ctypes.c_wchar_p, ctypes.c_int]
-        user32.GetWindowTextW.restype = ctypes.c_int
+        wndproc_type = cb_factory(lresult, hwnd_t, uint_t, wparam, lparam)
+        enum_proc_type = cb_factory(ctypes.c_int, hwnd_t, lparam)
 
         class WNDCLASSEXW(ctypes.Structure):
             _fields_ = [
@@ -299,36 +329,47 @@ class Win32MessagePumpDispatcher(UiDispatcher):
                 ("hIconSm", ctypes.c_void_p),
             ]
 
-        def _wndproc(hwnd: Any, msg: int, wp: int, lp: int) -> int:
-            if msg == self.WM_APP_WORK:
-                self._on_ui_tick(drain=True)
-                return 0
-            if msg == self.WM_TIMER:
-                self._on_ui_tick(drain=True)
-                return 0
-            if msg == self.WM_APP_STOP:
-                self._teardown_on_ui_thread()
-                return 0
-            if msg == self.WM_DESTROY:
-                self._destroy_done.set()
-                return 0
-            return int(user32.DefWindowProcW(hwnd, msg, wp, lp))
+        self._wndproc_type = wndproc_type
+        self._enum_proc_type = enum_proc_type
+        self._wndclass_struct = WNDCLASSEXW
 
-        self._wndproc_ref = wndproc_type(_wndproc)
-        hinstance = kernel32.GetModuleHandleW(None)
-        class_name = f"OriginMCPBridgePump_{os.getpid()}_{id(self)}"
-        wc = WNDCLASSEXW()
-        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wc.lpfnWndProc = self._wndproc_ref
-        wc.hInstance = hinstance
-        wc.lpszClassName = class_name
+        # kernel32 bindings
+        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = dword_t
 
+        # user32 bindings
+        user32.DefWindowProcW.argtypes = [hwnd_t, uint_t, wparam, lparam]
+        user32.DefWindowProcW.restype = lresult
+        user32.PostMessageW.argtypes = [hwnd_t, uint_t, wparam, lparam]
+        user32.PostMessageW.restype = ctypes.c_int
+        user32.SetTimer.argtypes = [hwnd_t, ctypes.c_size_t, uint_t, ctypes.c_void_p]
+        user32.SetTimer.restype = ctypes.c_size_t
+        user32.KillTimer.argtypes = [hwnd_t, ctypes.c_size_t]
+        user32.KillTimer.restype = ctypes.c_int
+        user32.DestroyWindow.argtypes = [hwnd_t]
+        user32.DestroyWindow.restype = ctypes.c_int
+        user32.IsWindow.argtypes = [hwnd_t]
+        user32.IsWindow.restype = ctypes.c_int
+        user32.IsWindowEnabled.argtypes = [hwnd_t]
+        user32.IsWindowEnabled.restype = ctypes.c_int
+        user32.IsWindowVisible.argtypes = [hwnd_t]
+        user32.IsWindowVisible.restype = ctypes.c_int
+        user32.GetWindow.argtypes = [hwnd_t, uint_t]
+        user32.GetWindow.restype = hwnd_t
+        user32.GetWindowLongW.argtypes = [hwnd_t, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.GetWindowTextW.argtypes = [hwnd_t, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [hwnd_t, ctypes.POINTER(dword_t)]
+        user32.GetWindowThreadProcessId.restype = dword_t
+        user32.EnumWindows.argtypes = [enum_proc_type, lparam]
+        user32.EnumWindows.restype = ctypes.c_int
         user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
         user32.RegisterClassExW.restype = ctypes.c_ushort
-        atom = user32.RegisterClassExW(ctypes.byref(wc))
-        if not atom:
-            raise OSError(f"RegisterClassExW failed with error {ctypes.get_last_error()}.")
-
+        user32.UnregisterClassW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+        user32.UnregisterClassW.restype = ctypes.c_int
         user32.CreateWindowExW.argtypes = [
             ctypes.c_uint,
             ctypes.c_wchar_p,
@@ -344,6 +385,65 @@ class Win32MessagePumpDispatcher(UiDispatcher):
             ctypes.c_void_p,
         ]
         user32.CreateWindowExW.restype = hwnd_t
+
+    def start(self) -> None:
+        if self._require_win32 and sys.platform != "win32":
+            raise RuntimeError("Win32MessagePumpDispatcher requires Windows (win32).")
+
+        if self._injected_user32 is not None and self._injected_kernel32 is not None:
+            user32 = self._injected_user32
+            kernel32 = self._injected_kernel32
+        elif sys.platform == "win32":
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        else:
+            raise RuntimeError("Win32MessagePumpDispatcher requires Windows (win32).")
+
+        # Bind EVERY Win32 API signature BEFORE issuing any Win32 call!
+        self._bind_win32_api(user32, kernel32)
+        self._user32 = user32
+        self._kernel32 = kernel32
+
+        self._ui_thread_id = int(kernel32.GetCurrentThreadId())
+        self._main_hwnd = self._find_origin_main_window()
+
+        def _wndproc(hwnd: Any, msg: int, wp: int, lp: int) -> int:
+            try:
+                if msg == self.WM_APP_WORK:
+                    self._on_ui_tick(drain=True)
+                    return 0
+                if msg == self.WM_TIMER:
+                    self._on_ui_tick(drain=True)
+                    return 0
+                if msg == self.WM_APP_STOP:
+                    self._teardown_on_ui_thread()
+                    return 0
+                if msg == self.WM_NCDESTROY:
+                    hwnd_key = int(hwnd) if hwnd else None
+                    if hwnd_key is not None:
+                        with _LIVE_WNDPROCS_LOCK:
+                            _LIVE_WNDPROCS.pop(hwnd_key, None)
+                    return int(user32.DefWindowProcW(hwnd, msg, wp, lp))
+            except Exception:
+                return int(user32.DefWindowProcW(hwnd, msg, wp, lp))
+            return int(user32.DefWindowProcW(hwnd, msg, wp, lp))
+
+        self._wndproc_ref = self._wndproc_type(_wndproc)
+        hinstance = kernel32.GetModuleHandleW(None)
+        self._hinstance = int(hinstance) if hinstance else None
+        class_name = f"OriginMCPBridgePump_{os.getpid()}_{uuid.uuid4().hex}"
+
+        wc = self._wndclass_struct()
+        wc.cbSize = ctypes.sizeof(self._wndclass_struct)
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = ctypes.c_void_p(self._hinstance)
+        wc.lpszClassName = class_name
+
+        atom = user32.RegisterClassExW(ctypes.byref(wc))
+        last_err = self._get_last_error()
+        if not atom and last_err != self.ERROR_CLASS_ALREADY_EXISTS:
+            raise OSError(f"RegisterClassExW failed with error {last_err}.")
+
         hwnd = user32.CreateWindowExW(
             0,
             class_name,
@@ -355,57 +455,91 @@ class Win32MessagePumpDispatcher(UiDispatcher):
             0,
             self.HWND_MESSAGE,
             None,
-            hinstance,
+            ctypes.c_void_p(self._hinstance),
             None,
         )
         if not hwnd:
-            raise OSError(f"CreateWindowExW(HWND_MESSAGE) failed: {ctypes.get_last_error()}.")
+            create_err = self._get_last_error()
+            with contextlib.suppress(Exception):
+                user32.UnregisterClassW(class_name, ctypes.c_void_p(self._hinstance))
+            raise OSError(f"CreateWindowExW(HWND_MESSAGE) failed with error {create_err}.")
 
-        self._class_name = class_name
-        self._hwnd = int(hwnd)
-        self._stopped = False
+        hwnd_int = int(hwnd)
+        with _LIVE_WNDPROCS_LOCK:
+            _LIVE_WNDPROCS[hwnd_int] = (self, self._wndproc_ref)
+
+        with self._lock:
+            self._class_name = class_name
+            self._hwnd = hwnd_int
+            self._stopped = False
+            self._last_tick = time.monotonic()
         self._destroy_done.clear()
-        self._last_tick = time.monotonic()
 
-        timer_id = user32.SetTimer(hwnd, self.TIMER_ID, self._watchdog_ms, None)
+        timer_id = user32.SetTimer(
+            ctypes.c_void_p(hwnd_int), self.TIMER_ID, self._watchdog_ms, None
+        )
         self._timer_id = int(timer_id) if timer_id else None
 
+    def _get_last_error(self) -> int:
+        get_err = getattr(ctypes, "get_last_error", None)
+        return int(get_err()) if callable(get_err) else 0
+
     def _find_origin_main_window(self) -> int | None:
-        """Locate the main visible top-level window belonging to the current Origin process."""
-        if sys.platform != "win32" or self._user32 is None:
+        """Locate Origin's main visible top-level window on the UI thread."""
+        if self._user32 is None or self._enum_proc_type is None:
             return None
         user32 = self._user32
         pid = os.getpid()
-        found: list[int] = []
-
-        enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
+        preferred: list[int] = []
+        fallback: list[int] = []
 
         def _enum_cb(hwnd: Any, _lparam: int) -> int:
-            win_pid = ctypes.c_uint(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
-            if win_pid.value == pid and user32.IsWindowVisible(hwnd):
-                owner = user32.GetWindow(hwnd, 4)  # GW_OWNER
-                if not owner:
-                    found.append(int(hwnd))
-                    return 0
+            win_pid = ctypes.c_uint32(0)
+            tid = int(user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid)))
+            if win_pid.value != pid:
+                return 1
+            if self._ui_thread_id is not None and tid != self._ui_thread_id:
+                return 1
+            if not user32.IsWindowVisible(hwnd):
+                return 1
+            owner = user32.GetWindow(hwnd, self.GW_OWNER)
+            if owner:
+                return 1
+            ex_style = int(user32.GetWindowLongW(hwnd, self.GWL_EXSTYLE))
+            if ex_style & self.WS_EX_TOOLWINDOW:
+                return 1
+            buf = ctypes.create_unicode_buffer(256)
+            nchars = int(user32.GetWindowTextW(hwnd, buf, 256))
+            title = buf.value if nchars > 0 else ""
+            if "origin" in title.lower():
+                preferred.append(int(hwnd))
+            else:
+                fallback.append(int(hwnd))
             return 1
 
-        cb = enum_proc_type(_enum_cb)
+        cb = self._enum_proc_type(_enum_cb)
         user32.EnumWindows(cb, 0)
-        return found[0] if found else None
+        if preferred:
+            return preferred[0]
+        return fallback[0] if fallback else None
 
     def _check_modal_dialog(self) -> tuple[bool, str | None]:
         """Return ``(is_blocked, dialog_title)`` if Origin's main window is disabled by a modal."""
-        if self._user32 is None or self._main_hwnd is None:
+        if self._user32 is None:
             return False, None
-        enabled = bool(self._user32.IsWindowEnabled(ctypes.c_void_p(self._main_hwnd)))
+        if self._main_hwnd is None or not self._user32.IsWindow(ctypes.c_void_p(self._main_hwnd)):
+            self._main_hwnd = self._find_origin_main_window()
+        if self._main_hwnd is None:
+            return False, None
+        main_ptr = ctypes.c_void_p(self._main_hwnd)
+        enabled = bool(self._user32.IsWindowEnabled(main_ptr))
         if enabled:
             return False, None
-        popup = self._user32.GetWindow(ctypes.c_void_p(self._main_hwnd), self.GW_ENABLEDPOPUP)
+        popup = self._user32.GetWindow(main_ptr, self.GW_ENABLEDPOPUP)
         title: str | None = None
         if popup and int(popup) != self._main_hwnd:
             buf = ctypes.create_unicode_buffer(256)
-            nchars = self._user32.GetWindowTextW(popup, buf, 256)
+            nchars = int(self._user32.GetWindowTextW(popup, buf, 256))
             if nchars > 0:
                 title = buf.value
         return True, title or "Modal dialog active"
@@ -417,15 +551,29 @@ class Win32MessagePumpDispatcher(UiDispatcher):
             self._last_tick = now
             self._ui_blocked = blocked
             self._modal_dialog_title = dialog_title
-        if not drain or blocked or self._in_pump or self._stopped:
+            stopped = self._stopped
+        if not drain or blocked or self._in_pump or stopped:
             return
         self._in_pump = True
         try:
-            while not self._stopped:
+            while True:
+                with self._lock:
+                    if self._stopped:
+                        break
+                # Re-check modal dialog state before EVERY queued item.
+                blocked_now, dialog_now = self._check_modal_dialog()
+                with self._lock:
+                    self._ui_blocked = blocked_now
+                    self._modal_dialog_title = dialog_now
+                if blocked_now:
+                    break
                 try:
                     item = self._queue.get_nowait()
                 except queue.Empty:
                     break
+                if item.cancelled:
+                    item.done.set()
+                    continue
                 with self._lock:
                     self._ui_busy = True
                     self._ui_busy_since = time.monotonic()
@@ -440,47 +588,71 @@ class Win32MessagePumpDispatcher(UiDispatcher):
             self._in_pump = False
 
     def _teardown_on_ui_thread(self) -> None:
-        if self._user32 is not None and self._hwnd is not None:
-            hwnd_ptr = ctypes.c_void_p(self._hwnd)
-            if self._timer_id is not None:
-                self._user32.KillTimer(hwnd_ptr, self._timer_id)
-                self._timer_id = None
-            self._user32.DestroyWindow(hwnd_ptr)
+        with self._lock:
+            hwnd = self._hwnd
             self._hwnd = None
-        if self._user32 is not None and self._kernel32 is not None and self._class_name:
-            with contextlib.suppress(Exception):
-                self._user32.UnregisterClassW(
-                    self._class_name,
-                    self._kernel32.GetModuleHandleW(None),
-                )
+            class_name = self._class_name
             self._class_name = None
+            timer_id = self._timer_id
+            self._timer_id = None
+            hinstance = self._hinstance
+
+        if self._user32 is not None and hwnd is not None:
+            hwnd_ptr = ctypes.c_void_p(hwnd)
+            if timer_id is not None:
+                with contextlib.suppress(Exception):
+                    self._user32.KillTimer(hwnd_ptr, timer_id)
+            with contextlib.suppress(Exception):
+                self._user32.DestroyWindow(hwnd_ptr)
+        if self._user32 is not None and class_name:
+            with contextlib.suppress(Exception):
+                self._user32.UnregisterClassW(class_name, ctypes.c_void_p(hinstance))
         self._destroy_done.set()
 
     def stop(self) -> None:
-        self._stopped = True
-        if self._hwnd is not None and self._user32 is not None and self._kernel32 is not None:
-            curr_tid = int(self._kernel32.GetCurrentThreadId())
-            if curr_tid == self._ui_thread_id:
-                self._teardown_on_ui_thread()
-            else:
-                self._user32.PostMessageW(ctypes.c_void_p(self._hwnd), self.WM_APP_STOP, 0, 0)
-                self._destroy_done.wait(timeout=2.0)
+        with self._lock:
+            self._stopped = True
+            hwnd = self._hwnd
+
+        if hwnd is not None and self._user32 is not None and self._kernel32 is not None:
+            with contextlib.suppress(Exception):
+                curr_tid = int(self._kernel32.GetCurrentThreadId())
+                if curr_tid == self._ui_thread_id:
+                    self._teardown_on_ui_thread()
+                else:
+                    self._user32.PostMessageW(ctypes.c_void_p(hwnd), self.WM_APP_STOP, 0, 0)
+                    self._destroy_done.wait(timeout=2.0)
+
         while True:
             try:
                 item = self._queue.get_nowait()
             except queue.Empty:
                 break
+            item.cancel()
             item.error = RuntimeError("Origin bridge dispatcher stopped before task ran.")
             item.done.set()
 
     def submit(self, fn: Callable[[], T], *, timeout: float) -> T:
-        if self._stopped or self._hwnd is None:
+        with self._lock:
+            stopped = self._stopped
+            hwnd = self._hwnd
+        if stopped or hwnd is None:
             raise RuntimeError("Win32MessagePumpDispatcher is not running.")
+
+        # Same-thread fast path prevents UI-thread self-deadlock (e.g. during startup).
+        if self._kernel32 is not None:
+            curr_tid = int(self._kernel32.GetCurrentThreadId())
+            if curr_tid == self._ui_thread_id:
+                if self._in_pump:
+                    raise RuntimeError("Re-entrant submit() on Origin UI thread is not allowed.")
+                return fn()
+
         item: _WorkItem[T] = _WorkItem(fn)
         self._queue.put(item)
         if self._user32 is not None:
-            self._user32.PostMessageW(ctypes.c_void_p(self._hwnd), self.WM_APP_WORK, 0, 0)
+            self._user32.PostMessageW(ctypes.c_void_p(hwnd), self.WM_APP_WORK, 0, 0)
         if not item.done.wait(timeout=timeout):
+            item.cancel()
             raise TimeoutError(f"Origin UI-thread dispatch timed out after {timeout:.2f}s.")
         if item.error is not None:
             raise item.error

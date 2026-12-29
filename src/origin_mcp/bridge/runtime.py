@@ -19,7 +19,13 @@ class OriginRuntime(Protocol):
 
     def get_status(self) -> dict[str, Any]: ...
 
-    def run_labtalk(self, script: str, *, capture_log: bool = True) -> dict[str, Any]: ...
+    def run_labtalk(
+        self,
+        script: str,
+        *,
+        capture_log: bool = True,
+        read_only: bool = False,
+    ) -> dict[str, Any]: ...
 
     def eval_str(self, expr: str) -> str: ...
 
@@ -30,8 +36,10 @@ class EmbeddedOriginRuntime:
     """Adapter around Origin 2027's embedded ``originpro`` package.
 
     Captures ``type`` log output reliably via a temporary hidden Notes window
-    (``type.redirection = 2``), restoring ``type.redirection`` and ``type.notes$``
-    unconditionally in ``finally``.
+    (``type.redirection = 2``), hides it via ``notes_obj.show = False``, fails
+    explicitly if ``new_notes`` returns ``None``, restores ``type.redirection``
+    and ``type.notes$`` unconditionally in ``finally``, and preserves a clean
+    ``doc.modified == 0`` flag on ``read_only=True`` calls.
     """
 
     def __init__(self, op_module: Any | None = None) -> None:
@@ -74,11 +82,22 @@ class EmbeddedOriginRuntime:
             active_window = str(op.get_lt_str("%H") or "")
         except Exception:
             active_window = ""
-        try:
-            op.lt_exec('string __omcp_pwd$ = ""; pe_path path:=__omcp_pwd$;')
-            active_folder = str(op.get_lt_str("__omcp_pwd") or "")
-        except Exception:
-            active_folder = ""
+
+        # Prefer originpro.pe.active_path() / pe.cd() if available; else clean up temp LabTalk var.
+        pe_obj = getattr(op, "pe", None)
+        if pe_obj is not None and callable(getattr(pe_obj, "active_path", None)):
+            with contextlib.suppress(Exception):
+                active_folder = str(pe_obj.active_path() or "")
+        if not active_folder:
+            try:
+                op.lt_exec('string __omcp_pwd$ = ""; pe_path path:=__omcp_pwd$;')
+                active_folder = str(op.get_lt_str("__omcp_pwd") or "")
+            except Exception:
+                active_folder = ""
+            finally:
+                with contextlib.suppress(Exception):
+                    op.lt_exec("del -vs __omcp_pwd$;")
+
         try:
             visible = bool(op.get_show())
         except Exception:
@@ -99,7 +118,13 @@ class EmbeddedOriginRuntime:
         op = self._get_op()
         return float(op.lt_float(expr))
 
-    def run_labtalk(self, script: str, *, capture_log: bool = True) -> dict[str, Any]:
+    def run_labtalk(
+        self,
+        script: str,
+        *,
+        capture_log: bool = True,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
         op = self._get_op()
         start = time.monotonic()
 
@@ -119,45 +144,60 @@ class EmbeddedOriginRuntime:
         prev_window = ""
         old_redir = 1
         old_notes = ""
+        was_clean = False
         notes_obj: Any = None
         notes_name = f"OMCPlog{uuid.uuid4().hex[:8]}"
 
         try:
-            try:
+            with contextlib.suppress(Exception):
                 prev_window = str(op.get_lt_str("%H") or "")
-            except Exception:
-                prev_window = ""
-            try:
+            with contextlib.suppress(Exception):
                 old_redir = int(op.lt_int("type.redirection"))
-            except Exception:
-                old_redir = 1
-            try:
+            with contextlib.suppress(Exception):
                 old_notes = str(op.get_lt_str("type.notes$") or "")
-            except Exception:
-                old_notes = ""
+            if read_only:
+                with contextlib.suppress(Exception):
+                    was_clean = int(op.lt_int("doc.modified")) == 0
 
             notes_obj = op.new_notes(notes_name)
-            actual_notes_name = getattr(notes_obj, "name", notes_name) if notes_obj else notes_name
-            op.lt_exec(f"win -h 1 {actual_notes_name};")
+            if notes_obj is None:
+                raise RuntimeError(
+                    f"Origin op.new_notes({notes_name!r}) returned None; cannot capture log."
+                )
+
+            actual_notes_name = str(getattr(notes_obj, "name", notes_name) or notes_name)
+            # Hide using originpro's native `Notes.show = False` (NOT invalid `win -h 1 <name>`).
+            try:
+                notes_obj.show = False
+            except Exception:
+                with contextlib.suppress(Exception):
+                    op.lt_exec("win -h 1;")
+
             if prev_window:
                 safe_prev = prev_window.replace('"', '""')
-                op.lt_exec(f'win -a "{safe_prev}";')
+                op.lt_exec(
+                    f'string __omcp_prev$ = "{safe_prev}"; '
+                    "win -a %(__omcp_prev$); "
+                    "del -vs __omcp_prev$;"
+                )
 
             op.lt_exec(f'type.notes$ = "{actual_notes_name}"; type.redirection = 2;')
             ok = bool(op.lt_exec(script))
-            captured = str(getattr(notes_obj, "text", "") or "") if notes_obj is not None else ""
+            captured = str(getattr(notes_obj, "text", "") or "")
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 safe_old_notes = old_notes.replace('"', '""')
                 op.lt_exec(f'type.redirection = {old_redir}; type.notes$ = "{safe_old_notes}";')
-            except Exception:
-                pass
             if notes_obj is not None:
                 try:
                     notes_obj.destroy()
                 except Exception:
                     with contextlib.suppress(Exception):
                         op.lt_exec(f"win -cn {getattr(notes_obj, 'name', notes_name)};")
+            if read_only and was_clean:
+                # Clear dirty flag caused solely by creating/destroying the temporary Notes window.
+                with contextlib.suppress(Exception):
+                    op.lt_exec("doc -s;")
 
         elapsed_ms = (time.monotonic() - start) * 1000.0
         active_window = ""

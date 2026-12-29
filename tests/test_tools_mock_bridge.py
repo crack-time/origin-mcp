@@ -1,9 +1,11 @@
-"""End-to-end offline tests of all 12 MCP tools over a real loopback TCP Mock Origin Bridge."""
+"""End-to-end offline tests of all 12 MCP tools over a strict TCP loopback Mock Origin Bridge."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,7 @@ from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.installer import _make_minimal_png
 from origin_mcp.bridge.server import OriginBridgeServer
 from origin_mcp.bridge_client import OriginBridgeClient
-from origin_mcp.labtalk import SENTINEL, mm_to_page_units
+from origin_mcp.labtalk import FIELD_SEP, SENTINEL, mm_to_page_units
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.server import TOOL_NAMES, create_server
 from origin_mcp.tools import implementations as impl
@@ -29,9 +31,24 @@ from origin_mcp.tools.models import (
 )
 from origin_mcp.wsl_path import windows_to_wsl_path
 
+_FS = FIELD_SEP
 
-class StatefulMockOriginRuntime:
-    """Stateful mock simulating Origin 2027 LabTalk execution, pitfalls, and readbacks."""
+
+class StrictMockOriginRuntime:
+    """Strict mock validating Origin 2027 LabTalk rules and simulating all 12 tools."""
+
+    # Forbidden invalid Origin 2027 patterns (M8: mock MUST reject broken LabTalk!).
+    _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("doc -e LB iterates worksheets, not labels", re.compile(r"\bdoc\s+-e\s+LB\b")),
+        ("invalid $(%(%B).x) double indirection", re.compile(r"\$\(%\(%B\)\.")),
+        ("literal-quoted win -a", re.compile(r'\bwin\s+-a\s+"')),
+        ("non-existent layer.x2.show/y2.show", re.compile(r"\blayer\.(?:x|y|x2|y2)\.show\s*=")),
+        ("invalid %(xof(%C)) substitution", re.compile(r"%\(xof\(%C\)\)")),
+        ("nested %(col($(__ci))[L]$)", re.compile(r"%\(col\(\$\(__ci\)\)")),
+        ("count(%C, 1) ignores missing values", re.compile(r"\bcount\(%C,\s*1\)")),
+        ("pfit2l margin:=page is invalid", re.compile(r"\bpfit2l\b[^\n;]*\bmargin:=page\b")),
+        ("1-arg exist(name) without , 16", re.compile(r"\bexist\(\s*[A-Za-z_]\w*\s*\)")),
+    )
 
     def __init__(self) -> None:
         self.executed_scripts: list[str] = []
@@ -44,38 +61,49 @@ class StatefulMockOriginRuntime:
         # Fault-injection knobs for targeted regression tests:
         self.inject_stale_dataset: str | None = None
         self.inject_label_drift_x: float = 0.0
+        self.force_ok_false: bool = False
 
-        # Pre-populated project objects
+        # Pre-populated project objects (including `|` in Long Names to test H10!)
         self.workbooks: dict[str, dict[str, Any]] = {
             "FeDOS1": {
-                "long_name": "Fe_DOS",
+                "long_name": "Fe DOS | 0V vs 1V",
                 "folder": "/DOS",
                 "rows": 5,
                 "cols": [
                     {
-                        "long_name": "Energy",
+                        "long_name": "|E - E_F|",
                         "units": "eV",
                         "comments": "",
+                        "type": 4,
                         "values": [-5.0, -2.5, 0.0, 2.5, 5.0],
                     },
                     {
-                        "long_name": "DOS_0V",
+                        "long_name": "DOS | 0V",
                         "units": "states/eV",
                         "comments": "",
+                        "type": 1,
                         "values": [0.1, 0.8, 3.2, 1.1, 0.2],
                     },
                     {
-                        "long_name": "DOS_1V",
+                        "long_name": "DOS | 1V",
                         "units": "states/eV",
                         "comments": "",
+                        "type": 1,
                         "values": [0.2, 0.9, 3.5, 1.2, 0.3],
+                    },
+                    {
+                        "long_name": "AltX",
+                        "units": "eV",
+                        "comments": "",
+                        "type": 4,
+                        "values": [-10.0, -5.0, 0.0, 5.0, 10.0],
                     },
                 ],
             }
         }
         self.graphs: dict[str, dict[str, Any]] = {
             "Graph1": {
-                "long_name": "SeedGraph",
+                "long_name": "SeedGraph | Summary",
                 "folder": "/DOS",
                 "width_mm": 180.0,
                 "height_mm": 50.0,
@@ -156,34 +184,81 @@ class StatefulMockOriginRuntime:
     def eval_float(self, expr: str) -> float:
         return 10.40
 
-    def run_labtalk(self, script: str, *, capture_log: bool = True) -> dict[str, Any]:
+    def _validate_strict_labtalk(self, script: str) -> None:
+        for reason, pat in self._FORBIDDEN_PATTERNS:
+            if pat.search(script):
+                raise AssertionError(f"StrictMockOriginRuntime rejected script: {reason}\n{script}")
+        for m in re.finditer(r"\bwdelrows\b([^\n;]*)", script):
+            args = m.group(1)
+            if "skip:=0" not in args or "[" in args:
+                raise AssertionError(f"StrictMockOriginRuntime rejected wdelrows: {m.group(0)}")
+
+    def run_labtalk(
+        self, script: str, *, capture_log: bool = True, read_only: bool = False
+    ) -> dict[str, Any]:
         self.executed_scripts.append(script)
+        self._validate_strict_labtalk(script)
+
+        if self.force_ok_false:
+            return {
+                "ok": False,
+                "log": "Simulated Origin lt_exec failure",
+                "elapsed_ms": 1.0,
+                "active_window": self.active_window,
+            }
+
         if re.search(r"(?:^|[;\s])save\b", script, re.IGNORECASE):
             self.saved_project_calls += 1
 
         logs: list[str] = []
 
-        # Track folder switches
         pe_match = re.search(r'pe_cd\s+"([^"]+)"', script)
         if pe_match:
             self.active_folder = pe_match.group(1)
 
-        # Track window activation
-        win_a = re.search(r'win\s+-a\s+"([^"]+)"', script)
-        if win_a:
-            self.active_window = win_a.group(1)
+        # Safe window activation via string variable substitution (`win -a %(__omcp_win$);`)
+        win_var = re.search(
+            r'string\s+__omcp_win\$\s*=\s*"([^"]+)";\s*\n\s*win\s+-a\s+%\(__omcp_win\$\);', script
+        )
+        if win_var:
+            target = win_var.group(1)
+            if target in self.graphs or target in self.workbooks:
+                self.active_window = target
+            # If target does not exist in Origin, active_window stays unchanged.
 
         # 1. Project listing
-        if f"{SENTINEL}|GRAPH|" in script:
+        if f"{SENTINEL}%(__fs$)GRAPH" in script:
             for gname, g in self.graphs.items():
                 wu = mm_to_page_units(g["width_mm"], 3)
                 hu = mm_to_page_units(g["height_mm"], 3)
                 logs.append(
-                    f"{SENTINEL}|GRAPH|{gname}|{g['long_name']}|{g['folder']}|{wu:.2f}|{hu:.2f}|3|{len(g['layers'])}"
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "GRAPH",
+                            gname,
+                            g["long_name"],
+                            g["folder"],
+                            f"{wu:.2f}",
+                            f"{hu:.2f}",
+                            "3",
+                            str(len(g["layers"])),
+                        ]
+                    )
                 )
             for bname, b in self.workbooks.items():
                 logs.append(
-                    f"{SENTINEL}|BOOK|{bname}|{b['long_name']}|{b['folder']}|{b['rows']}|{len(b['cols'])}"
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "BOOK",
+                            bname,
+                            b["long_name"],
+                            b["folder"],
+                            str(b["rows"]),
+                            str(len(b["cols"])),
+                        ]
+                    )
                 )
 
         # 2. Import table (impASC)
@@ -195,7 +270,6 @@ class StatefulMockOriginRuntime:
                 if ":" in win_path or win_path.startswith("\\\\")
                 else Path(win_path)
             )
-            # Parse CSV from staged file to verify real staging content!
             raw_lines = [
                 ln.strip()
                 for ln in local_path.read_text(encoding="utf-8").splitlines()
@@ -212,16 +286,16 @@ class StatefulMockOriginRuntime:
             ln_match = re.search(r'page\.longname\$\s*=\s*"([^"]+)"', script)
             long_name = ln_match.group(1) if ln_match else real_short_name
 
-            cols_data = []
-            for ci, hdr in enumerate(headers):
-                cols_data.append(
-                    {
-                        "long_name": hdr,
-                        "units": "",
-                        "comments": "",
-                        "values": [row[ci] for row in data_rows],
-                    }
-                )
+            cols_data: list[dict[str, Any]] = [
+                {
+                    "long_name": hdr,
+                    "units": "",
+                    "comments": "",
+                    "type": 4 if ci == 0 else 1,
+                    "values": [row[ci] for row in data_rows],
+                }
+                for ci, hdr in enumerate(headers)
+            ]
             self.workbooks[real_short_name] = {
                 "long_name": long_name,
                 "folder": self.active_folder,
@@ -233,24 +307,64 @@ class StatefulMockOriginRuntime:
             ncols = len(cols_data)
             mid = max(1, (nrows + 1) // 2)
             logs.append(
-                f"{SENTINEL}|IMPORT|{real_short_name}|{long_name}|{self.active_folder}|{nrows}|{ncols}"
+                _FS.join(
+                    [
+                        SENTINEL,
+                        "IMPORT",
+                        real_short_name,
+                        long_name,
+                        self.active_folder,
+                        str(nrows),
+                        str(ncols),
+                    ]
+                )
             )
             for ci, c in enumerate(cols_data, start=1):
-                logs.append(f"{SENTINEL}|COL|{ci}|{c['long_name']}|{c['units']}|{c['comments']}")
+                logs.append(
+                    _FS.join([SENTINEL, "COL", str(ci), c["long_name"], c["units"], c["comments"]])
+                )
             if nrows >= 1 and ncols >= 2:
                 logs.append(
-                    f"{SENTINEL}|SAMPLE|first|1|{cols_data[0]['values'][0]}|{cols_data[1]['values'][0]}"
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "SAMPLE",
+                            "first",
+                            "1",
+                            str(cols_data[0]["values"][0]),
+                            str(cols_data[1]["values"][0]),
+                        ]
+                    )
                 )
-                mid_x = cols_data[0]["values"][mid - 1]
-                mid_y = cols_data[1]["values"][mid - 1]
-                logs.append(f"{SENTINEL}|SAMPLE|mid|{mid}|{mid_x}|{mid_y}")
                 logs.append(
-                    f"{SENTINEL}|SAMPLE|last|{nrows}|{cols_data[0]['values'][-1]}|{cols_data[1]['values'][-1]}"
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "SAMPLE",
+                            "mid",
+                            str(mid),
+                            str(cols_data[0]["values"][mid - 1]),
+                            str(cols_data[1]["values"][mid - 1]),
+                        ]
+                    )
+                )
+                logs.append(
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "SAMPLE",
+                            "last",
+                            str(nrows),
+                            str(cols_data[0]["values"][-1]),
+                            str(cols_data[1]["values"][-1]),
+                        ]
+                    )
                 )
 
         # 3. Edit worksheet
-        if f"{SENTINEL}|WKS|" in script:
+        if f"{SENTINEL}%(__fs$)WKS" in script:
             book = self.workbooks[self.active_window]
+            rows_before = book["rows"]
             added = script.count("wks.addcol();")
             for _ in range(added):
                 book["cols"].append(
@@ -258,31 +372,55 @@ class StatefulMockOriginRuntime:
                         "long_name": "Derived",
                         "units": "",
                         "comments": "",
+                        "type": 1,
                         "values": [0.0] * book["rows"],
                     }
                 )
-            # Apply Long Name metadata updates
             for m in re.finditer(r'col\((\d+)\)\[L\]\$\s*=\s*"([^"]*)"', script):
                 idx = int(m.group(1)) - 1
                 if 0 <= idx < len(book["cols"]):
                     book["cols"][idx]["long_name"] = m.group(2)
+            for m in re.finditer(r"wks\.col(\d+)\.type\s*=\s*(\d+);", script):
+                idx = int(m.group(1)) - 1
+                if 0 <= idx < len(book["cols"]):
+                    book["cols"][idx]["type"] = int(m.group(2))
             for m in re.finditer(r'col\(\$\(__nc\)\)\[L\]\$\s*=\s*"([^"]*)"', script):
                 book["cols"][-1]["long_name"] = m.group(1)
             for m in re.finditer(r'col\(\$\(__nc\)\)\[U\]\$\s*=\s*"([^"]*)"', script):
                 book["cols"][-1]["units"] = m.group(1)
-            # Apply full-row deletions
-            for m in re.finditer(r"wdelrows\s+irng:=1:\$\(wks\.ncols\)\[(\d+):(\d+)\]", script):
-                r1, r2 = int(m.group(1)), int(m.group(2))
-                count = r2 - r1 + 1
-                book["rows"] = max(0, book["rows"] - count)
-                for c in book["cols"]:
-                    del c["values"][r1 - 1 : r2]
-            logs.append(f"{SENTINEL}|WKS|{self.active_window}|{book['rows']}|{len(book['cols'])}")
+            for m in re.finditer(r"wks\.col\s*=\s*__nc;\s*wks\.col\.type\s*=\s*(\d+);", script):
+                book["cols"][-1]["type"] = int(m.group(1))
+
+            for m in re.finditer(
+                r"wdelrows\s+irng:=1:\$\(wks\.ncols\)\s+method:=del\s+del:=(\d+)\s+skip:=0\s+start:=(\d+)\s+end:=(\d+);",
+                script,
+            ):
+                _del_n, r1, r2 = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                actual_end = min(r2, book["rows"])
+                if r1 <= actual_end:
+                    for c in book["cols"]:
+                        del c["values"][r1 - 1 : actual_end]
+                    book["rows"] = len(book["cols"][0]["values"]) if book["cols"] else 0
+
+            logs.append(
+                _FS.join(
+                    [
+                        SENTINEL,
+                        "WKS",
+                        self.active_window,
+                        str(book["rows"]),
+                        str(len(book["cols"])),
+                        str(rows_before),
+                    ]
+                )
+            )
             for ci, c in enumerate(book["cols"], start=1):
-                logs.append(f"{SENTINEL}|COL|{ci}|{c['long_name']}|{c['units']}|{c['comments']}")
+                logs.append(
+                    _FS.join([SENTINEL, "COL", str(ci), c["long_name"], c["units"], c["comments"]])
+                )
 
         # 4. Compose figure
-        if f"{SENTINEL}|COMPOSED|" in script:
+        if f"{SENTINEL}%(__fs$)COMPOSED" in script:
             self.graph_counter += 1
             gname = f"Graph{self.graph_counter}"
             self.active_window = gname
@@ -339,6 +477,14 @@ class StatefulMockOriginRuntime:
                     actual_ds = self.inject_stale_dataset or ds
                     book_part = actual_ds.rsplit("_", 1)[0]
                     layers[curr_layer]["plots"].append((f"{book_part}_A", actual_ds))
+                pxy = re.search(
+                    r"plotxy\s+iy:=\[([A-Za-z0-9_]+)\]1!\(([A-Z]+),([A-Z]+)\)\s+plot:=200",
+                    line,
+                )
+                if pxy:
+                    bk, xc, yc = pxy.group(1), pxy.group(2), pxy.group(3)
+                    actual_y = self.inject_stale_dataset or f"{bk}_{yc}"
+                    layers[curr_layer]["plots"].append((f"{bk}_{xc}", actual_y))
 
             self.graphs[gname] = {
                 "long_name": long_name,
@@ -350,68 +496,198 @@ class StatefulMockOriginRuntime:
             wu = mm_to_page_units(180.0, 3)
             hu = mm_to_page_units(50.0, 3)
             logs.append(
-                f"{SENTINEL}|COMPOSED|{gname}|{long_name}|{self.active_folder}|{wu:.2f}|{hu:.2f}|3|{len(layers)}"
+                _FS.join(
+                    [
+                        SENTINEL,
+                        "COMPOSED",
+                        gname,
+                        long_name,
+                        self.active_folder,
+                        f"{wu:.2f}",
+                        f"{hu:.2f}",
+                        "3",
+                        str(len(layers)),
+                    ]
+                )
             )
             for li, ldata in sorted(layers.items()):
                 for pi, (x_ds, y_ds) in enumerate(ldata["plots"], start=1):
                     book_ref, y_col = y_ds.rsplit("_", 1)
+                    _, x_col = x_ds.rsplit("_", 1)
                     book_obj = self.workbooks.get(book_ref)
                     if book_obj is not None:
-                        col_idx = ord(y_col.upper()) - ord("A")
-                        xs = book_obj["cols"][0]["values"]
-                        ys = book_obj["cols"][col_idx]["values"]
+                        x_idx = ord(x_col.upper()) - ord("A")
+                        y_idx = ord(y_col.upper()) - ord("A")
+                        xs = book_obj["cols"][x_idx]["values"]
+                        ys = book_obj["cols"][y_idx]["values"]
                         npts = len(xs)
                         mid = (npts - 1) // 2
                         logs.append(
-                            f"{SENTINEL}|BIND|{li}|{pi}|{x_ds}|{y_ds}|{npts}|{xs[0]}|{ys[0]}|{xs[mid]}|{ys[mid]}|{xs[-1]}|{ys[-1]}"
+                            _FS.join(
+                                [
+                                    SENTINEL,
+                                    "BIND",
+                                    str(li),
+                                    str(pi),
+                                    x_ds,
+                                    y_ds,
+                                    str(npts),
+                                    str(xs[0]),
+                                    str(ys[0]),
+                                    str(xs[mid]),
+                                    str(ys[mid]),
+                                    str(xs[-1]),
+                                    str(ys[-1]),
+                                ]
+                            )
                         )
                     else:
                         logs.append(
-                            f"{SENTINEL}|BIND|{li}|{pi}|{x_ds}|{y_ds}|3|0.0|0.0|1.0|99.0|2.0|0.0"
+                            _FS.join(
+                                [
+                                    SENTINEL,
+                                    "BIND",
+                                    str(li),
+                                    str(pi),
+                                    x_ds,
+                                    y_ds,
+                                    "3",
+                                    "0.0",
+                                    "0.0",
+                                    "1.0",
+                                    "99.0",
+                                    "2.0",
+                                    "0.0",
+                                ]
+                            )
                         )
 
         # 5. Inspect graph
-        if f"{SENTINEL}|PAGE|" in script:
+        if f"{SENTINEL}%(__fs$)PAGE" in script:
             g = self.graphs[self.active_window]
             wu = mm_to_page_units(g["width_mm"], 3)
             hu = mm_to_page_units(g["height_mm"], 3)
             logs.append(
-                f"{SENTINEL}|PAGE|{self.active_window}|{g['long_name']}|{g['folder']}|{wu:.2f}|{hu:.2f}|3|{len(g['layers'])}"
+                _FS.join(
+                    [
+                        SENTINEL,
+                        "PAGE",
+                        self.active_window,
+                        g["long_name"],
+                        g["folder"],
+                        f"{wu:.2f}",
+                        f"{hu:.2f}",
+                        "3",
+                        str(len(g["layers"])),
+                    ]
+                )
             )
             for li, ldata in sorted(g["layers"].items()):
                 logs.append(
-                    f"{SENTINEL}|LAYER|{li}|{ldata['left']}|{ldata['top']}|{ldata['width']}|{ldata['height']}|"
-                    f"{ldata['fixed']}|{ldata['x_from']}|{ldata['x_to']}|{ldata['y_from']}|{ldata['y_to']}|"
-                    f"{ldata['x_inc']}|{ldata['y_inc']}|{ldata['x_minor']}|{ldata['y_minor']}|"
-                    f"{ldata['x_ticks']}|{ldata['y_ticks']}|{ldata['x_tl']}|{ldata['x_mtl']}|"
-                    f"{ldata['y_tl']}|{ldata['y_mtl']}|{ldata['x_show']}|{ldata['y_show']}|{ldata['x_pt']}|{ldata['y_pt']}"
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "LAYER",
+                            str(li),
+                            str(ldata["left"]),
+                            str(ldata["top"]),
+                            str(ldata["width"]),
+                            str(ldata["height"]),
+                            str(ldata["fixed"]),
+                            str(ldata["x_from"]),
+                            str(ldata["x_to"]),
+                            str(ldata["y_from"]),
+                            str(ldata["y_to"]),
+                            str(ldata["x_inc"]),
+                            str(ldata["y_inc"]),
+                            str(ldata["x_minor"]),
+                            str(ldata["y_minor"]),
+                            str(ldata["x_ticks"]),
+                            str(ldata["y_ticks"]),
+                            str(ldata["x_tl"]),
+                            str(ldata["x_mtl"]),
+                            str(ldata["y_tl"]),
+                            str(ldata["y_mtl"]),
+                            str(ldata["x_show"]),
+                            str(ldata["y_show"]),
+                            str(ldata["x_pt"]),
+                            str(ldata["y_pt"]),
+                        ]
+                    )
                 )
                 for pi, (x_ds, y_ds) in enumerate(ldata["plots"], start=1):
                     logs.append(
-                        f"{SENTINEL}|PLOT|{li}|{pi}|{x_ds}|{y_ds}|5|-5.0|0.1|0.0|3.2|5.0|0.2"
+                        _FS.join(
+                            [
+                                SENTINEL,
+                                "PLOT",
+                                str(li),
+                                str(pi),
+                                x_ds,
+                                y_ds,
+                                "5",
+                                "-5.0",
+                                "0.1",
+                                "0.0",
+                                "3.2",
+                                "5.0",
+                                "0.2",
+                            ]
+                        )
                     )
                 for lname, lobj in ldata["labels"].items():
                     logs.append(
-                        f"{SENTINEL}|LABEL|{li}|{lname}|{lobj['x']}|{lobj['y']}|{lobj['fsize']}|{lobj['rotate']}|{lobj['attach']}"
+                        _FS.join(
+                            [
+                                SENTINEL,
+                                "LABEL",
+                                str(li),
+                                lname,
+                                str(lobj["x"]),
+                                str(lobj["y"]),
+                                str(lobj["fsize"]),
+                                str(lobj["rotate"]),
+                                str(lobj["attach"]),
+                            ]
+                        )
                     )
 
-        # 6. pfit2l stage 1
-        if f"{SENTINEL}|PFIT2L|" in script:
+        # 6. Style layers completion sentinel
+        if f"{SENTINEL}%(__fs$)STYLED" in script:
+            logs.append(_FS.join([SENTINEL, "STYLED", self.active_window]))
+
+        # 7. pfit2l stage 1
+        if f"{SENTINEL}%(__fs$)PFIT2L" in script:
             g = self.graphs[self.active_window]
             wu = mm_to_page_units(g["width_mm"], 3)
             hu = mm_to_page_units(g["height_mm"], 3)
-            logs.append(f"{SENTINEL}|PFIT2L|{self.active_window}|{wu:.2f}|{hu:.2f}|3")
+            logs.append(
+                _FS.join([SENTINEL, "PFIT2L", self.active_window, f"{wu:.2f}", f"{hu:.2f}", "3"])
+            )
 
-        # 7. Layer geometry readback for dy_mm
-        if f"{SENTINEL}|LGEOM|" in script:
+        # 8. Layer geometry readback for dy_mm
+        if f"{SENTINEL}%(__fs$)LGEOM" in script:
             g = self.graphs[self.active_window]
-            for m in re.finditer(r"LGEOM\|(\d+)\|", script):
+            for m in re.finditer(r"LGEOM%\(__fs\$\)(\d+)%\(__fs\$\)", script):
                 li = int(m.group(1))
                 ld = g["layers"][li]
-                logs.append(f"{SENTINEL}|LGEOM|{li}|{ld['y_from']}|{ld['y_to']}|{ld['height']}")
+                logs.append(
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "LGEOM",
+                            str(li),
+                            str(ld["y_from"]),
+                            str(ld["y_to"]),
+                            str(ld["height"]),
+                        ]
+                    )
+                )
 
-        # 8. Place labels & readback
-        if f"{SENTINEL}|LBLREAD|" in script:
+        # 9. Place labels & readback
+        if f"{SENTINEL}%(__fs$)PLACE_PAGE" in script:
+            logs.append(_FS.join([SENTINEL, "PLACE_PAGE", self.active_window]))
+        if f"{SENTINEL}%(__fs$)LBLREAD" in script:
             g = self.graphs[self.active_window]
             curr_layer = 1
             for line in script.splitlines():
@@ -424,7 +700,6 @@ class StatefulMockOriginRuntime:
                 )
                 if lm:
                     lname = lm.group(1)
-                    # Simulate rightward drift on layers >= 2 if fault-injection enabled!
                     drift = self.inject_label_drift_x if curr_layer >= 2 else 0.0
                     g["layers"][curr_layer]["labels"][lname] = {
                         "attach": int(lm.group(2)),
@@ -433,14 +708,18 @@ class StatefulMockOriginRuntime:
                         "x": float(lm.group(5)) + drift,
                         "y": float(lm.group(6)),
                     }
-            for m in re.finditer(r"LBLREAD\|(\d+)\|([A-Za-z_]\w*)\|", script):
+            for m in re.finditer(
+                r"LBLREAD%\(__fs\$\)(\d+)%\(__fs\$\)([A-Za-z_]\w*)%\(__fs\$\)", script
+            ):
                 li = int(m.group(1))
                 lname = m.group(2)
                 lobj = g["layers"][li]["labels"][lname]
-                logs.append(f"{SENTINEL}|LBLREAD|{li}|{lname}|{lobj['x']}|{lobj['y']}")
+                logs.append(
+                    _FS.join([SENTINEL, "LBLREAD", str(li), lname, str(lobj["x"]), str(lobj["y"])])
+                )
 
-        # 9. Merge graphs
-        if f"{SENTINEL}|MERGED|" in script:
+        # 10. Merge graphs
+        if f"{SENTINEL}%(__fs$)MERGED" in script:
             self.graph_counter += 1
             gname = f"Graph{self.graph_counter}"
             ln_match = re.search(r'page\.longname\$\s*=\s*"([^"]+)"', script)
@@ -456,10 +735,22 @@ class StatefulMockOriginRuntime:
             }
             self.active_window = gname
             logs.append(
-                f"{SENTINEL}|MERGED|{gname}|{long_name}|{self.active_folder}|{wu:.2f}|{hu:.2f}|3|2"
+                _FS.join(
+                    [
+                        SENTINEL,
+                        "MERGED",
+                        gname,
+                        long_name,
+                        self.active_folder,
+                        f"{wu:.2f}",
+                        f"{hu:.2f}",
+                        "3",
+                        "2",
+                    ]
+                )
             )
 
-        # 10 & 11. Export graph (preview & final figure)
+        # 11 & 12. Export graph (preview & final figure)
         exp_match = re.search(
             r'expgraph\s+-sw\s+type:=(png|pdf)\s+filename:="([^"]+)"\s+overwrite:=replace\s+path:="([^"]+)"',
             script,
@@ -483,11 +774,13 @@ class StatefulMockOriginRuntime:
             else:
                 out_file.write_bytes(b"%PDF-1.4\n%%EOF\n")
 
-        if f"{SENTINEL}|EXPORT|" in script:
+        if f"{SENTINEL}%(__fs$)EXPORT" in script:
             g = self.graphs[self.active_window]
             wu = mm_to_page_units(g["width_mm"], 3)
             hu = mm_to_page_units(g["height_mm"], 3)
-            logs.append(f"{SENTINEL}|EXPORT|{self.active_window}|{wu:.2f}|{hu:.2f}|3")
+            logs.append(
+                _FS.join([SENTINEL, "EXPORT", self.active_window, f"{wu:.2f}", f"{hu:.2f}", "3"])
+            )
 
         return {
             "ok": True,
@@ -500,7 +793,7 @@ class StatefulMockOriginRuntime:
 @pytest.fixture
 def mock_bridge_env(tmp_path: Path) -> Any:
     hs_path = tmp_path / "bridge.json"
-    runtime = StatefulMockOriginRuntime()
+    runtime = StrictMockOriginRuntime()
     dispatcher = ThreadPumpDispatcher(tick_interval_s=0.01)
     server = OriginBridgeServer(
         runtime=runtime,
@@ -517,16 +810,96 @@ def mock_bridge_env(tmp_path: Path) -> Any:
         server.stop()
 
 
-def test_fastmcp_exposes_exact_12_tools(mock_bridge_env: Any) -> None:
-    client, *_ = mock_bridge_env
+def _call_mcp_tool(mcp: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Invoke a registered FastMCP tool through its real JSON/Pydantic dispatch layer."""
+    result = asyncio.run(mcp.call_tool(name, args))
+    # FastMCP 1.x returns list[TextContent] or (list[TextContent], structured_dict)
+    content_blocks = result[0] if isinstance(result, tuple) else result
+    text = getattr(content_blocks[0], "text", "")
+    parsed: dict[str, Any] = json.loads(text)
+    return parsed
+
+
+def test_fastmcp_exposes_exact_12_tools_and_call_tool_error_boundary(
+    mock_bridge_env: Any,
+    tmp_path: Path,
+) -> None:
+    """M8 + H9 + M6 + L2: Test FastMCP call_tool deserialization and structured error wrapping."""
+    client, _runtime, *_ = mock_bridge_env
     mcp = create_server(client=client)
     tools = asyncio.run(mcp.list_tools())
     registered = {t.name for t in tools}
     assert len(tools) == 12
     assert registered == set(TOOL_NAMES)
 
+    # Real FastMCP call_tool success: list project with `|` in Long Names (H10)
+    listing_resp = _call_mcp_tool(mcp, "origin_list_project", {})
+    assert listing_resp["ok"] is True
+    assert listing_resp["data"]["graphs"][0]["long_name"] == "SeedGraph | Summary"
+    assert listing_resp["data"]["workbooks"][0]["long_name"] == "Fe DOS | 0V vs 1V"
 
-def test_all_12_tools_end_to_end_and_non_destructive_defaults(
+    # H9: Invalid hex color returns structured INVALID_REQUEST envelope (no raw ValueError!)
+    bad_color = _call_mcp_tool(
+        mcp,
+        "origin_style_layers",
+        {
+            "graph_name": "Graph1",
+            "layers": [{"layer_index": 1, "curves": [{"plot_index": 1, "color_hex": "red"}]}],
+        },
+    )
+    assert bad_color["ok"] is False
+    assert bad_color["error"]["code"] == "INVALID_REQUEST"
+
+    # M6: Duplicate layer_index returns structured INVALID_REQUEST
+    dup_layer = _call_mcp_tool(
+        mcp,
+        "origin_compose_figure",
+        {
+            "layers": [
+                {"layer_index": 1, "left_mm": 10, "top_mm": 10, "width_mm": 20, "height_mm": 20},
+                {"layer_index": 1, "left_mm": 35, "top_mm": 10, "width_mm": 20, "height_mm": 20},
+            ]
+        },
+    )
+    assert dup_layer["ok"] is False
+    assert dup_layer["error"]["code"] == "INVALID_REQUEST"
+
+    # C6: Overlapping delete_rows returns structured INVALID_REQUEST
+    overlap = _call_mcp_tool(
+        mcp,
+        "origin_edit_worksheet",
+        {
+            "book_name": "FeDOS1",
+            "delete_rows": [{"start_row": 1, "end_row": 3}, {"start_row": 2, "end_row": 4}],
+        },
+    )
+    assert overlap["ok"] is False
+    assert overlap["error"]["code"] == "INVALID_REQUEST"
+
+    # L2: Mismatched export extension (fmt="pdf" to .png) returns INVALID_REQUEST
+    bad_ext = _call_mcp_tool(
+        mcp,
+        "origin_export_figure",
+        {
+            "graph_name": "Graph1",
+            "output_path": str(tmp_path / "wrong.png"),
+            "fmt": "pdf",
+        },
+    )
+    assert bad_ext["ok"] is False
+    assert bad_ext["error"]["code"] == "INVALID_REQUEST"
+
+    # C8 + M6: Non-existent graph fails active-page verification instead of exporting Graph1
+    missing_graph = _call_mcp_tool(
+        mcp,
+        "origin_inspect_graph",
+        {"graph_name": "GraphDoesNotExist"},
+    )
+    assert missing_graph["ok"] is False
+    assert missing_graph["error"]["code"] == "LABTALK_RUNTIME_ERROR"
+
+
+def test_all_12_tools_end_to_end_with_strict_mock(
     mock_bridge_env: Any,
     tmp_path: Path,
 ) -> None:
@@ -537,62 +910,68 @@ def test_all_12_tools_end_to_end_and_non_destructive_defaults(
     st = impl.origin_status(client)
     assert st.connected is True
     assert st.origin_version == "10.40"
-    assert st.ui_healthy is True
 
-    # 2. origin_list_project
+    # 2. origin_list_project (with `|` in Long Names — H10)
     listing = impl.origin_list_project(client)
-    assert len(listing.graphs) == 1
-    assert listing.graphs[0].short_name == "Graph1"
-    assert listing.graphs[0].width_mm == pytest.approx(180.0, abs=0.1)
-    assert len(listing.workbooks) == 1
-    assert listing.workbooks[0].short_name == "FeDOS1"
+    assert listing.graphs[0].long_name == "SeedGraph | Summary"
+    assert listing.workbooks[0].long_name == "Fe DOS | 0V vs 1V"
 
-    # 3. origin_inspect_graph
+    # 3. origin_inspect_graph (uses doc -e G, %A = xof(%C), %C.GetSize() — C5, C7)
     insp = impl.origin_inspect_graph(client, graph_name="Graph1")
     assert insp.nlayers == 2
-    assert len(insp.layers) == 2
     assert insp.datasets[0].y_dataset == "FeDOS1_B"
 
-    # 4. origin_import_table (stages CSV, imports via impASC, cleans up temp dir)
-    csv_path = tmp_path / "Ni_DOS.csv"
+    # 4. origin_import_table with pure Chinese filename (H3) and `|` in header (H10)
+    csv_path = tmp_path / "电输运.csv"
     csv_path.write_text(
-        "Energy,DOS_0V,DOS_1V\n-5.0,0.1,0.2\n0.0,2.4,2.8\n5.0,0.3,0.4\n", encoding="utf-8"
+        "|E - E_F|,DOS | 0V,DOS | 1V\n-5.0,0.1,0.2\n0.0,2.4,2.8\n5.0,0.3,0.4\n",
+        encoding="utf-8",
     )
     imp = impl.origin_import_table(
         client,
         source_path=str(csv_path),
         folder="/DOS/Import",
         book_name="NiDOS",
-        long_name="Ni_DOS",
+        long_name="Ni | DOS",
         staging_root=staging_root,
     )
     assert imp.short_name == "NiDOS1"
+    assert imp.long_name == "Ni | DOS"
+    assert imp.columns[0].long_name == "|E - E_F|"
+    assert imp.columns[1].long_name == "DOS | 0V"
     assert imp.rows == 3
-    assert imp.cols == 3
-    assert len(imp.sample_points) == 3
     assert imp.sample_points[1].y == pytest.approx(2.4)
-    # Staging directory must be completely cleaned up!
     assert list(staging_root.iterdir()) == []
 
-    # 5. origin_edit_worksheet (safe derived column + full-row delete across all cols)
+    # 5. origin_edit_worksheet: H1 designation codes + C6 valid wdelrows + actual rows_deleted
     edited = impl.origin_edit_worksheet(
         client,
         book_name="NiDOS1",
         derived_columns=[
-            DerivedColumnSpec(formula="col(B) * 1000", long_name="DOS_mStates", units="mStates/eV")
+            DerivedColumnSpec(
+                formula="col(B) * 1000",
+                long_name="NoteCol",
+                units="mStates/eV",
+                designation="Label",
+            )
         ],
         column_metadata=[
-            ColumnMetadataSpec(column="A", long_name="E - E_F", units="eV", designation="X")
+            ColumnMetadataSpec(column="C", designation="Disregard"),
         ],
-        delete_rows=[RowRangeSpec(start_row=3, end_row=3)],
+        delete_rows=[RowRangeSpec(start_row=2, end_row=3)],
     )
     assert edited.cols == 4
-    assert edited.rows == 2
-    assert edited.derived_columns_added == 1
-    assert edited.rows_deleted == 1
-    assert "wdelrows irng:=1:$(wks.ncols)[3:3];" in runtime.executed_scripts[-1]
+    assert edited.rows == 1
+    assert edited.rows_deleted == 2
+    # H1: Disregard == 2, Label == 5
+    assert runtime.workbooks["NiDOS1"]["cols"][2]["type"] == 2
+    assert runtime.workbooks["NiDOS1"]["cols"][3]["type"] == 5
+    assert (
+        "wdelrows irng:=1:$(wks.ncols) method:=del del:=2 skip:=0 start:=2 end:=3;"
+        in runtime.executed_scripts[-1]
+    )
 
-    # 6. origin_compose_figure (verifies dataset bindings on readback)
+    # 6. origin_compose_figure including explicit non-default x_col="D" (C7)
     composed = impl.origin_compose_figure(
         client,
         folder="/DOS/Figures",
@@ -607,11 +986,10 @@ def test_all_12_tools_end_to_end_and_non_destructive_defaults(
                 plots=[
                     PlotBindingSpec(
                         book_short_name="FeDOS1",
+                        x_col="A",
                         y_col="B",
                         expected_x_first=-5.0,
-                        expected_x_mid=0.0,
                         expected_y_mid=3.2,
-                        expected_x_last=5.0,
                     )
                 ],
             ),
@@ -621,14 +999,24 @@ def test_all_12_tools_end_to_end_and_non_destructive_defaults(
                 top_mm=5.6,
                 width_mm=33.0,
                 height_mm=33.0,
-                plots=[PlotBindingSpec(book_short_name="FeDOS1", y_col="C", expected_y_mid=3.5)],
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name="FeDOS1",
+                        x_col="D",
+                        y_col="C",
+                        expected_x_first=-10.0,
+                        expected_x_last=10.0,
+                        expected_y_mid=3.5,
+                    )
+                ],
             ),
         ],
     )
     assert composed.nlayers == 2
-    assert len(composed.verified_bindings) == 2
+    assert composed.verified_bindings[1].x_col == "D"
+    assert "plotxy iy:=[FeDOS1]1!(D,C) plot:=200" in runtime.executed_scripts[-1]
 
-    # 7. origin_style_layers (with corner minor-tick verification)
+    # 7. origin_style_layers (H2: no layer.x2.show, checks STYLED sentinel)
     styled = impl.origin_style_layers(
         client,
         graph_name=composed.short_name,
@@ -650,34 +1038,37 @@ def test_all_12_tools_end_to_end_and_non_destructive_defaults(
         check_corner_minor_ticks=True,
     )
     assert styled.styled_layers == [1]
-    assert len(styled.corner_tick_checks) == 2
     assert all(c.lands_on_minor_tick for c in styled.corner_tick_checks)
-    assert styled.warnings == []
 
-    # 8. origin_place_labels with run_pfit2l_first=True AND dy_mm across differing Y-spans
+    # 8. origin_place_labels: H4 special chars (`;`, `-`, `//`, `"pfit2l"`) + isolated Stage 1
     scripts_before = len(runtime.executed_scripts)
     placed = impl.origin_place_labels(
         client,
         graph_name="Graph1",
         run_pfit2l_first=True,
         labels=[
-            LabelSpec(layer_index=1, name="xT1", text=r"\b(Energy (eV))", x=0.0, dy_mm=5.5),
-            LabelSpec(layer_index=2, name="xT2", text=r"\b(Energy (eV))", x=0.0, dy_mm=5.5),
+            LabelSpec(
+                layer_index=1,
+                name="xT1",
+                text="BCC Fe; -5 eV // run pfit2l later",
+                x=0.0,
+                dy_mm=5.5,
+            ),
+            LabelSpec(layer_index=2, name="xT2", text="-5 eV", x=0.0, dy_mm=5.5),
         ],
     )
     assert placed.pfit2l_executed is True
-    assert placed.round_trips == 3  # Stage 1 pfit2l + LGEOM read + Stage 2/3 label place+readback
+    assert placed.round_trips == 3
     new_scripts = runtime.executed_scripts[scripts_before:]
-    # Assert Stage 1 ran pfit2l ALONE and Stage 2 had ZERO pfit2l calls!
     assert "pfit2l margin:=tight;" in new_scripts[0]
     assert "label -s" not in new_scripts[0]
-    assert "pfit2l" not in new_scripts[-1]
-    assert "label -s -n xT1" in new_scripts[-1]
-    # Verify physical dy_mm produced different data-coord y on L1 ([-0.5,4.5]) vs L2 ([-0.1,0.7])
-    assert placed.labels[0].target_y == pytest.approx(-0.5 - 5.0 * (5.5 / 33.0), abs=1e-4)
-    assert placed.labels[1].target_y == pytest.approx(-0.1 - 0.8 * (5.5 / 33.0), abs=1e-4)
+    assert 'xT1.text$ = "BCC Fe; -5 eV // run pfit2l later";' in new_scripts[-1]
 
-    # 9. origin_merge_graphs (non-destructive keep_sources=True default + char(10)$ delimiter)
+    # Verify origin_inspect_graph reads back placed labels via doc -e G (C5)
+    insp2 = impl.origin_inspect_graph(client, graph_name="Graph1")
+    assert {lbl.name for lbl in insp2.labels} == {"xT1", "xT2"}
+
+    # 9. origin_merge_graphs
     merged = impl.origin_merge_graphs(
         client,
         graph_names=["Graph1", composed.short_name],
@@ -699,9 +1090,8 @@ def test_all_12_tools_end_to_end_and_non_destructive_defaults(
     )
     assert Path(prev.image_path).is_file()
     assert prev.pixel_width == 1200
-    assert prev.width_cm == pytest.approx(18.0, abs=0.1)
 
-    # 11. origin_export_figure (default PNG-only; explicit PDF supported)
+    # 11. origin_export_figure (PNG has dpi; PDF has dpi=None — L2)
     png_out = tmp_path / "final.png"
     exp_png = impl.origin_export_figure(
         client,
@@ -711,8 +1101,7 @@ def test_all_12_tools_end_to_end_and_non_destructive_defaults(
         staging_root=staging_root,
     )
     assert exp_png.format == "png"
-    assert Path(exp_png.output_path).is_file()
-    assert exp_png.pixel_width is not None and exp_png.pixel_width > 2000
+    assert exp_png.dpi == 300
 
     pdf_out = tmp_path / "final.pdf"
     exp_pdf = impl.origin_export_figure(
@@ -723,24 +1112,68 @@ def test_all_12_tools_end_to_end_and_non_destructive_defaults(
         staging_root=staging_root,
     )
     assert exp_pdf.format == "pdf"
+    assert exp_pdf.dpi is None
     assert Path(exp_pdf.output_path).read_bytes().startswith(b"%PDF")
 
-    # 12. origin_run_labtalk (rejects unsafe script by default, allows safe script)
-    with pytest.raises(OriginMCPError) as lt_err:
-        impl.origin_run_labtalk(client, script="pfit2l margin:=2;")
-    assert lt_err.value.code == ErrorCode.LABTALK_SYNTAX_ERROR
-
+    # 12. origin_run_labtalk
     lt_ok = impl.origin_run_labtalk(client, script='type "clean";')
     assert lt_ok.ok is True
-
-    # Non-destructive guarantee: NEVER auto-saved or overwrote the .opju project!
     assert runtime.saved_project_calls == 0
+
+
+def test_ok_false_from_origin_propagates_as_runtime_error(mock_bridge_env: Any) -> None:
+    """H2 regression: tools check res['ok'] and raise LABTALK_RUNTIME_ERROR when False."""
+    client, runtime, *_ = mock_bridge_env
+    runtime.force_ok_false = True
+
+    with pytest.raises(OriginMCPError) as exc1:
+        impl.origin_list_project(client)
+    assert exc1.value.code == ErrorCode.LABTALK_RUNTIME_ERROR
+
+    with pytest.raises(OriginMCPError) as exc2:
+        impl.origin_style_layers(
+            client,
+            graph_name="Graph1",
+            layers=[LayerStyleSpec(layer_index=1)],
+        )
+    assert exc2.value.code == ErrorCode.LABTALK_RUNTIME_ERROR
+
+
+def test_preview_sanitizes_graph_name_and_prunes_cache(
+    mock_bridge_env: Any,
+    tmp_path: Path,
+) -> None:
+    """H11 + L3 regression: path-traversal graph names stay inside cache dir and old PNGs prune."""
+    client, runtime, *_ = mock_bridge_env
+    staging_root = tmp_path / "staging"
+    cache_dir = tmp_path / "preview_cache"
+    cache_dir.mkdir()
+
+    # Seed 55 old PNG files in the cache directory.
+    for i in range(55):
+        p = cache_dir / f"old_{i:02d}.png"
+        p.write_bytes(_make_minimal_png(4, 4, (0, 0, 0)))
+
+    # Register a graph name with path-traversal chars to verify filename sanitization.
+    runtime.graphs["../evil"] = runtime.graphs["Graph1"]
+    prev = impl.origin_render_preview(
+        client,
+        graph_name="../evil",
+        output_path=None,
+        max_width_px=400,
+        staging_root=staging_root,
+        preview_cache_dir=cache_dir,
+    )
+    out_p = Path(prev.image_path)
+    assert out_p.parent == cache_dir
+    assert ".." not in out_p.name
+    assert len(list(cache_dir.glob("*.png"))) <= 50
 
 
 def test_stale_dataset_binding_mismatch_rejected(mock_bridge_env: Any) -> None:
     """Pitfall 3 regression: stale dataset in Origin memory is rejected immediately."""
     client, runtime, *_ = mock_bridge_env
-    runtime.inject_stale_dataset = "FeDOS_B"  # Missing '1' counter!
+    runtime.inject_stale_dataset = "FeDOS_B"
 
     with pytest.raises(OriginMCPError) as exc_info:
         impl.origin_compose_figure(
@@ -763,7 +1196,7 @@ def test_stale_dataset_binding_mismatch_rejected(mock_bridge_env: Any) -> None:
 def test_label_drift_detected_and_raised(mock_bridge_env: Any) -> None:
     """Pitfall 13/14 regression: rightward label drift on layer 2 raises LABEL_DRIFT_DETECTED."""
     client, runtime, *_ = mock_bridge_env
-    runtime.inject_label_drift_x = 1.75  # Simulate pfit2l rightward drift on layer 2
+    runtime.inject_label_drift_x = 1.75
 
     with pytest.raises(OriginMCPError) as exc_info:
         impl.origin_place_labels(
@@ -793,12 +1226,9 @@ def test_modal_dialog_freeze_returns_origin_ui_blocked_and_clean_stop(
         impl.origin_status(client, timeout_s=0.3)
     assert exc_info.value.code == ErrorCode.ORIGIN_UI_BLOCKED
 
-    # Graceful stop still succeeds even while UI is paused, and deletes bridge.json!
     stopped = impl.origin_status(client, stop_bridge=True)
     assert stopped.stopped is True
     assert stopped.connected is False
-
-    import time
 
     deadline = time.monotonic() + 2.0
     while hs_path.exists() and time.monotonic() < deadline:

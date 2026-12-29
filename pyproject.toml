@@ -68,6 +68,7 @@ mypy_path = "src"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+python_files = ["test_*.py", "e2e_*.py"]
 addopts = "-q"
 markers = [
     "live_origin: End-to-end tests requiring a live Windows Origin 2027 instance with bridge running",

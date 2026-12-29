@@ -24,6 +24,7 @@ from origin_mcp.labtalk import (
     page_units_to_mm,
     pt_to_curve_width,
     sanitize_labtalk_identifier,
+    sanitize_template_name,
     tick_mode_to_bitmask,
     validate_corner_minor_tick,
 )
@@ -35,7 +36,6 @@ from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 
 def test_page_unit_mm_roundtrip() -> None:
-    # 180 mm in Origin page.unit == 3 (1/600 inch)
     units = mm_to_page_units(180.0, page_unit=3)
     assert units == pytest.approx(180.0 * 600.0 / 25.4)
     assert page_units_to_mm(units, page_unit=3) == pytest.approx(180.0)
@@ -80,20 +80,17 @@ def test_column_letter_and_index_conversion() -> None:
 
 
 def test_physical_offset_y_across_differing_y_spans() -> None:
-    # Panel A: Y [-0.5, 4.5] (span 5.0), H = 33.0 mm, dy = 5.5 mm below bottom
     y_a = compute_physical_offset_y(y_from=-0.5, y_to=4.5, height_mm=33.0, dy_mm=5.5, edge="bottom")
     assert y_a == pytest.approx(-0.5 - 5.0 * (5.5 / 33.0))
 
-    # Panel B: Y [-0.1, 0.7] (span 0.8), H = 33.0 mm, same physical dy = 5.5 mm
     y_b = compute_physical_offset_y(y_from=-0.1, y_to=0.7, height_mm=33.0, dy_mm=5.5, edge="bottom")
     assert y_b == pytest.approx(-0.1 - 0.8 * (5.5 / 33.0))
 
-    # Top edge header placement
     y_top = compute_physical_offset_y(y_from=-0.5, y_to=4.5, height_mm=33.0, dy_mm=3.3, edge="top")
     assert y_top == pytest.approx(4.5 + 5.0 * (3.3 / 33.0))
 
 
-def test_merge_graph_list_and_escaping() -> None:
+def test_merge_graph_list_escaping_and_template_validation() -> None:
     assert build_merge_graph_list(["Graph14", "Graph15", "Graph16"]) == (
         '"Graph14"+char(10)$+"Graph15"+char(10)$+"Graph16"'
     )
@@ -102,12 +99,17 @@ def test_merge_graph_list_and_escaping() -> None:
     with pytest.raises(OriginMCPError):
         sanitize_labtalk_identifier("1bad-name")
 
+    assert sanitize_template_name("origin.otpu") == "origin.otpu"
+    with pytest.raises(OriginMCPError):
+        sanitize_template_name("origin; save")
 
-def test_corner_minor_tick_validator_matches_cookbook_examples() -> None:
-    # Verified cookbook examples where upper/right corner lands on a minor tick:
-    assert validate_corner_minor_tick(
-        axis_from=-5, axis_to=5, inc=2, minor_ticks=1
-    ).lands_on_minor_tick
+
+def test_corner_minor_tick_validator_and_bounds() -> None:
+    """L1 regression: rejects axis_to <= axis_from and reports consistent steps_from_start."""
+    r1 = validate_corner_minor_tick(axis_from=-5, axis_to=5, inc=2, minor_ticks=1)
+    assert r1.lands_on_minor_tick is True
+    assert r1.steps_from_start == pytest.approx(10.0)
+
     assert validate_corner_minor_tick(
         axis_from=-0.5, axis_to=4.5, inc=1, minor_ticks=1
     ).lands_on_minor_tick
@@ -118,19 +120,22 @@ def test_corner_minor_tick_validator_matches_cookbook_examples() -> None:
         axis_from=-1, axis_to=5, inc=2, minor_ticks=1
     ).lands_on_minor_tick
 
-    # Counter-example: [0, 4] with inc=1 lands on a MAJOR tick, not minor.
     major_res = validate_corner_minor_tick(axis_from=0, axis_to=4, inc=1, minor_ticks=1)
     assert major_res.lands_on_minor_tick is False
     assert major_res.lands_on_major_tick is True
 
-    # Off-grid example: [-5, 4.3] with inc=2, minorTicks=1
     off_res = validate_corner_minor_tick(axis_from=-5, axis_to=4.3, inc=2, minor_ticks=1)
     assert off_res.lands_on_minor_tick is False
     assert off_res.lands_on_major_tick is False
 
+    with pytest.raises(ValueError, match="strictly greater"):
+        validate_corner_minor_tick(axis_from=5, axis_to=5, inc=1, minor_ticks=1)
+    with pytest.raises(ValueError, match="strictly greater"):
+        validate_corner_minor_tick(axis_from=5, axis_to=-5, inc=1, minor_ticks=1)
+
 
 # ---------------------------------------------------------------------------
-# Explicit Regression Tests for ALL 17 Historical Pitfalls (labtalk-cookbook.md)
+# Explicit Regression Tests for ALL 17 Historical Pitfalls + M1/C6/H5/H6
 # ---------------------------------------------------------------------------
 
 
@@ -138,8 +143,13 @@ def test_corner_minor_tick_validator_matches_cookbook_examples() -> None:
     ("pitfall_label", "bad_script", "expected_rule"),
     [
         (
-            "Pitfall 1: Linux POSIX path passed to impASC",
+            "Pitfall 1a: Linux POSIX path passed to impASC",
             'impASC fname:="/home/crack/data.csv" options.Sparklines:=0;',
+            "LT014",
+        ),
+        (
+            "Pitfall 1b: Linux POSIX path passed to expASC / impExcel",
+            'expASC path:="/tmp/out.csv";',
             "LT014",
         ),
         (
@@ -148,8 +158,18 @@ def test_corner_minor_tick_validator_matches_cookbook_examples() -> None:
             "LT010",
         ),
         (
-            "Pitfall 4: Single-column wdelrows desynchronizes X and Y",
+            "Pitfall 4a: Single-column wdelrows desynchronizes X and Y",
             "wdelrows irng:=1:1;",
+            "LT007",
+        ),
+        (
+            "Pitfall 4b (C6): wdelrows with bracket range or missing skip:=0",
+            "wdelrows irng:=1:$(wks.ncols)[1:2];",
+            "LT007",
+        ),
+        (
+            "Pitfall 4c (C6): wdelrows missing skip:=0 defaults to alternating deletion",
+            "wdelrows irng:=1:$(wks.ncols) method:=del del:=3 start:=1 end:=3;",
             "LT007",
         ),
         (
@@ -163,13 +183,18 @@ def test_corner_minor_tick_validator_matches_cookbook_examples() -> None:
             "LT011",
         ),
         (
-            "Pitfall 7: Setting page.width and page.height directly triggers aspect lock",
-            "page.width = 4252;\npage.height = 1181;",
+            "Pitfall 7: Setting page.height triggers aspect-ratio lock",
+            "page.height = 1181;",
             "LT012",
         ),
         (
-            "Pitfall 8: pfit2l with numeric margin instead of keyword",
+            "Pitfall 8a: pfit2l with numeric margin instead of keyword",
             "pfit2l margin:=2;",
+            "LT009",
+        ),
+        (
+            "Pitfall 8b (H6): pfit2l with invalid margin:=page",
+            "pfit2l margin:=page;",
             "LT009",
         ),
         (
@@ -178,8 +203,8 @@ def test_corner_minor_tick_validator_matches_cookbook_examples() -> None:
             "LT005",
         ),
         (
-            "Pitfall 9b: invalid axis property majorTickLen / showAxes / opposite",
-            "layer.y.majorTickLen = 3.4;\nlayer.x2.showAxes = 1;\nlayer.y.opposite = 1;",
+            "Pitfall 9b (H2): non-existent layer.x2.show / majorTickLen / opposite",
+            "layer.x2.show = 1;\nlayer.y.majorTickLen = 3.4;\nlayer.y.opposite = 1;",
             "LT005",
         ),
         (
@@ -193,9 +218,24 @@ def test_corner_minor_tick_validator_matches_cookbook_examples() -> None:
             "LT003",
         ),
         (
-            "Pitfall 12: unguarded label -r inside a multi-layer loop",
+            "Pitfall 12a: unguarded label -r inside a for loop",
             "for (int li = 1; li <= 9; li++) {\n    layer -s $(li);\n    label -r legend;\n}",
             "LT008",
+        ),
+        (
+            "Pitfall 12b (H5): 1-arg exist(legend) without , 16 type code in loop",
+            "for (int li = 1; li <= 3; li++) {\n    if (exist(legend)) { label -r legend; }\n}",
+            "LT008",
+        ),
+        (
+            "Pitfall 12c (M1): unguarded label -r inside doc -e loop",
+            "doc -e L {\n    label -r legend;\n}",
+            "LT008",
+        ),
+        (
+            "Pitfall 13 (M1): positioning label before layer.height resize",
+            "hdrFe.x = 0.0; hdrFe.y = 5.0;\nlayer.height = 33.0;",
+            "LT015",
         ),
         (
             "Pitfall 14: combining pfit2l and label positioning in the same script",
@@ -228,12 +268,17 @@ def test_static_guard_catches_historical_pitfalls(
     assert exc_info.value.code == ErrorCode.LABTALK_SYNTAX_ERROR
 
 
-def test_guarded_label_remove_and_comments_pass_static_guard() -> None:
+def test_quoted_string_masking_and_multiline_exist_16_pass_guard() -> None:
+    """M1 + H5 regression: quoted words don't false-trigger; multi-line exist(x, 16) passes."""
     safe_script = """
     // Safe comment mentioning impCSV and pe_dir and int a[3] = {1,2,3};
+    type "do not use impCSV or pe_dir or pfit2l margin:=2";
+    note1.text$ = "run pfit2l later";
     for (int li = 1; li <= 3; li++) {
         layer -s $(li);
-        if (exist(legend)) { label -r legend; }
+        if (exist(legend, 16) == 16) {
+            label -r legend;
+        }
         layer.x.tickLength = 3.4;
         layer.x.mtickLength = 2.0;
         layer.x.ticks = 10;
@@ -241,22 +286,37 @@ def test_guarded_label_remove_and_comments_pass_static_guard() -> None:
         set %C -c color(26,115,232);
         set %C -w 525;
     }
-    wdelrows irng:=1:$(wks.ncols)[1:1];
+    wdelrows irng:=1:$(wks.ncols) method:=del del:=2 skip:=0 start:=1 end:=2;
     """
     assert check_labtalk_safety(safe_script) == []
     assert_labtalk_safe(safe_script)
 
 
-def test_all_script_builders_pass_static_guard() -> None:
+def test_all_script_builders_pass_static_guard_and_avoid_broken_syntax() -> None:
+    inspect_script = build_inspect_graph_script("Graph1")
+    # C5, C7, C8: verify corrected Origin 2027 syntax directly.
+    assert "doc -e LB" not in inspect_script
+    assert "doc -e G" in inspect_script
+    assert "%B.type == 2" in inspect_script
+    assert "$(%(%B)." not in inspect_script
+    assert "%(xof(%C))" not in inspect_script
+    assert "%A = xof(%C);" in inspect_script
+    assert "%C.GetSize()" in inspect_script
+    assert 'win -a "' not in inspect_script
+
+    import_script = build_import_table_script(
+        windows_path=r"C:\Users\crack\AppData\Local\Temp\origin-mcp-staging\a\Fe_DOS.csv",
+        folder="/电输运/DOS",
+        book_name="FeDOS",
+        long_name="Fe_DOS",
+    )
+    assert "%(col($(__ci))" not in import_script
+    assert "string __cl$ = col(__ci)[L]$;" in import_script
+
     scripts = [
         build_list_project_script(),
-        build_inspect_graph_script("Graph1"),
-        build_import_table_script(
-            windows_path=r"C:\Users\crack\AppData\Local\Temp\origin-mcp-staging\a\Fe_DOS.csv",
-            folder="/电输运/DOS",
-            book_name="FeDOS",
-            long_name="Fe_DOS",
-        ),
+        inspect_script,
+        import_script,
         build_pfit2l_script("Graph1", margin="tight"),
         build_export_graph_script(
             graph_name="Graph1",

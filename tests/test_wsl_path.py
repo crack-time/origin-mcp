@@ -1,4 +1,4 @@
-"""Unit tests for WSL <-> Windows path conversion, atomic staging, cleanup, and PNG dimensions."""
+"""Unit tests for WSL <-> Windows path conversion, Chinese filename staging, and PNG dimensions."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import pytest
 from origin_mcp.bridge.installer import _make_minimal_png
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.wsl_path import (
+    _safe_filename,
+    default_windows_temp_dir,
     detect_windows_user,
     is_windows_path,
     read_png_dimensions,
@@ -41,6 +43,24 @@ def test_wsl_to_windows_and_back_pure_python() -> None:
     )
 
 
+def test_relative_mnt_path_and_temp_dir_env_windows_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M7 regression: ORIGIN_MCP_TEMP_DIR converts Windows paths; relative /mnt/c resolves."""
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", r"C:\Users\crack\AppData\Local\Temp")
+    assert default_windows_temp_dir() == Path("/mnt/c/Users/crack/AppData/Local/Temp")
+
+    monkeypatch.setattr("os.path.abspath", lambda p: f"/mnt/c/work/{p}")
+    assert wsl_to_windows_path("sub/data.csv", use_wslpath=False) == r"C:\work\sub\data.csv"
+
+
+def test_safe_filename_preserves_extension_for_chinese_and_traversal() -> None:
+    """H3 + H11 regression: pure Chinese filenames keep .csv/.dat; traversal stripped."""
+    assert _safe_filename("电输运.csv") == "staged_file.csv"
+    assert _safe_filename("测试.dat") == "staged_file.dat"
+    assert _safe_filename("Fe DOS (0V).csv") == "Fe_DOS_0V.csv"
+    assert _safe_filename("../../etc/passwd.png") == "passwd.png"
+    assert _safe_filename(r"..\escape\Graph1.png") == "Graph1.png"
+
+
 def test_wsl_to_windows_rejects_unconvertible_posix_without_wslpath() -> None:
     with pytest.raises(OriginMCPError) as exc_info:
         wsl_to_windows_path("/home/alice/data.csv", use_wslpath=False)
@@ -64,8 +84,8 @@ def test_detect_windows_user_excludes_system_dirs(
     assert detect_windows_user(users_root=tmp_path) == "seconduser"
 
 
-def test_stage_file_for_origin_lifecycle_and_guaranteed_cleanup(tmp_path: Path) -> None:
-    src = tmp_path / "input" / "Fe DOS (0V).csv"
+def test_stage_file_for_origin_chinese_filename_and_cleanup(tmp_path: Path) -> None:
+    src = tmp_path / "input" / "电输运.csv"
     src.parent.mkdir(parents=True)
     src.write_text("Energy,DOS\n-5.0,0.1\n0.0,2.5\n5.0,0.2\n", encoding="utf-8")
 
@@ -75,10 +95,9 @@ def test_stage_file_for_origin_lifecycle_and_guaranteed_cleanup(tmp_path: Path) 
     with stage_file_for_origin(src, staging_root=staging_root) as staged:
         staged_dir_seen = staged.staging_dir
         assert staged.staged_wsl_path.is_file()
+        assert staged.staged_wsl_path.name == "staged_file.csv"
+        assert staged.staged_wsl_path.suffix == ".csv"
         assert staged.staged_wsl_path.read_text(encoding="utf-8") == src.read_text(encoding="utf-8")
-        # Spaces/parentheses are sanitized out of the staged filename.
-        assert " " not in staged.staged_wsl_path.name
-        assert "(" not in staged.staged_wsl_path.name
 
     assert staged_dir_seen is not None
     assert not staged_dir_seen.exists()

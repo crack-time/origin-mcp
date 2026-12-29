@@ -51,6 +51,7 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
         "apps_dir": str(result.apps_dir),
         "start_app_dir": str(result.start_app_dir),
         "stop_app_dir": str(result.stop_app_dir),
+        "opx_list_path": str(result.opx_list_path),
         "removed_paths": [str(p) for p in result.removed_paths],
         "created_files_count": len(result.created_files),
     }
@@ -122,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     p_serve = sub.add_parser("serve", help="Run the FastMCP stdio server (default action).")
-    p_serve.add_argument("--handshake", default=None)
+    p_serve.add_argument("--handshake", default=argparse.SUPPRESS)
     p_serve.set_defaults(func=_cmd_serve)
 
     p_install = sub.add_parser(
@@ -147,19 +148,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_install.add_argument(
         "--handshake",
-        default=None,
-        help="Optional fixed Windows handshake path embedded in the installed start/stop scripts.",
+        default=argparse.SUPPRESS,
+        help="Optional fixed handshake path (normalized to Windows format in launch scripts).",
     )
     p_install.set_defaults(func=_cmd_install_bridge)
 
     p_status = sub.add_parser("status", help="Inspect live Origin bridge status or stop it.")
-    p_status.add_argument("--handshake", default=None)
+    p_status.add_argument("--handshake", default=argparse.SUPPRESS)
     p_status.add_argument("--stop", action="store_true", help="Stop the running Origin bridge.")
     p_status.add_argument("--timeout", type=float, default=5.0)
     p_status.set_defaults(func=_cmd_status)
 
     p_doctor = sub.add_parser("doctor", help="Run environment, path, and live bridge diagnostics.")
-    p_doctor.add_argument("--handshake", default=None)
+    p_doctor.add_argument("--handshake", default=argparse.SUPPRESS)
     p_doctor.set_defaults(func=_cmd_doctor)
 
     return parser

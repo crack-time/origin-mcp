@@ -11,7 +11,7 @@ from origin_mcp.labtalk import CornerTickCheckResult, TickDirection
 ColumnDesignation = Literal["X", "Y", "Z", "YErr", "XErr", "Label", "Disregard"]
 AxisSide = Literal["bottom", "top"]
 MergeDirection = Literal["horz", "vert"]
-PfitMargin = Literal["tight", "page", "border"]
+PfitMargin = Literal["tight", "border"]
 ExportFormat = Literal["png", "pdf"]
 
 
@@ -445,7 +445,7 @@ class ExportFigureResult(BaseModel):
     graph_name: str
     output_path: str
     format: ExportFormat
-    dpi: int
+    dpi: int | None = None
     width_mm: float
     height_mm: float
     pixel_width: int | None = None

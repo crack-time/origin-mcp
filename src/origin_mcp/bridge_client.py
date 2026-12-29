@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from origin_mcp.protocol import (
     PROTOCOL_VERSION,
@@ -47,8 +47,8 @@ class OriginBridgeClient:
 
     Automatically distinguishes between:
     - ``BRIDGE_UNREACHABLE`` (handshake missing / connection refused / heartbeat dead)
-    - ``ORIGIN_UI_BLOCKED`` (IO-thread heartbeat succeeds while UI-thread RPC times out
-      or reports an active modal dialog)
+    - ``ORIGIN_UI_BLOCKED`` (IO-thread heartbeat succeeds while UI-thread is blocked by a modal)
+    - ``TIMEOUT`` (IO-thread heartbeat confirms Origin is actively executing a slow task)
     """
 
     def __init__(
@@ -125,7 +125,14 @@ class OriginBridgeClient:
                     details={"method": method, "host": handshake.host, "port": handshake.port},
                 ) from exc
 
-        return BridgeResponse.model_validate(raw_resp)
+        try:
+            return BridgeResponse.model_validate(raw_resp)
+        except ValidationError as exc:
+            raise OriginMCPError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Bridge returned a malformed response envelope for '{method}': {exc}",
+                details={"method": method},
+            ) from exc
 
     def heartbeat(self, *, timeout: float | None = None) -> HeartbeatResult:
         """Probe the bridge's IO thread directly (never waits for Origin's UI thread)."""
@@ -146,7 +153,13 @@ class OriginBridgeClient:
                 raise OriginMCPError.from_payload(resp.error)
             raise OriginMCPError(ErrorCode.INTERNAL_ERROR, "Bridge heartbeat returned ok=False.")
 
-        return HeartbeatResult.model_validate(resp.result or {})
+        try:
+            return HeartbeatResult.model_validate(resp.result or {})
+        except ValidationError as exc:
+            raise OriginMCPError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Bridge returned malformed heartbeat payload: {exc}",
+            ) from exc
 
     def call(
         self,
@@ -155,7 +168,7 @@ class OriginBridgeClient:
         *,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Execute an authenticated bridge RPC with automatic UI-block diagnosis on timeout."""
+        """Execute an authenticated bridge RPC with automatic UI-block vs busy-timeout diagnosis."""
         handshake = self.load_handshake()
         rpc_timeout = timeout if timeout is not None else self._default_timeout_s
         call_params = dict(params) if params is not None else {}
@@ -163,7 +176,7 @@ class OriginBridgeClient:
             call_params["timeout"] = rpc_timeout
 
         # Allow a tiny wire margin above the server-side UI wait so server-reported
-        # ORIGIN_UI_BLOCKED responses arrive cleanly before the client socket times out.
+        # ORIGIN_UI_BLOCKED / TIMEOUT responses arrive cleanly before the client socket times out.
         sock_timeout = (
             rpc_timeout + 0.75 if method not in ("heartbeat", "stop_bridge") else rpc_timeout
         )
@@ -177,7 +190,7 @@ class OriginBridgeClient:
                     f"Bridge RPC '{method}' timed out after {rpc_timeout:.2f}s.",
                     details={"method": method, "timeout_s": rpc_timeout},
                 ) from exc
-            # Probe IO-thread heartbeat to distinguish modal-dialog UI block from dead bridge.
+            # Probe IO-thread heartbeat to distinguish modal block, busy task, or dead bridge.
             try:
                 hb = self.heartbeat(timeout=self._heartbeat_timeout_s)
             except OriginMCPError:
@@ -189,6 +202,24 @@ class OriginBridgeClient:
                     ),
                     details={"method": method, "timeout_s": rpc_timeout},
                     hint="Verify Origin 2027 is still running and restart the Origin MCP Bridge.",
+                ) from exc
+
+            if hb.ui_busy and not hb.ui_blocked:
+                raise OriginMCPError(
+                    ErrorCode.TIMEOUT,
+                    (
+                        f"Origin was busy executing '{method}' for more than {rpc_timeout:.2f}s "
+                        f"(ui_busy_duration_s={hb.ui_busy_duration_s})."
+                    ),
+                    details={
+                        "method": method,
+                        "timeout_s": rpc_timeout,
+                        "heartbeat": hb.model_dump(mode="json"),
+                    },
+                    hint=(
+                        "Origin is actively processing a long operation (not blocked by a modal "
+                        "dialog). Wait for completion or retry with a larger timeout_s."
+                    ),
                 ) from exc
 
             modal_info = (
@@ -231,14 +262,14 @@ class OriginBridgeClient:
         script: str,
         *,
         capture_log: bool = True,
+        read_only: bool = False,
         timeout: float | None = None,
     ) -> dict[str, Any]:
         """Execute a LabTalk script on Origin's UI thread."""
-        return self.call(
-            "run_labtalk",
-            {"script": script, "capture_log": capture_log},
-            timeout=timeout,
-        )
+        params: dict[str, Any] = {"script": script, "capture_log": capture_log}
+        if read_only:
+            params["read_only"] = True
+        return self.call("run_labtalk", params, timeout=timeout)
 
     def eval_labtalk(
         self,

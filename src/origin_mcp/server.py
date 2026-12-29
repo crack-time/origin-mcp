@@ -10,7 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel
 
 from origin_mcp.bridge_client import OriginBridgeClient
-from origin_mcp.protocol import OriginMCPError
+from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.tools import implementations as impl
 from origin_mcp.tools.models import (
     ColumnMetadataSpec,
@@ -49,6 +49,12 @@ def _execute_tool(fn: Callable[[], TModel]) -> dict[str, Any]:
         return {"ok": True, "data": model.model_dump(mode="json")}
     except OriginMCPError as exc:
         return {"ok": False, "error": exc.to_dict()}
+    except Exception as exc:
+        fallback = OriginMCPError(
+            ErrorCode.INTERNAL_ERROR,
+            f"Unhandled tool error ({type(exc).__name__}): {exc}",
+        )
+        return {"ok": False, "error": fallback.to_dict()}
 
 
 def create_server(

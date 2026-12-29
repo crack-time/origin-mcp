@@ -20,6 +20,7 @@ from origin_mcp.protocol import ErrorCode, OriginMCPError
 _WIN_DRIVE_RE = re.compile(r"^(?P<drive>[A-Za-z]):[\\/](?P<rest>.*)$")
 _WSL_MNT_RE = re.compile(r"^/mnt/(?P<drive>[A-Za-z])(?:/(?P<rest>.*))?$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SAFE_EXT_RE = re.compile(r"[^A-Za-z0-9]+")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _EXCLUDED_WIN_USERS = frozenset({"Public", "Default", "Default User", "All Users", "desktop.ini"})
 
@@ -119,6 +120,7 @@ def wsl_to_windows_path(path: str | Path, *, use_wslpath: bool = True) -> str:
 
     Handles:
     - Already-Windows paths (`C:\\...`, `\\\\server\\share\\...`) returned normalized.
+    - Relative POSIX paths resolved via ``os.path.abspath`` before matching `/mnt/<drive>/...`.
     - `/mnt/<drive>/...` pure-Python conversion (reliable offline & fast).
     - `wslpath -w` when available for distro-internal paths (`\\\\wsl.localhost\\...`).
     """
@@ -135,8 +137,8 @@ def wsl_to_windows_path(path: str | Path, *, use_wslpath: bool = True) -> str:
     if os.name == "nt":
         return str(Path(raw).resolve())
 
-    # Resolve `/mnt/<drive>/...` deterministically in pure Python first when possible.
-    normalized = os.path.normpath(raw)
+    # Resolve relative POSIX paths so relative paths inside /mnt/<drive> match _WSL_MNT_RE.
+    normalized = os.path.abspath(raw)
     mnt_match = _WSL_MNT_RE.match(normalized)
     if mnt_match is not None:
         drive = mnt_match.group("drive").upper()
@@ -193,7 +195,7 @@ def default_windows_temp_dir() -> Path:
     """Return a Windows-accessible Temp directory path (as seen from the current OS)."""
     override = os.environ.get(ENV_TEMP_DIR)
     if override:
-        return Path(override)
+        return windows_to_wsl_path(override) if is_windows_path(override) else Path(override)
 
     if os.name == "nt":
         return Path(tempfile.gettempdir())
@@ -238,10 +240,22 @@ def default_apps_dir() -> Path:
     return Path.home() / ".origin-mcp" / "Apps"
 
 
-def _safe_filename(name: str) -> str:
-    """Sanitize a filename so LabTalk paths never choke on spaces or special characters."""
-    cleaned = _SAFE_NAME_RE.sub("_", name).strip("._")
-    return cleaned or "staged_file.dat"
+def _safe_filename(name: str, *, default_ext: str = "dat") -> str:
+    """Sanitize a filename while preserving its extension even for pure non-ASCII stems.
+
+    Examples:
+    - ``"电输运.csv"`` -> ``"staged_file.csv"``
+    - ``"Fe DOS (0V).csv"`` -> ``"Fe_DOS_0V.csv"``
+    - ``"../../evil/Graph1.png"`` -> ``"Graph1.png"``
+    """
+    base = Path(name.replace("\\", "/")).name
+    p = Path(base)
+    raw_stem = p.stem if p.suffix else base
+    stem = _SAFE_NAME_RE.sub("_", raw_stem).strip("._") or "staged_file"
+    ext = _SAFE_EXT_RE.sub("", p.suffix.lstrip("."))
+    if ext:
+        return f"{stem}.{ext}"
+    return f"{stem}.{default_ext}" if default_ext else stem
 
 
 @contextmanager
@@ -280,8 +294,6 @@ def stage_file_for_origin(
         try:
             staged_win_path = wsl_to_windows_path(staged_wsl_path, use_wslpath=use_wslpath)
         except OriginMCPError:
-            # In pure-Linux offline unit tests with tmp_path outside /mnt/c,
-            # synthesize a deterministic local path if staging_root was explicitly passed.
             if staging_root is not None and not is_wsl():
                 staged_win_path = str(staged_wsl_path)
             else:
