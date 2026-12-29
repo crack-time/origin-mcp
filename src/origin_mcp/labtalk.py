@@ -39,7 +39,8 @@ _INT_COLOR_ASSIGN_RE = re.compile(
     re.IGNORECASE,
 )
 _INVALID_AXIS_PROP_RE = re.compile(
-    r"\blayer\d*\.(?:x|y|x2|y2|z)\.(?:tlen|majorTickLen|minorTickLen|showAxes|opposite|show)\b",
+    r"\blayer\d*\.(?!y\.showAxes\b)(?:x|y|x2|y2|z)\."
+    r"(?:tlen|majorTickLen|minorTickLen|showAxes|opposite|show)\b",
     re.IGNORECASE,
 )
 _PE_DIR_RE = re.compile(r"(?:^|[;\s])pe_dir\b", re.IGNORECASE)
@@ -394,6 +395,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     issues: list[LabTalkLintIssue] = []
     lines = script.splitlines()
 
+    page_unlocked = False
     brace_depth = 0
     loop_depths: list[int] = []
     pending_loop_body = False
@@ -469,7 +471,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     line=lineno,
                     message=(
                         "Invalid LabTalk axis property "
-                        "(`tlen`, `majorTickLen`, `showAxes`, `opposite`, or `.show`)."
+                        "(`tlen`, `majorTickLen`, `showAxes` outside Y, `opposite`, or `.show`)."
                     ),
                     snippet=code,
                     fix_hint="Use `tickLength`, `mtickLength`, `ticks` (0/5/10), and `showLabels`.",
@@ -555,19 +557,31 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
-        if _PAGE_HEIGHT_SET_RE.search(masked):
+        # Other commands may switch the active page or change the lock.
+        unsafe_height = False
+        for statement in masked.split(";"):
+            statement = statement.strip()
+            if not statement:
+                continue
+            if _PAGE_HEIGHT_SET_RE.search(statement) and not page_unlocked:
+                unsafe_height = True
+            if not re.match(r"page\.(width|height)\s*=", statement, re.I):
+                page_unlocked = brace_depth == 0 and bool(
+                    re.fullmatch(r"page\.kar\s*=\s*0", statement, re.I)
+                )
+        if unsafe_height:
             issues.append(
                 LabTalkLintIssue(
                     rule_id="LT012",
                     line=lineno,
                     message=(
-                        "Setting `page.height` directly triggers Origin's aspect-ratio lock "
-                        "and silently alters `page.width`."
+                        "Setting `page.height` with the aspect ratio locked "
+                        "silently alters `page.width`."
                     ),
                     snippet=code,
                     fix_hint=(
-                        "Set layer geometries in mm (`layer.unit = 4`) "
-                        "and run `pfit2l margin:=tight;`."
+                        "Run `page.kar=0;` before setting width and height, or "
+                        "run `pfit2l margin:=tight;`."
                     ),
                 )
             )

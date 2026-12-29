@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import TextContent
 
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.installer import _make_minimal_png
@@ -1264,3 +1266,45 @@ def test_modal_dialog_freeze_returns_origin_ui_blocked_and_clean_stop(
         time.sleep(0.02)
     assert not hs_path.exists()
     assert not server.is_running
+
+
+@pytest.mark.parametrize("ok", [False, True])
+def test_labtalk_mcp_dispatch(
+    mock_bridge_env: Any, monkeypatch: pytest.MonkeyPatch, ok: bool
+) -> None:
+    client, runtime, *_ = mock_bridge_env
+    command = 'type "value";' if ok else 'type "value: $(layer.y.refline.value)";'
+    script = f'type "before";\n{command}\ntype "after";'
+    response: dict[str, Any] = {
+        "ok": ok,
+        "log": "before\nvalue\nafter" if ok else "before",
+        "elapsed_ms": 2.0,
+        "active_window": "Graph1",
+    }
+    if not ok:
+        response.update(failed_line=2, failed_command=command)
+
+    def execute(script: str, **kwargs: Any) -> dict[str, Any]:
+        return response
+
+    monkeypatch.setattr(runtime, "run_labtalk", execute)
+
+    async def dispatch() -> None:
+        async with create_connected_server_and_client_session(
+            create_server(client=client)
+        ) as session:
+            result = await session.call_tool("origin_run_labtalk", {"script": script})
+        assert result.isError is (not ok)
+        body = result.structuredContent
+        assert body and body["ok"] is ok
+        assert isinstance(result.content[0], TextContent)
+        assert json.loads(result.content[0].text) == body
+        if ok:
+            assert body["data"] == {**response, "static_guard_bypassed": False}
+        else:
+            error = body["error"]
+            assert error["code"] == "LABTALK_RUNTIME_ERROR"
+            assert error["details"] == response
+            assert "Earlier commands may have executed" in error["message"]
+
+    asyncio.run(dispatch())

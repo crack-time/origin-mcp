@@ -1624,8 +1624,15 @@ def origin_run_labtalk(
         assert_labtalk_safe(script)
 
     res = client.run_labtalk(script, capture_log=capture_log, timeout=timeout_s)
+    if not res.get("ok", True):
+        raise OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            "LabTalk aborted. Earlier commands may have executed.",
+            details=res,
+            hint="Check the partial log and current graph or worksheet before retrying.",
+        )
     return RunLabTalkResult(
-        ok=bool(res.get("ok", True)),
+        ok=True,
         log=str(res.get("log") or ""),
         elapsed_ms=float(res.get("elapsed_ms", 0.0)),
         active_window=str(res.get("active_window") or ""),

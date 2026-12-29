@@ -335,3 +335,26 @@ def test_all_script_builders_pass_static_guard_and_avoid_broken_syntax() -> None
     ]
     for script in scripts:
         assert check_labtalk_safety(script) == [], f"Unexpected issues for:\n{script}"
+
+
+def test_unlocked_page_size_and_polar_axis() -> None:
+    assert_labtalk_safe("page.kar=0;\npage.width=756;\npage.height=756;\nlayer.y.showaxes=0;")
+    assert_labtalk_safe("PAGE.KAR = 0; page.width=756; page.height=756;")
+    assert_labtalk_safe("layer.y.showAxes=1;")
+    assert [i.rule_id for i in check_labtalk_safety("layer.x.showAxes=0;")] == ["LT005"]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "page.width=756;",
+        "page.kar=0; page.kar=1;",
+        "page.kar=0; win -a Graph2;",
+        'type "page.kar=0;";',
+        "// page.kar=0;",
+        "if (flag) page.kar=0;",
+    ],
+)
+def test_height_requires_explicit_unlock(prefix: str) -> None:
+    issues = check_labtalk_safety(prefix + "\npage.height=756; page.kar=0;")
+    assert [(i.rule_id, i.line) for i in issues] == [("LT012", 2)]

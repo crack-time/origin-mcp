@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Annotated, Any, TypeVar
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel
 
 from origin_mcp.bridge_client import OriginBridgeClient
@@ -265,9 +267,9 @@ def create_server(
         capture_log: bool = True,
         allow_unsafe: bool = False,
         timeout_s: float = 30.0,
-    ) -> dict[str, Any]:
+    ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Run LabTalk with type-log capture, static syntax guard, and UI-block detection."""
-        return _execute_tool(
+        result = _execute_tool(
             lambda: impl.origin_run_labtalk(
                 bridge_client,
                 script=script,
@@ -275,6 +277,14 @@ def create_server(
                 allow_unsafe=allow_unsafe,
                 timeout_s=timeout_s,
             )
+        )
+
+        return CallToolResult(
+            content=[
+                TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))
+            ],
+            structuredContent=result,
+            isError=not result["ok"],
         )
 
     return mcp
