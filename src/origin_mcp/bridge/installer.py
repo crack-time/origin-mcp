@@ -16,8 +16,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from origin_mcp.bridge.autostart import prepare_autostart
-from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT, replace_file_with_retry
-from origin_mcp.paths import _clear_readonly_tree, to_origin_windows_path
+from origin_mcp.bridge.wire import (
+    BRIDGE_VERSION,
+    DEFAULT_BRIDGE_PORT,
+    replace_file_with_retry,
+    validate_bridge_port,
+)
+from origin_mcp.paths import (
+    ENV_APPS_DIR,
+    _clear_readonly_tree,
+    default_apps_dir,
+    to_origin_windows_path,
+    verify_origin_apps_dir,
+)
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 APP_NAME = "Origin MCP Bridge"
@@ -40,6 +51,8 @@ class InstallResult:
     created_files: list[Path] = field(default_factory=list)
     auto_start: bool | None = None
     startup_event_path: Path | None = None
+    app_refreshed: bool = True
+    startup_event_retained: bool | None = None
 
 
 def _make_minimal_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -431,6 +444,8 @@ def main() -> None:
         else:
             effective_hs = Path(_wire.default_bridge_handshake_path())
 
+        port = _wire.validate_bridge_port(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}"))
+
         # 2. Same-PID loopback fallback ONLY (verifies pid == os.getpid() before connecting).
         stopped_info = _stop_via_rpc(effective_hs, expected_pid=current_pid)
         if stopped_info is not None:
@@ -451,7 +466,6 @@ def main() -> None:
             return
 
         # 3. Not running in this Origin window -> toggle ON with reloaded modules!
-        port = int(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}"))
         info = _srv.start_bridge(
             port=port,
             handshake_path=hs_path,
@@ -508,14 +522,21 @@ def main() -> None:
         import origin_mcp_bridge.ux as ux
         import origin_mcp_bridge.wire as wire
 
+        if not srv.claim_automatic_start():
+            return
         active = srv.get_active_bridge()
         if active is not None and active.is_running:
             return
         pid = os.getpid()
+        if (os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE") or "").strip():
+            ux.append_bridge_log(
+                "Automatic Bridge uses per-PID discovery; remove "
+                "ORIGIN_MCP_BRIDGE_HANDSHAKE from Origin and the MCP client environment."
+            )
         # Fixed legacy handshakes are intentionally not shared in auto mode.
         handshake = wire.default_bridge_instances_dir() / f"bridge-{{pid}}.json"
         info = srv.start_bridge(
-            port=int(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}")),
+            port=wire.validate_bridge_port(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}")),
             handshake_path=handshake,
             automatic=True,
         )
@@ -745,6 +766,19 @@ def _remove_existing_path_with_retry(
         time.sleep(retry_delay_s * (attempt + 1))
 
 
+def revoke_bridge_autostart(origin_user_files: Path | None) -> tuple[Path, bool]:
+    """Remove just the managed registration, independently of any App installation."""
+    if origin_user_files is None:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "Specify Origin's User Files Folder with --origin-user-files for auto-start changes.",
+            hint="In Origin's Script Window, enter %Y= to locate the User Files Folder.",
+        )
+    plan = prepare_autostart(origin_user_files, enabled=False)
+    retained = plan.apply()
+    return plan.event, retained
+
+
 def install_bridge_apps(
     apps_dir: Path,
     *,
@@ -759,19 +793,45 @@ def install_bridge_apps(
     When ``replace=True``, cleans up any existing ``Origin MCP Bridge`` folder as well as
     legacy ``Origin MCP Bridge Start`` / ``Origin MCP Bridge Stop`` folders and ``.opx`` files.
     """
-    if auto_start is not None and origin_user_files is None:
+    app_dir = apps_dir / APP_NAME
+    if auto_start is False:
+        event, retained = revoke_bridge_autostart(origin_user_files)
+        return InstallResult(
+            apps_dir=apps_dir,
+            app_dir=app_dir,
+            opx_list_path=apps_dir / "OPXList.xml",
+            auto_start=False,
+            startup_event_path=event,
+            app_refreshed=False,
+            startup_event_retained=retained,
+        )
+    if auto_start is True and origin_user_files is None:
         raise OriginMCPError(
             ErrorCode.INVALID_REQUEST,
             "Specify Origin's User Files Folder with --origin-user-files for auto-start changes.",
             hint="In Origin's Script Window, enter %Y= to locate the User Files Folder.",
         )
     startup_plan = (
-        prepare_autostart(origin_user_files, enabled=auto_start)
-        if auto_start is not None and origin_user_files is not None
+        prepare_autostart(origin_user_files, enabled=True)
+        if auto_start is True and origin_user_files is not None
         else None
     )
+    try:
+        port = validate_bridge_port(port)
+    except ValueError as exc:
+        raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc), details={"port": port}) from exc
+    if auto_start is True:
+        if handshake_path or (os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE") or "").strip():
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "Automatic Bridge startup requires per-PID discovery, not a fixed handshake.",
+                hint="Remove --handshake and ORIGIN_MCP_BRIDGE_HANDSHAKE from the installer "
+                "and MCP client configuration before enabling auto-start.",
+            )
+        verify_origin_apps_dir(apps_dir)
+        if (os.environ.get(ENV_APPS_DIR) or "").strip():
+            verify_origin_apps_dir(default_apps_dir())
     apps_dir.mkdir(parents=True, exist_ok=True)
-    app_dir = apps_dir / APP_NAME
     candidates = [
         app_dir,
         apps_dir / f"{APP_NAME}.opx",

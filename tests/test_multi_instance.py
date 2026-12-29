@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from origin_mcp import bridge_client as bridge_client_mod
+from origin_mcp.bridge import server as bridge_server_mod
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.installer import APP_NAME, install_bridge_apps
 from origin_mcp.bridge.server import (
@@ -24,7 +25,12 @@ from origin_mcp.bridge.server import (
     stop_bridge,
 )
 from origin_mcp.bridge.ux import BridgeStatusIndicator, FloatingStatusPill
-from origin_mcp.bridge.wire import BRIDGE_VERSION, PROTOCOL_VERSION, write_handshake_atomic
+from origin_mcp.bridge.wire import (
+    BRIDGE_VERSION,
+    PROTOCOL_VERSION,
+    validate_bridge_port,
+    write_handshake_atomic,
+)
 from origin_mcp.bridge_client import (
     OriginBridgeClient,
     _safe_unlink_if_unchanged,
@@ -63,6 +69,7 @@ def _start_mock_instance(
     project_path: str,
     handshake_path: Path | None = None,
     runtime: _ProjectMockRuntime | None = None,
+    automatic: bool = False,
 ) -> tuple[OriginBridgeServer, _ProjectMockRuntime, ThreadPumpDispatcher]:
     rt = runtime if runtime is not None else _ProjectMockRuntime(project_path)
     disp = ThreadPumpDispatcher(tick_interval_s=0.01)
@@ -73,6 +80,7 @@ def _start_mock_instance(
         port=0,
         pid=pid,
         handshake_path=hs_path,
+        automatic=automatic,
     )
     srv.start()
     return srv, rt, disp
@@ -1073,6 +1081,16 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert doc["pruned_stale_count"] == 1
         assert not stale_hs.exists()
         assert any("Legacy Origin bridge v0.1.0" in w for w in doc["warnings"])
+        # The actual legacy launch settings produce an actionable migration warning.
+        monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(s1.handshake_path))
+        assert cli_main(["doctor"]) == 0
+        pinned_doc = json.loads(capsys.readouterr().out)
+        assert pinned_doc["pinned_handshake_mode"]
+        assert any(
+            "--handshake" in warning and "ORIGIN_MCP_BRIDGE_HANDSHAKE" in warning
+            for warning in pinned_doc["warnings"]
+        )
+        monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE")
 
         # 2. status (no target -> lists both)
         rc_st = cli_main(["status"])
@@ -1124,18 +1142,21 @@ def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
 
     res = install_bridge_apps(tmp_path / "Apps", port=0)
     monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     inst_dir = tmp_path / "origin-mcp" / "instances"
     fixed = tmp_path / "legacy.json"
-    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(fixed))
-    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
+    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "65536")
     monkeypatch.setattr(sys, "path", list(sys.path))
-    srv_a, _, _ = _start_mock_instance(inst_dir, pid=1001, project_path=r"D:\A.opju")
+    monkeypatch.setattr(bridge_server_mod, "_AUTO_START_CLAIMED", False)
+    srv_a, _, _ = _start_mock_instance(
+        inst_dir, pid=1001, project_path=r"D:\A.opju", automatic=True
+    )
     dialogs: list[str] = []
     starts: list[OriginBridgeServer] = []
 
-    def start_automatic(**kwargs: Any) -> dict[str, Any]:
-        assert kwargs["automatic"] is True
-        assert kwargs["handshake_path"] == inst_dir / f"bridge-{os.getpid()}.json"
+    def start_test(**kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("automatic", False):
+            assert kwargs["handshake_path"] == inst_dir / f"bridge-{os.getpid()}.json"
         info = start_bridge(
             **kwargs,
             runtime=_ProjectMockRuntime(r"D:\B.opju"),
@@ -1152,11 +1173,14 @@ def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
     ux = types.ModuleType("origin_mcp_bridge.ux")
     wire = types.ModuleType("origin_mcp_bridge.wire")
     srv.get_active_bridge = get_active_bridge  # type: ignore[attr-defined]
-    srv.start_bridge = start_automatic  # type: ignore[attr-defined]
+    srv.start_bridge = start_test  # type: ignore[attr-defined]
     srv.stop_bridge = stop_bridge  # type: ignore[attr-defined]
+    srv.claim_automatic_start = bridge_server_mod.claim_automatic_start  # type: ignore[attr-defined]
     ux.append_bridge_log = lambda _msg: None  # type: ignore[attr-defined]
     ux.show_message_box = lambda title, *_a, **_kw: dialogs.append(title)  # type: ignore[attr-defined]
     wire.default_bridge_instances_dir = lambda: inst_dir  # type: ignore[attr-defined]
+    wire.default_bridge_instance_path = lambda pid: inst_dir / f"bridge-{pid}.json"  # type: ignore[attr-defined]
+    wire.validate_bridge_port = validate_bridge_port  # type: ignore[attr-defined]
     for name, module in (
         (pkg.__name__, pkg),
         (srv.__name__, srv),
@@ -1164,28 +1188,60 @@ def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
         (wire.__name__, wire),
     ):
         monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(importlib, "reload", lambda module: module)
     try:
+        # Environment value is rejected before start_bridge, logged quietly.
+        runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
+        assert not starts and not dialogs
+        assert "0..65535" in (tmp_path / "origin-mcp" / "bridge.log").read_text()
+        # Fresh process simulation; a valid hook starts only once.
+        monkeypatch.setattr(bridge_server_mod, "_AUTO_START_CLAIMED", False)
+        monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
         for _ in range(2):
             runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
         assert len(starts) == 1 and starts[0].automatic and starts[0].is_running
-        assert starts[0].handshake_path.is_file()
-        assert not fixed.exists()
-        assert srv_a.is_running and srv_a.handshake_path.is_file()
-        # Gallery launch cannot stop an automatically started instance.
+        assert not fixed.exists() and srv_a.is_running and srv_a.handshake_path.exists()
+        client = OriginBridgeClient(instances_dir=inst_dir, legacy_handshake_path=fixed)
+        assert impl.origin_status(client).instance_count == 2
+        assert impl.origin_status(client, target="B.opju").pid == os.getpid()
+        assert impl.origin_status(client, target="A.opju").pid == 1001
+        with pytest.raises(OriginMCPError) as err:
+            impl.origin_list_project(client)
+        assert err.value.code == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+
+        # Gallery button cannot toggle an active automatic instance off.
         runpy.run_path(str(res.app_dir / "toggle_bridge.py"), run_name="__main__")
         assert starts[0].is_running and not dialogs
-        starts[0]._stop_from_owner_close()
+        # Explicit RPC stop disconnects only that instance; repeating the hook
+        # in this process (for example a system recompile) cannot reconnect.
+        stopped = impl.origin_status(client, target=f"pid:{os.getpid()}", stop_bridge=True)
+        assert stopped.stopped
+        deadline = time.monotonic() + 3
+        while starts[0].handshake_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert not starts[0].is_running and not starts[0].handshake_path.exists()
         assert srv_a.is_running and srv_a.handshake_path.exists()
-
-        # Even a failing startup records diagnostics without opening a modal dialog.
-        def failed(**_kwargs: Any) -> dict[str, Any]:
-            raise RuntimeError("startup probe failed")
-
-        monkeypatch.setattr(srv, "start_bridge", failed)
+        with pytest.raises(OriginMCPError) as unavailable:
+            impl.origin_list_project(client, target=f"pid:{os.getpid()}")
+        assert unavailable.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
         runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
-        assert "startup probe failed" in (tmp_path / "origin-mcp" / "bridge.log").read_text()
-        assert not dialogs
+        assert len(starts) == 1
+
+        # A malformed Gallery environment is rejected without creating a dispatcher.
+        monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "65536")
+        runpy.run_path(str(res.app_dir / "toggle_bridge.py"), run_name="__main__")
+        assert len(starts) == 1 and dialogs
+        assert not starts[0].handshake_path.exists()
+        dialogs.clear()
+        monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
+
+        # Optional deliberate Gallery click starts an ordinary, per-PID bridge.
+        runpy.run_path(str(res.app_dir / "toggle_bridge.py"), run_name="__main__")
+        assert len(starts) == 2 and not starts[1].automatic and starts[1].is_running
+        assert starts[1].handshake_path == inst_dir / f"bridge-{os.getpid()}.json"
+        assert dialogs
+        starts[1]._stop_from_owner_close()
+        assert not starts[1].handshake_path.exists() and srv_a.handshake_path.exists()
     finally:
         stop_bridge()
         srv_a.stop()

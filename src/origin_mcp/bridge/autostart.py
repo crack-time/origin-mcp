@@ -39,7 +39,8 @@ def _error(message: str, path: Path) -> OriginMCPError:
         ErrorCode.PATH_STAGING_ERROR,
         message,
         details={"path": str(path)},
-        hint="Close Origin, verify the User Files Folder (%Y), and retry.",
+        hint="Verify the User Files Folder (%Y). If files are locked or changed by Origin, "
+        "leave open projects intact and retry when the user has closed Origin.",
     )
 
 
@@ -122,8 +123,9 @@ class AutostartPlan:
     original_event: bytes | None
     enabled: bool
 
-    def apply(self) -> None:
-        """Register last on enable; unregister before removal on disable."""
+    def apply(self) -> bool:
+        """Apply registration; return whether the event file remains after revocation."""
+
         try:
             current_event = self.event.read_bytes() if self.event.exists() else None
             if self.ini.read_bytes() != self.original_ini or current_event != self.original_event:
@@ -144,8 +146,12 @@ class AutostartPlan:
             else:
                 if self.updated_ini != self.original_ini:
                     _atomic_write(self.ini, self.updated_ini)
-                if self.original_event is not None:
-                    self.event.unlink()
+                if self.original_event == _EVENT_BYTES:
+                    # Registration is already revoked. A locked file is harmless
+                    # and must not make the successful opt-out look unsuccessful.
+                    with contextlib.suppress(OSError):
+                        self.event.unlink()
+            return self.event.exists()
         except OSError as exc:
             raise _error(f"Could not update Origin startup registration: {exc}", self.ini) from exc
 
@@ -159,7 +165,7 @@ def prepare_autostart(user_files: Path, *, enabled: bool) -> AutostartPlan:
     try:
         original_ini = ini.read_bytes()
         original_event = event.read_bytes() if event.exists() else None
-        if original_event is not None and original_event != _EVENT_BYTES:
+        if enabled and original_event is not None and original_event != _EVENT_BYTES:
             raise _error("Existing startup handler is not the managed origin-mcp file", event)
         updated_ini = _edit_config(original_ini, enabled=enabled)
     except (OSError, UnicodeError, ValueError) as exc:

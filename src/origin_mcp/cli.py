@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import platform
 import sys
 from collections.abc import Sequence
@@ -12,10 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from origin_mcp import __version__
-from origin_mcp.bridge.installer import install_bridge_apps
+from origin_mcp.bridge.installer import install_bridge_apps, revoke_bridge_autostart
 from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.paths import (
+    ENV_APPS_DIR,
     default_apps_dir,
     default_handshake_path,
     default_instances_dir,
@@ -27,6 +29,7 @@ from origin_mcp.paths import (
     is_windows,
     is_windows_path,
     is_wsl,
+    origin_profile_apps_dir,
     to_local_path,
 )
 from origin_mcp.protocol import ErrorCode, OriginMCPError
@@ -52,26 +55,62 @@ def _resolve_cli_path(raw: str) -> Path:
     return Path(raw)
 
 
+_PINNED_HANDSHAKE_WARNING = (
+    "Legacy fixed handshake mode detected. Automatic Bridge requires per-PID discovery. "
+    "Remove --handshake and ORIGIN_MCP_BRIDGE_HANDSHAKE from the MCP server's "
+    "args/env, preserve its other settings, and restart the MCP client."
+)
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     _configure_stdio_utf8()
     hs = _resolve_cli_path(args.handshake) if args.handshake else None
+    if hs is not None or explicit_handshake_path() is not None:
+        print(_PINNED_HANDSHAKE_WARNING, file=sys.stderr)
     server = create_server(handshake_path=hs)
     server.run(transport="stdio")
     return 0
 
 
 def _cmd_install_bridge(args: argparse.Namespace) -> int:
-    apps_dir = _resolve_cli_path(args.apps_dir) if args.apps_dir else default_apps_dir()
     try:
+        user_files = _resolve_cli_path(args.origin_user_files) if args.origin_user_files else None
+        if args.auto_start is False:
+            event, retained = revoke_bridge_autostart(user_files)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "runtime_mode": detect_runtime_mode(),
+                        "auto_start": False,
+                        "app_refreshed": False,
+                        "startup_event_path": str(event),
+                        "startup_event_retained": retained,
+                        "activation": "next_origin_launch",
+                        "origin_user_files": str(user_files),
+                        "apps_dir": None,
+                        "app_dir": None,
+                        "opx_list_path": None,
+                        "removed_paths": [],
+                        "created_files_count": 0,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        if args.apps_dir:
+            apps_dir = _resolve_cli_path(args.apps_dir)
+        elif args.auto_start is True and not (os.environ.get(ENV_APPS_DIR) or "").strip():
+            apps_dir = origin_profile_apps_dir()
+        else:
+            apps_dir = default_apps_dir()
         result = install_bridge_apps(
             apps_dir,
             replace=bool(args.replace),
             port=int(args.port),
             handshake_path=args.handshake,
             auto_start=args.auto_start,
-            origin_user_files=(
-                _resolve_cli_path(args.origin_user_files) if args.origin_user_files else None
-            ),
+            origin_user_files=user_files,
         )
     except OriginMCPError as exc:
         print(json.dumps({"ok": False, "error": exc.to_dict()}, indent=2), file=sys.stderr)
@@ -80,12 +119,16 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
     payload = {
         "ok": True,
         "runtime_mode": detect_runtime_mode(),
-        "apps_dir": str(result.apps_dir),
-        "app_dir": str(result.app_dir),
-        "opx_list_path": str(result.opx_list_path),
+        "apps_dir": str(result.apps_dir) if result.app_refreshed else None,
+        "app_dir": str(result.app_dir) if result.app_refreshed else None,
+        "opx_list_path": str(result.opx_list_path) if result.app_refreshed else None,
+        "app_refreshed": result.app_refreshed,
+        "startup_event_retained": result.startup_event_retained,
         "removed_paths": [str(p) for p in result.removed_paths],
         "created_files_count": len(result.created_files),
         "auto_start": result.auto_start,
+        "activation": "next_origin_launch" if result.auto_start is not None else None,
+        "origin_user_files": str(user_files) if result.auto_start is not None else None,
         "startup_event_path": (
             str(result.startup_event_path) if result.startup_event_path is not None else None
         ),
@@ -131,6 +174,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     temp_ascii_safe = str(temp_dir).isascii()
 
     warnings: list[str] = []
+    if explicit_hs is not None:
+        warnings.append(_PINNED_HANDSHAKE_WARNING)
     report: dict[str, Any] = {
         "version": __version__,
         "python": platform.python_version(),
@@ -251,13 +296,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--handshake",
         default=None,
-        help="Explicit path to bridge.json handshake file (overrides ORIGIN_MCP_BRIDGE_HANDSHAKE).",
+        help="Legacy Gallery fixed handshake only; remove for automatic/per-PID discovery.",
     )
 
     sub = parser.add_subparsers(dest="command")
 
     p_serve = sub.add_parser("serve", help="Run the FastMCP stdio server (default action).")
-    p_serve.add_argument("--handshake", default=argparse.SUPPRESS)
+    p_serve.add_argument(
+        "--handshake",
+        default=argparse.SUPPRESS,
+        help="Legacy Gallery fixed handshake; remove for automatic/per-PID discovery.",
+    )
     p_serve.set_defaults(func=_cmd_serve)
 
     p_install = sub.add_parser(
@@ -283,25 +332,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--handshake",
         default=argparse.SUPPRESS,
-        help="Optional fixed handshake path (normalized to Windows format in launch scripts).",
+        help="Legacy Gallery fixed handshake only (incompatible with --auto-start).",
     )
     auto_mode = p_install.add_mutually_exclusive_group()
     auto_mode.add_argument(
         "--auto-start",
         dest="auto_start",
         action="store_true",
-        help="Opt in to launching the Bridge on Origin startup (with --origin-user-files).",
+        help="Opt in for future windows of this profile (requires --origin-user-files).",
     )
     auto_mode.add_argument(
         "--no-auto-start",
         dest="auto_start",
         action="store_false",
-        help="Remove the Bridge startup handler (with --origin-user-files).",
+        help="Revoke startup without App refresh (requires --origin-user-files).",
     )
     p_install.add_argument(
         "--origin-user-files",
         default=None,
-        help=("User Files Folder (%%Y) containing Origin.ini; close Origin before changing it."),
+        help=("User Files Folder (%%Y) containing Origin.ini; changes apply on next launch."),
     )
     p_install.set_defaults(func=_cmd_install_bridge, auto_start=None)
 

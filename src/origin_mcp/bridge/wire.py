@@ -130,6 +130,19 @@ def _normalize_drive_only(value: str) -> str:
     return value
 
 
+def validate_bridge_port(value: int | str) -> int:
+    """Port 0 requests an OS-assigned port; all other ports must be 1..65535."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("Bridge port must be an integer in 0..65535 (0 = automatic)")
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Bridge port must be an integer in 0..65535 (0 = automatic)") from exc
+    if not 0 <= port <= 65535:
+        raise ValueError("Bridge port must be in 0..65535 (0 = automatic)")
+    return port
+
+
 def default_bridge_temp_dir() -> Path:
     """Resolve the bridge temp directory identically to ``paths.default_windows_temp_dir``."""
     temp_override = (os.environ.get("ORIGIN_MCP_TEMP_DIR") or "").strip()

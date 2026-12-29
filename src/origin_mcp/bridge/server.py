@@ -40,12 +40,14 @@ from origin_mcp.bridge.wire import (
     recv_frame,
     remove_handshake_if_owned,
     send_frame,
+    validate_bridge_port,
     verify_token,
     write_handshake_atomic,
 )
 
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_BRIDGE: OriginBridgeServer | None = None
+_AUTO_START_CLAIMED = bool(globals().get("_AUTO_START_CLAIMED", False))
 _MAX_CONCURRENT_CONNS = 32
 
 
@@ -67,6 +69,7 @@ class OriginBridgeServer:
         status_indicator: BridgeStatusIndicator | None = None,
         automatic: bool = False,
     ) -> None:
+        port = validate_bridge_port(port)
         self._automatic = automatic
         self._runtime: OriginRuntime = runtime if runtime is not None else EmbeddedOriginRuntime()
         self._dispatcher: UiDispatcher = (
@@ -181,38 +184,41 @@ class OriginBridgeServer:
 
             self._stop_event.clear()
             self._stopping = False
-            set_shutdown = getattr(self._dispatcher, "set_on_shutdown", None)
-            if callable(set_shutdown):
-                set_shutdown(self._stop_from_owner_close)
-            self._dispatcher.start()
-
-            # Query Origin version & initial project path via dispatcher (same-thread fast path).
+            sock: socket.socket | None = None
             try:
-                self._origin_version = self._dispatcher.submit(
-                    self._runtime.get_origin_version,
-                    timeout=5.0,
-                )
-            except Exception:
-                self._origin_version = "unknown"
+                set_shutdown = getattr(self._dispatcher, "set_on_shutdown", None)
+                if callable(set_shutdown):
+                    set_shutdown(self._stop_from_owner_close)
+                self._dispatcher.start()
 
-            with contextlib.suppress(Exception):
-                initial_status = self._dispatcher.submit(self._runtime.get_status, timeout=2.0)
-                if isinstance(initial_status, dict):
-                    proj_path = str(initial_status.get("project_path") or "")
-                    active_win = str(initial_status.get("active_window") or "")
-                    self._update_cached_meta(project_path=proj_path, active_window=active_win)
-                    if self._origin_version == "unknown" and initial_status.get("origin_version"):
-                        self._origin_version = str(initial_status["origin_version"])
+                # Query Origin metadata via dispatcher (same-thread fast path).
+                try:
+                    self._origin_version = self._dispatcher.submit(
+                        self._runtime.get_origin_version,
+                        timeout=5.0,
+                    )
+                except Exception:
+                    self._origin_version = "unknown"
 
-            sock = self._bind_listener_socket()
-            self._bound_port = int(sock.getsockname()[1])
+                with contextlib.suppress(Exception):
+                    initial_status = self._dispatcher.submit(self._runtime.get_status, timeout=2.0)
+                    if isinstance(initial_status, dict):
+                        proj_path = str(initial_status.get("project_path") or "")
+                        active_win = str(initial_status.get("active_window") or "")
+                        self._update_cached_meta(project_path=proj_path, active_window=active_win)
+                        if self._origin_version == "unknown" and initial_status.get(
+                            "origin_version"
+                        ):
+                            self._origin_version = str(initial_status["origin_version"])
 
-            self._server_sock = sock
-            self._started_monotonic = time.monotonic()
-            self._started_at_iso = datetime.now(UTC).isoformat()
-            self._running = True
+                sock = self._bind_listener_socket()
+                self._bound_port = int(sock.getsockname()[1])
 
-            try:
+                self._server_sock = sock
+                self._started_monotonic = time.monotonic()
+                self._started_at_iso = datetime.now(UTC).isoformat()
+                self._running = True
+
                 payload = self.handshake_payload()
                 write_handshake_atomic(self._handshake_path, payload)
 
@@ -234,15 +240,17 @@ class OriginBridgeServer:
                 )
                 self._io_thread = io_thread
                 io_thread.start()
-            except Exception:
+            except BaseException:
                 self._running = False
                 self._stopping = False
+                self._stop_event.set()
                 self._server_sock = None
                 self._io_thread = None
                 with contextlib.suppress(Exception):
                     self._indicator.deactivate()
-                with contextlib.suppress(OSError):
-                    sock.close()
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.close()
                 with contextlib.suppress(Exception):
                     self._dispatcher.stop()
                 remove_handshake_if_owned(
@@ -260,7 +268,7 @@ class OriginBridgeServer:
         actively listening port instead of raising ``WSAEADDRINUSE``. We therefore set
         ``SO_EXCLUSIVEADDRUSE`` on Windows and ``SO_REUSEADDR`` on POSIX so a second Origin
         instance reliably receives ``WSAEADDRINUSE`` and falls back to ephemeral port ``0``.
-        On fatal bind failure, stops the UI dispatcher to avoid leaking Win32 timers/windows.
+        The caller owns dispatcher and handshake cleanup on every startup failure.
         """
         candidate_ports = (
             [self._requested_port]
@@ -273,14 +281,14 @@ class OriginBridgeServer:
         last_exc: OSError | None = None
         for port in candidate_ports:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            if sys.platform == "win32":
-                exclusive_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-                if exclusive_opt is not None:
-                    with contextlib.suppress(OSError):
-                        sock.setsockopt(socket.SOL_SOCKET, exclusive_opt, 1)
-            else:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
+                if sys.platform == "win32":
+                    exclusive_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                    if exclusive_opt is not None:
+                        with contextlib.suppress(OSError):
+                            sock.setsockopt(socket.SOL_SOCKET, exclusive_opt, 1)
+                else:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind((self._host, port))
                 sock.listen(16)
                 sock.settimeout(0.2)
@@ -289,8 +297,11 @@ class OriginBridgeServer:
                 last_exc = exc
                 with contextlib.suppress(OSError):
                     sock.close()
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    sock.close()
+                raise
 
-        self._dispatcher.stop()
         assert last_exc is not None
         raise last_exc
 
@@ -637,6 +648,16 @@ class OriginBridgeServer:
         }
 
 
+def claim_automatic_start() -> bool:
+    """Allow at most one automatic startup attempt per Origin process, even after RPC stop."""
+    global _AUTO_START_CLAIMED
+    with _ACTIVE_LOCK:
+        if _AUTO_START_CLAIMED:
+            return False
+        _AUTO_START_CLAIMED = True
+        return True
+
+
 def get_active_bridge() -> OriginBridgeServer | None:
     """Return the active in-process bridge server singleton, if any."""
     with _ACTIVE_LOCK:
@@ -654,6 +675,7 @@ def start_bridge(
     automatic: bool = False,
 ) -> dict[str, Any]:
     """Start (or return) the singleton Origin bridge server. Returns immediately to Origin."""
+    port = validate_bridge_port(port)
     global _ACTIVE_BRIDGE
     with _ACTIVE_LOCK:
         if _ACTIVE_BRIDGE is not None and _ACTIVE_BRIDGE.is_running:

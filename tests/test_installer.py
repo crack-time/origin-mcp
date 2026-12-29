@@ -9,9 +9,11 @@ import json
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
 from origin_mcp.bridge.installer import (
     APP_NAME,
@@ -150,9 +152,12 @@ def test_deployed_bridge_package_has_zero_third_party_dependencies(tmp_path: Pat
 
 @pytest.mark.parametrize("encoding,bom", [("utf-16-le", codecs.BOM_UTF16_LE), ("utf-8", b"")])
 def test_auto_start_profile_registration_preserves_unrelated_settings(
-    tmp_path: Path, encoding: str, bom: bytes
+    tmp_path: Path, encoding: str, bom: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    apps = tmp_path / "Apps"
+    apps = tmp_path / "科研 Apps"
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     uff = tmp_path / "User Files"
     uff.mkdir()
     ini = uff / "Origin.ini"
@@ -184,7 +189,8 @@ def test_auto_start_profile_registration_preserves_unrelated_settings(
     install_bridge_apps(apps, replace=True)  # routine updates must retain the explicit opt-in
     assert ini.read_bytes() == updated and event.exists()
     disabled = install_bridge_apps(apps, replace=True, auto_start=False, origin_user_files=uff)
-    assert disabled.auto_start is False
+    assert disabled.auto_start is False and not disabled.app_refreshed
+    assert disabled.startup_event_retained is False
     assert not event.exists() and ini.read_bytes() == original_bytes
     assert existing.read_bytes() == b"// user-owned events"
 
@@ -202,17 +208,24 @@ def test_auto_start_refuses_unverified_profile_and_unowned_event(tmp_path: Path)
     ini.write_bytes(b"[Config]\r\nOgs1=UserEvent\r\n")
     event = uff / EVENT_FILE
     event.write_bytes(b"// not ours")
-    for enabled in (True, False):
-        with pytest.raises(OriginMCPError, match="not the managed"):
-            install_bridge_apps(apps, auto_start=enabled, origin_user_files=uff)
-        assert event.read_bytes() == b"// not ours"
-        assert ini.read_bytes() == b"[Config]\r\nOgs1=UserEvent\r\n"
-        assert not apps.exists()
+    with pytest.raises(OriginMCPError, match="not the managed"):
+        install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    # An unknown file never blocks revocation of our named registration.
+    ini.write_bytes(b"[Config]\r\nOgs1=UserEvent\r\nOgs2=OriginMCPBridgeAutoStart\r\n")
+    result = install_bridge_apps(apps, auto_start=False, origin_user_files=uff)
+    assert result.auto_start is False and result.startup_event_retained is True
+    assert event.read_bytes() == b"// not ours"
+    assert ini.read_bytes() == b"[Config]\r\nOgs1=UserEvent\r\n"
+    assert not apps.exists()
 
 
 def test_cli_auto_start_opt_in_and_opt_out(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    apps = tmp_path / "Apps"
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     uff = tmp_path / "User Files"
     uff.mkdir()
     ini = uff / "Origin.ini"
@@ -221,11 +234,84 @@ def test_cli_auto_start_opt_in_and_opt_out(
     assert cli_main([*base, "--auto-start", "--origin-user-files", str(uff)]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["auto_start"] is True
+    assert payload["activation"] == "next_origin_launch"
+    assert payload["origin_user_files"] == str(uff)
     assert Path(payload["startup_event_path"]) == uff / EVENT_FILE
     assert cli_main(base) == 0
     assert json.loads(capsys.readouterr().out)["auto_start"] is None
     assert (uff / EVENT_FILE).exists()
-    assert cli_main([*base, "--no-auto-start", "--origin-user-files", str(uff)]) == 0
-    assert json.loads(capsys.readouterr().out)["auto_start"] is False
+    # A broken OPXList would fail any refresh. Revocation does not touch it.
+    opx = apps / "OPXList.xml"
+    opx.write_bytes(b"not xml")
+    monkeypatch.setenv("ORIGIN_MCP_APPS_DIR", str(tmp_path / "mismatched Apps"))
+    assert cli_main(["install-bridge", "--no-auto-start", "--origin-user-files", str(uff)]) == 0
+    revoked = json.loads(capsys.readouterr().out)
+    assert revoked["auto_start"] is False and revoked["app_refreshed"] is False
+    assert revoked["activation"] == "next_origin_launch"
+    assert revoked["startup_event_retained"] is False
+    assert opx.read_bytes() == b"not xml"
     assert ini.read_text(encoding="utf-8") == "[Config]\nOgs1=Existing\n"
     assert not (uff / EVENT_FILE).exists()
+
+
+def test_auto_start_apps_mismatch_legacy_pins_and_invalid_port_are_preflight_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    correct = tmp_path / "科研 用户" / "OriginLab" / "Apps"
+    wrong = tmp_path / "Other Apps"
+    uff = tmp_path / "Origin User Files"
+    uff.mkdir()
+    ini = uff / "Origin.ini"
+    original = b"[Config]\r\nOgs1=UserEvent\r\n"
+    ini.write_bytes(original)
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: correct)
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    base = ["install-bridge", "--auto-start", "--origin-user-files", str(uff)]
+    assert cli_main([*base, "--apps-dir", str(wrong)]) == 1
+    err = json.loads(capsys.readouterr().err)["error"]
+    assert err["details"]["origin_apps_dir"] == str(correct)
+    assert err["details"]["requested_apps_dir"] == str(wrong)
+    monkeypatch.setenv("ORIGIN_MCP_APPS_DIR", str(wrong))
+    assert cli_main(base) == 1
+    assert "actual Apps directory" in json.loads(capsys.readouterr().err)["error"]["message"]
+    # Even an explicit correct argument must not silently mask a conflicting environment.
+    assert cli_main([*base, "--apps-dir", str(correct)]) == 1
+    assert "actual Apps directory" in json.loads(capsys.readouterr().err)["error"]["message"]
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR")
+    assert cli_main([*base, "--apps-dir", str(correct), "--port", "65536"]) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["details"]["port"] == 65536
+    assert cli_main([*base, "--apps-dir", str(correct), "--handshake", str(tmp_path / "old")]) == 1
+    assert "fixed handshake" in json.loads(capsys.readouterr().err)["error"]["message"]
+    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(tmp_path / "old"))
+    assert cli_main([*base, "--apps-dir", str(correct)]) == 1
+    assert "ORIGIN_MCP_BRIDGE_HANDSHAKE" in json.loads(capsys.readouterr().err)["error"]["hint"]
+    assert not wrong.exists() and not correct.exists() and not (uff / EVENT_FILE).exists()
+    assert ini.read_bytes() == original
+
+
+def test_revoke_keeps_locked_managed_script_but_removes_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    apps = tmp_path / "Apps"
+    uff = tmp_path / "User Files"
+    uff.mkdir()
+    ini = uff / "Origin.ini"
+    ini.write_bytes(b"[Config]\r\nOgs1=UserEvent\r\n")
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    event = uff / EVENT_FILE
+    original = Path.unlink
+
+    def locked(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == event:
+            raise PermissionError("locked")
+        original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    result = install_bridge_apps(apps, auto_start=False, origin_user_files=uff)
+    assert result.auto_start is False and result.startup_event_retained is True
+    assert not result.app_refreshed and event.exists()
+    assert ini.read_bytes() == b"[Config]\r\nOgs1=UserEvent\r\n"

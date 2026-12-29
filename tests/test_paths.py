@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -124,3 +125,36 @@ def test_read_png_dimensions(tmp_path: Path) -> None:
     with pytest.raises(OriginMCPError) as exc_info:
         read_png_dimensions(bad_path)
     assert exc_info.value.code == ErrorCode.PATH_STAGING_ERROR
+
+
+def test_origin_profile_apps_resolution_ignores_installer_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+
+    from origin_mcp import paths as paths_mod
+
+    monkeypatch.setenv("ORIGIN_MCP_APPS_DIR", str(tmp_path / "Wrong Apps"))
+    monkeypatch.setenv("ORIGIN_MCP_WIN_USER", "not-the-Windows-user")
+    monkeypatch.setattr(paths_mod, "is_windows", lambda: False)
+    monkeypatch.setattr(paths_mod, "is_wsl", lambda: True)
+
+    def known_folder(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert args[0][0] == "powershell.exe"
+        assert kwargs["encoding"] == "utf-8"
+        return subprocess.CompletedProcess(
+            args[0], 0, stdout="D:\\科研 User\\Local AppData\r\n", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", known_folder)
+    assert paths_mod.origin_profile_apps_dir() == (
+        Path("/mnt/d/科研 User/Local AppData/OriginLab/Apps")
+    )
+    assert paths_mod.default_apps_dir() == tmp_path / "Wrong Apps"
+
+    def unavailable(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("powershell.exe unavailable")
+
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    with pytest.raises(OriginMCPError, match="Cannot verify"):
+        paths_mod.origin_profile_apps_dir()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import importlib
 import os
+import socket
 import threading
 import time
 from typing import Any
@@ -193,7 +194,9 @@ class _FakeWin32Env:
                 wndproc(hwnd, msg, wp, lp)
 
 
-def test_win32_binds_all_signatures_and_same_thread_submit_fast_path(tmp_path: Any) -> None:
+def test_win32_binds_all_signatures_and_same_thread_submit_fast_path(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """All Win32 signatures set before use; same-thread start() gets real origin_version."""
     env = _FakeWin32Env()
     disp = Win32MessagePumpDispatcher(user32=env.user32, kernel32=env.kernel32, require_win32=False)
@@ -232,6 +235,40 @@ def test_win32_binds_all_signatures_and_same_thread_submit_fast_path(tmp_path: A
         assert disp._hinstance == env.hmodule_64bit
     finally:
         server.stop()
+
+    # Invalid port is rejected before the Win32 dispatcher creates any resources.
+    invalid = Win32MessagePumpDispatcher(
+        user32=env.user32, kernel32=env.kernel32, require_win32=False
+    )
+    with pytest.raises(ValueError, match=r"0\.\.65535"):
+        OriginBridgeServer(runtime=_MinRuntime(), dispatcher=invalid, port=65536)
+    assert invalid.hwnd is None and env.registered_classes == {}
+    owned = tmp_path / "failed.json"
+    foreign = tmp_path / "foreign.json"
+    foreign.write_bytes(b'{"pid": 9999, "token": "foreign"}')
+    failed = Win32MessagePumpDispatcher(
+        user32=env.user32, kernel32=env.kernel32, require_win32=False
+    )
+    failing_server = OriginBridgeServer(
+        runtime=_MinRuntime(),
+        dispatcher=failed,
+        port=0,
+        pid=1234,
+        token="owned",
+        handshake_path=owned,
+    )
+    owned.write_bytes(b'{"pid": 1234, "token": "owned"}')
+    # Non-OSError (the old out-of-range path raised OverflowError here).
+    monkeypatch.setattr(
+        socket.socket,
+        "bind",
+        lambda *_args: (_ for _ in ()).throw(OverflowError("bind failed")),
+    )
+    with pytest.raises(OverflowError, match="bind failed"):
+        failing_server.start()
+    assert failed.hwnd is None and failed._timer_id is None
+    assert env.registered_classes == {} and not owned.exists()
+    assert foreign.exists() and not failing_server.is_running
 
 
 def test_win32_lifecycle_unique_class_and_wndproc_pinning() -> None:
