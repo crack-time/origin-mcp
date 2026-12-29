@@ -315,7 +315,7 @@ def _render_toggle_script(*, port: int, windows_handshake_path: str | None) -> s
 
 ZERO print() calls so Origin's Script Window never pops open.
 All diagnostics are written to ``bridge.log``, and user feedback uses native
-Windows ``MessageBoxW`` + system tray icon.
+Windows ``MessageBoxW``, an Origin-owned floating status pill, and a system tray icon.
 """
 
 from __future__ import annotations
@@ -346,7 +346,8 @@ from origin_mcp_bridge.wire import (  # noqa: E402
 
 def _maybe_reload_bridge() -> None:
     """Reload updated bridge modules when no bridge is currently active in-process."""
-    if _srv.get_active_bridge() is not None:
+    active = _srv.get_active_bridge()
+    if active is not None and active.is_running:
         return
     for mod_name in (
         "origin_mcp_bridge.wire",
@@ -392,14 +393,17 @@ def main() -> None:
 
     try:
         # 1. If already running (in-process or via live loopback RPC), toggle OFF cleanly.
-        if _srv.get_active_bridge() is not None:
+        active = _srv.get_active_bridge()
+        if active is not None:
+            if active.is_running:
+                _srv.stop_bridge()
+                append_bridge_log("Bridge toggled OFF (in-process).")
+                show_message_box(
+                    "{APP_NAME}",
+                    "Origin MCP Bridge 已停止\\n\\n现在可以安全关闭 Origin。",
+                )
+                return
             _srv.stop_bridge()
-            append_bridge_log("Bridge toggled OFF (in-process).")
-            show_message_box(
-                "{APP_NAME}",
-                "Origin MCP Bridge 已停止\\n\\n现在可以安全关闭 Origin。",
-            )
-            return
 
         if _stop_via_rpc(effective_hs):
             append_bridge_log("Bridge toggled OFF (loopback RPC).")
@@ -425,8 +429,8 @@ def main() -> None:
         show_message_box(
             "{APP_NAME}",
             f"Origin MCP Bridge 已启动（端口 {{bound_port}}）\\n\\n"
-            "• 当前处于在线监听状态（状态可在 Windows 系统托盘图标查看）\\n"
-            "• 再次点击 Origin MCP Bridge 图标即可停止并安全关闭 Origin",
+            "• 右上角已显示可拖动的「MCP ON」浮标（右键可停止 Bridge），系统托盘图标亦同步在线\\n"
+            "• 再次点击 Origin MCP Bridge 图标或右键浮标即可停止并安全关闭 Origin",
         )
     except Exception as exc:
         append_bridge_log(f"Toggle error: {{exc}}\\n{{traceback.format_exc()}}")

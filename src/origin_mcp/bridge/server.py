@@ -23,7 +23,7 @@ from typing import Any
 
 from origin_mcp.bridge.dispatcher import UiDispatcher, create_default_dispatcher
 from origin_mcp.bridge.runtime import EmbeddedOriginRuntime, OriginRuntime
-from origin_mcp.bridge.ux import BridgeStatusIndicator
+from origin_mcp.bridge.ux import BridgeStatusIndicator, append_bridge_log
 from origin_mcp.bridge.wire import (
     BRIDGE_VERSION,
     DEFAULT_BRIDGE_HOST,
@@ -140,11 +140,13 @@ class OriginBridgeServer:
             payload = self.handshake_payload()
             write_handshake_atomic(self._handshake_path, payload)
 
-            # Activate live UX indicator (Windows system tray icon).
+            # Activate live UX indicators (Windows system tray icon + Origin-owned floating pill).
             with contextlib.suppress(Exception):
                 self._indicator.activate(
                     port=self._bound_port,
                     tray_hwnd=getattr(self._dispatcher, "hwnd", None),
+                    main_hwnd=getattr(self._dispatcher, "main_hwnd", None),
+                    on_stop=self._stop_from_ux,
                 )
 
             self._io_thread = threading.Thread(
@@ -203,8 +205,17 @@ class OriginBridgeServer:
             "bridge_version": BRIDGE_VERSION,
         }
 
+    def _stop_from_ux(self) -> None:
+        """Gracefully stop this bridge when triggered from the floating status pill menu."""
+        append_bridge_log("Bridge stopped via floating status pill.")
+        self.stop()
+
     def stop(self) -> None:
         """Idempotently stop the TCP server, unregister UI pump, and remove ``bridge.json``."""
+        global _ACTIVE_BRIDGE
+        with _ACTIVE_LOCK:
+            if _ACTIVE_BRIDGE is self:
+                _ACTIVE_BRIDGE = None
         with self._shutdown_lock:
             if not self._running and self._server_sock is None:
                 remove_handshake_safe(self._handshake_path)
