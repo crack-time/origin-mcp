@@ -16,6 +16,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from origin_mcp.bridge.wire import replace_file_with_retry
+
 PROTOCOL_VERSION: int = 1
 DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
 DEFAULT_BRIDGE_PORT: int = 47631
@@ -247,7 +249,7 @@ def write_handshake_atomic(path: Path, info: HandshakeInfo) -> None:
             # DrvFs (/mnt/c) may ignore POSIX chmod; safe to continue.
             with contextlib.suppress(OSError):
                 os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
+        replace_file_with_retry(tmp_path, path)
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)

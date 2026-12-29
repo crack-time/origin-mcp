@@ -8,6 +8,8 @@ import logging
 import ntpath
 import os
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -16,6 +18,8 @@ from typing import Any
 
 import pytest
 
+from origin_mcp import bridge_client as bridge_client_mod
+from origin_mcp import protocol as protocol_mod
 from origin_mcp import wsl_path
 from origin_mcp.bridge import ux as bridge_ux
 from origin_mcp.bridge import wire as bridge_wire
@@ -23,10 +27,16 @@ from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.installer import APP_NAME, START_APP_NAME, install_bridge_apps
 from origin_mcp.bridge.server import OriginBridgeServer
 from origin_mcp.bridge.ux import default_bridge_log_path
-from origin_mcp.bridge.wire import default_bridge_handshake_path
+from origin_mcp.bridge.wire import default_bridge_handshake_path, write_handshake_atomic
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.cli import _configure_stdio_utf8
 from origin_mcp.cli import main as cli_main
+from origin_mcp.protocol import (
+    ErrorCode,
+    HandshakeInfo,
+    OriginMCPError,
+)
+from origin_mcp.protocol import write_handshake_atomic as write_protocol_handshake_atomic
 from origin_mcp.server import TOOL_NAMES, create_server
 from origin_mcp.tools import implementations as impl
 from origin_mcp.tools.models import (
@@ -40,6 +50,9 @@ from origin_mcp.tools.models import (
     RowRangeSpec,
 )
 from origin_mcp.wsl_path import (
+    _cleanup_staging_dir,
+    _safe_filename,
+    _to_windows_short_path,
     default_apps_dir,
     default_handshake_path,
     default_preview_dir,
@@ -127,11 +140,21 @@ def test_windows_default_paths_use_windows_env_vars_never_mnt_or_tmp(
     _forbid_wslpath(monkeypatch)
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(os, "name", "nt")
+
+    existing_dirs = {
+        r"C:\Users\alice\AppData\Local\Temp",
+        r"C:\Users\alice\AppData\Local\TempFallback",
+    }
+
+    class _MockWindowsPath(PureWindowsPath):
+        def is_dir(self) -> bool:
+            return str(self) in existing_dirs
+
     # On a Linux host, pathlib.WindowsPath cannot be constructed directly when os.name == "nt";
-    # substituting PureWindowsPath exercises genuine Windows path joining and separator semantics.
-    monkeypatch.setattr(wsl_path, "Path", PureWindowsPath)
-    monkeypatch.setattr(bridge_wire, "Path", PureWindowsPath)
-    monkeypatch.setattr(bridge_ux, "Path", PureWindowsPath)
+    # substituting a PureWindowsPath subclass exercises genuine Windows path & is_dir() semantics.
+    monkeypatch.setattr(wsl_path, "Path", _MockWindowsPath)
+    monkeypatch.setattr(bridge_wire, "Path", _MockWindowsPath)
+    monkeypatch.setattr(bridge_ux, "Path", _MockWindowsPath)
     monkeypatch.setenv("USERNAME", "alice")
     monkeypatch.setenv("USERPROFILE", r"C:\Users\alice")
     monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\alice\AppData\Local")
@@ -665,3 +688,321 @@ def test_all_12_tools_end_to_end_simulated_win_to_win(
     finally:
         dispatcher.resume()
         server.stop()
+
+
+# ---------------------------------------------------------------------------
+# 8. Blind-review regression tests (H1, H2, H3, M1, M2, L1)
+# ---------------------------------------------------------------------------
+
+
+def test_h1_readonly_source_staging_and_readonly_cleanup_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H1: copyfile avoids inheriting read-only bits, and cleanup clears read-only before retry."""
+    _clear_origin_env(monkeypatch)
+    _forbid_wslpath(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    win_temp = tmp_path / "WinTemp"
+    win_temp.mkdir()
+    monkeypatch.setenv("TEMP", str(win_temp))
+
+    src = tmp_path / "readonly_raw.csv"
+    src.write_text("x,y\n1,2\n", encoding="utf-8")
+    os.chmod(src, stat.S_IREAD)
+
+    try:
+        with stage_file_for_origin(src) as staged:
+            # Staged copy must be owner-writable (not inheriting 0o444 read-only mode).
+            mode = staged.staged_local_path.stat().st_mode
+            assert bool(mode & stat.S_IWRITE)
+            staged_dir = staged.staging_dir
+        assert not staged_dir.exists()
+    finally:
+        os.chmod(src, stat.S_IREAD | stat.S_IWRITE)
+
+    # Simulate a read-only file inside a staging dir causing initial PermissionError on rmtree.
+    ro_dir = win_temp / "origin-mcp-staging" / "ro_case"
+    ro_sub = ro_dir / "nested"
+    ro_sub.mkdir(parents=True)
+    ro_file = ro_sub / "locked.csv"
+    ro_file.write_text("a,b\n", encoding="utf-8")
+    os.chmod(ro_file, stat.S_IREAD)
+
+    real_rmtree = shutil.rmtree
+    calls = {"n": 0}
+
+    def _fail_until_writable(path: Any, *args: Any, **kwargs: Any) -> None:
+        if not kwargs.get("ignore_errors", False):
+            calls["n"] += 1
+            if not (ro_file.stat().st_mode & stat.S_IWRITE):
+                raise PermissionError(13, "WinError 5: Access is denied")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", _fail_until_writable)
+    _cleanup_staging_dir(ro_dir)
+    assert calls["n"] == 2
+    assert not ro_dir.exists()
+
+
+def test_h2_unified_windows_temp_resolution_with_tmpdir_and_invalid_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H2: TMPDIR does not split handshake paths; missing TEMP cleanly falls back to valid TMP."""
+    _clear_origin_env(monkeypatch)
+    _forbid_wslpath(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    tmpdir_dir = tmp_path / "GitBashTmpDir"
+    temp_dir = tmp_path / "WinTemp"
+    tmp_dir = tmp_path / "WinTmpFallback"
+    tmpdir_dir.mkdir()
+    temp_dir.mkdir()
+    tmp_dir.mkdir()
+
+    # Case A: TMPDIR is set alongside valid TEMP -> all helpers agree on TEMP (not TMPDIR).
+    monkeypatch.setenv("TMPDIR", str(tmpdir_dir))
+    monkeypatch.setenv("TEMP", str(temp_dir))
+    monkeypatch.setenv("TMP", str(tmp_dir))
+
+    assert default_windows_temp_dir() == temp_dir
+    assert default_preview_dir() == temp_dir / "origin-mcp-previews"
+    assert default_handshake_path() == temp_dir / "origin-mcp" / "bridge.json"
+    assert default_bridge_handshake_path() == temp_dir / "origin-mcp" / "bridge.json"
+    assert default_bridge_log_path() == temp_dir / "origin-mcp" / "bridge.log"
+
+    # Case B: TEMP points to a non-existent directory -> all helpers fall back to valid TMP.
+    monkeypatch.setenv("TEMP", str(tmp_path / "DoesNotExistTemp"))
+    assert default_windows_temp_dir() == tmp_dir
+    assert default_preview_dir() == tmp_dir / "origin-mcp-previews"
+    assert default_handshake_path() == tmp_dir / "origin-mcp" / "bridge.json"
+    assert default_bridge_handshake_path() == tmp_dir / "origin-mcp" / "bridge.json"
+    assert default_bridge_log_path() == tmp_dir / "origin-mcp" / "bridge.log"
+
+
+def test_h3_os_replace_retries_and_install_bridge_replace_error_wrapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """H3: Transient PermissionError retries on os.replace & install-bridge; persistent wraps."""
+    _clear_origin_env(monkeypatch)
+    _forbid_wslpath(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    # 3a. Transient PermissionError on os.replace recovers in bridge/wire.py and protocol.py.
+    real_replace = os.replace
+    replace_calls = {"n": 0}
+
+    def _flaky_replace(src: Any, dst: Any) -> None:
+        replace_calls["n"] += 1
+        if replace_calls["n"] in (1, 2, 4):
+            raise PermissionError(13, "WinError 32: file locked by antivirus")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _flaky_replace)
+
+    hs1 = tmp_path / "wire_bridge.json"
+    write_handshake_atomic(hs1, {"ok": True})
+    assert hs1.is_file()
+    assert replace_calls["n"] == 3
+
+    hs2 = tmp_path / "proto_bridge.json"
+    info = HandshakeInfo(
+        port=47631,
+        token="a" * 64,
+        pid=1234,
+        started_at="2026-12-29T00:00:00Z",
+    )
+    write_protocol_handshake_atomic(hs2, info)
+    assert hs2.is_file()
+    assert replace_calls["n"] == 5
+
+    # Restore os.replace for installer tests below
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    # 3b. install_bridge_apps(replace=True) recovers from transient PermissionError + readonly file
+    apps_dir = tmp_path / "Apps"
+    install_bridge_apps(apps_dir, replace=True)
+    ro_script = apps_dir / APP_NAME / "toggle_bridge.py"
+    os.chmod(ro_script, stat.S_IREAD)
+
+    real_rmtree = shutil.rmtree
+    rm_calls = {"n": 0}
+
+    def _transient_rm(path: Any, *args: Any, **kwargs: Any) -> None:
+        rm_calls["n"] += 1
+        if rm_calls["n"] == 1:
+            raise PermissionError(13, "WinError 5: transient lock")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", _transient_rm)
+    res = install_bridge_apps(apps_dir, replace=True)
+    assert res.app_dir == apps_dir / APP_NAME
+    assert rm_calls["n"] == 2
+
+    # 3c. Persistent PermissionError raises OriginMCPError(PATH_STAGING_ERROR) + clean CLI JSON
+    def _always_fail_rm(path: Any, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError(13, "WinError 32: Origin holds file open")
+
+    monkeypatch.setattr(shutil, "rmtree", _always_fail_rm)
+    with pytest.raises(OriginMCPError) as exc_info:
+        install_bridge_apps(apps_dir, replace=True)
+    assert exc_info.value.code == ErrorCode.PATH_STAGING_ERROR
+    assert exc_info.value.hint is not None
+    assert "Origin" in exc_info.value.hint
+
+    rc = cli_main(["install-bridge", "--apps-dir", str(apps_dir), "--replace"])
+    assert rc == 1
+    err_payload = json.loads(capsys.readouterr().err)
+    assert err_payload["ok"] is False
+    assert err_payload["error"]["code"] == "PATH_STAGING_ERROR"
+
+
+def test_m1_short_path_fallback_and_doctor_ascii_safe_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M1: GetShortPathNameW converts non-ASCII Windows paths and doctor flags non-ASCII TEMP."""
+    _clear_origin_env(monkeypatch)
+    _forbid_wslpath(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    short_result = r"C:\Users\ZHANGS~1\AppData\Local\Temp\origin-mcp-staging\abc\staged_file.csv"
+
+    class _ShortNameFn:
+        def __init__(self, target: str) -> None:
+            self._target = target
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, long_path: str, buf: Any, buf_len: int) -> int:
+            assert self.argtypes is not None and self.restype is not None
+            if not self._target:
+                return 0
+            if buf is None or buf_len == 0:
+                return len(self._target) + 1
+            buf.value = self._target
+            return len(self._target)
+
+    class _FakeKernel32:
+        def __init__(self, target: str) -> None:
+            self.GetShortPathNameW = _ShortNameFn(target)
+
+    non_ascii_win = r"C:\Users\张三\AppData\Local\Temp\origin-mcp-staging\abc\staged_file.csv"
+    converted = _to_windows_short_path(non_ascii_win, kernel32=_FakeKernel32(short_result))
+    assert converted == short_result
+    assert converted.isascii()
+
+    # If 8.3 short names are disabled (returns 0), returns original path cleanly.
+    unchanged = _to_windows_short_path(non_ascii_win, kernel32=_FakeKernel32(""))
+    assert unchanged == non_ascii_win
+
+    # Verify doctor reports windows_temp_ascii_safe=True for ASCII TEMP and False + hint otherwise.
+    ascii_temp = tmp_path / "AsciiTemp"
+    ascii_temp.mkdir()
+    monkeypatch.setenv("TEMP", str(ascii_temp))
+    cli_main(["doctor"])
+    doc_ascii = json.loads(capsys.readouterr().out)
+    assert doc_ascii["windows_temp_ascii_safe"] is True
+    assert "windows_temp_hint" not in doc_ascii
+
+    zh_temp = tmp_path / "张三Temp"
+    zh_temp.mkdir()
+    monkeypatch.setenv("TEMP", str(zh_temp))
+    cli_main(["doctor"])
+    doc_zh = json.loads(capsys.readouterr().out)
+    assert doc_zh["windows_temp_ascii_safe"] is False
+    assert r"ORIGIN_MCP_TEMP_DIR=C:\OriginMCPTemp" in doc_zh["windows_temp_hint"]
+
+
+def test_m2_winsock_oserror_maps_to_bridge_unreachable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M2: Non-ConnectionError Winsock OSError (e.g. WSAENETRESET 10052) -> BRIDGE_UNREACHABLE."""
+    hs_path = tmp_path / "bridge.json"
+    info = HandshakeInfo(
+        port=47631,
+        token="b" * 64,
+        pid=4321,
+        started_at="2026-12-29T00:00:00Z",
+    )
+    protocol_mod.write_handshake_atomic(hs_path, info)
+
+    class _DummySocket:
+        def __enter__(self) -> _DummySocket:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def settimeout(self, _t: float) -> None:
+            return None
+
+    monkeypatch.setattr(socket, "create_connection", lambda *_a, **_kw: _DummySocket())
+
+    def _raise_wsaenetreset(*_a: Any, **_kw: Any) -> None:
+        raise OSError(10052, "WSAENETRESET: Network dropped connection on reset")
+
+    monkeypatch.setattr(bridge_client_mod, "send_frame", _raise_wsaenetreset)
+
+    client = OriginBridgeClient(handshake_path=hs_path)
+    with pytest.raises(OriginMCPError) as exc_info:
+        client.heartbeat()
+    assert exc_info.value.code == ErrorCode.BRIDGE_UNREACHABLE
+    assert "WSAENETRESET" in exc_info.value.message
+
+
+def test_l1_windows_path_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """L1: Whitespace stripping, /// vs // UNC, root USERPROFILE, reserved names, drive-only env."""
+    _clear_origin_env(monkeypatch)
+    _forbid_wslpath(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "name", "nt")
+
+    class _MockWinPath(PureWindowsPath):
+        @classmethod
+        def home(cls) -> _MockWinPath:
+            return cls(r"C:\Users\fallback")
+
+    monkeypatch.setattr(wsl_path, "Path", _MockWinPath)
+
+    # 1. Whitespace-only path rejected; surrounding whitespace stripped
+    with pytest.raises(OriginMCPError) as exc_info:
+        wsl_to_windows_path("   ")
+    assert exc_info.value.code == ErrorCode.PATH_STAGING_ERROR
+    assert wsl_to_windows_path("  C:/Users/alice/a.csv  ") == r"C:\Users\alice\a.csv"
+
+    # 2. Forward-slash UNC ("//server/share") works, while "///foo/bar" is NOT treated as UNC
+    assert wsl_to_windows_path("//fileserver/share/data.csv") == r"\\fileserver\share\data.csv"
+    monkeypatch.setattr(
+        os.path,
+        "abspath",
+        lambda p: ntpath.normpath(ntpath.join(r"C:\Work", str(p).lstrip("/").replace("/", "\\"))),
+    )
+    triple = wsl_to_windows_path("///foo/bar")
+    assert not triple.startswith(r"\\")
+
+    # 3. USERPROFILE="C:\\" falls through cleanly instead of returning ""
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.setenv("USERPROFILE", "C:\\")
+    assert detect_windows_user() == "fallback"
+
+    # 4. Windows reserved device names get prefixed with staged_
+    assert _safe_filename("CON.csv") == "staged_CON.csv"
+    assert _safe_filename("nul.dat") == "staged_nul.dat"
+    assert _safe_filename("COM1.txt") == "staged_COM1.txt"
+    assert _safe_filename("lpt9.csv") == "staged_lpt9.csv"
+    assert _safe_filename("AUX.extra.csv") == "staged_AUX.extra.csv"
+    assert _safe_filename("PRN.csv") == "staged_PRN.csv"
+
+    # 5. Drive-only env var (" C: ") becomes root "C:\\", not drive-relative "C:origin-mcp"
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", "  C:  ")
+    assert str(default_windows_temp_dir()) == "C:\\"
+    assert str(default_handshake_path()) == r"C:\origin-mcp\bridge.json"

@@ -14,7 +14,7 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 - **Indistinguishable UI freezes**: Modal dialogs inside Origin block the COM/UI thread indefinitely, making a paused dialog look like a dead socket.
 - **Destructive defaults**: Accidental overwrites of `.opju` files or destructive graph merges break iterative manuscript preparation.
 
-`origin-mcp` replaces ad-hoc LabTalk guesswork with **12 strongly typed Pydantic v2 MCP tools**, a **14-rule pre-flight LabTalk static syntax guard**, **mandatory post-operation readback verification**, and a **two-thread zero-dependency Windows bridge** that separates network liveness from Origin UI-thread execution.
+`origin-mcp` replaces ad-hoc LabTalk guesswork with **12 strongly typed Pydantic v2 MCP tools**, a **15-rule pre-flight LabTalk static syntax guard**, **mandatory post-operation readback verification**, and a **two-thread zero-dependency Windows bridge** that separates network liveness from Origin UI-thread execution.
 
 ---
 
@@ -26,7 +26,7 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 |   FastMCP stdio server (`origin-mcp`, 12 typed tools)             |
 |   - protocol.py      : v1 4-byte length-prefixed JSON + auth      |
 |   - wsl_path.py      : Win-to-Win & WSL<->Win paths + staging     |
-|   - labtalk.py       : unit/color converters + 14-rule guard      |
+|   - labtalk.py       : unit/color converters + 15-rule guard      |
 |   - bridge_client.py : TCP client + heartbeat UI-block detection  |
 +---------------------------------+---------------------------------+
                                   | TCP 127.0.0.1:47631 (ephemeral fallback on WinError 10013)
@@ -41,7 +41,7 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 |   - UI Thread Pump   : Win32 HWND_MESSAGE + 50 ms SetTimer        |
 |                        watchdog + IsWindowEnabled modal-dialog    |
 |                        guard + serialized `originpro` calls       |
-|   - Log Capture      : hidden Notes `type.redirection = 2`        |
+|   - Log Capture      : in-memory `%Z` (`type.redirection = 2048`) |
 +-------------------------------------------------------------------+
 ```
 
@@ -53,7 +53,7 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 - **Zero-drift multi-layer labels**: `origin_place_labels` isolates `pfit2l margin:=tight` in its own dedicated bridge round-trip, creates labels in a subsequent round-trip using 2-step `label -s -n <name> <text>;` (avoiding `-a`/`-n` collisions), converts uniform physical `dy_mm` offsets across panels with different Y spans, and reads back every label's `.x`/`.y` to raise `LABEL_DRIFT_DETECTED` on drift.
 - **Mandatory data-binding readback**: `origin_compose_figure` locks `layer.unit = 4` (mm) and `layer.fixed = 1`, plots by exact `<BookShortName>_<Col>`, and reads back `xof(%C)` and `%C` (first/mid/last samples) to raise `DATA_BINDING_MISMATCH` if a stale dataset was bound.
 - **Atomic cross-platform staging (Win-to-Win & WSL-to-Win)**: `origin_import_table`, `origin_render_preview`, and `origin_export_figure` automatically detect native Windows (`win-to-win`) vs WSL (`wsl-to-win`), stage non-ASCII/long paths through `%TEMP%\origin-mcp-staging` with safe ASCII filenames, write default previews to `%TEMP%\origin-mcp-previews` on Windows (or `/tmp/origin-mcp-previews` on WSL), and clean up with transient Windows file-lock retry in `finally`.
-- **Non-destructive by default**: Never auto-saves or overwrites `.opju`; `origin_merge_graphs` defaults to `keep_sources=True`; `origin_export_figure` defaults to PNG-only (`formats=["png"]`, with PDF emitted only when explicitly requested).
+- **Non-destructive by default**: Never auto-saves or overwrites `.opju`; `origin_merge_graphs` defaults to `keep_sources=True`; `origin_export_figure` defaults to PNG-only (`fmt="png"`, with `fmt="pdf"` emitted only when explicitly requested).
 
 ---
 
@@ -72,7 +72,7 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 | 9 | `origin_merge_graphs` | Non-destructive `merge_graph` (`keep_sources=True` default, `+char(10)$+` delimiter, grid layout) |
 | 10 | `origin_render_preview` | Activate graph, export PNG preview to a local path (`%TEMP%\origin-mcp-previews` on Windows), return physical mm/cm + PNG pixel dimensions for visual QA |
 | 11 | `origin_export_figure` | Export publication PNG (default PNG-only; explicit PDF supported) at specified DPI with verified output dimensions |
-| 12 | `origin_run_labtalk` | Escape hatch with hidden-Notes `type` log capture, 14-rule pre-flight static syntax guard (`allow_unsafe=False` default), and UI-block detection |
+| 12 | `origin_run_labtalk` | Escape hatch with in-memory `%Z` (`type.redirection = 2048`) log capture, 15-rule pre-flight static syntax guard (`allow_unsafe=False` default), and UI-block detection |
 
 ---
 
@@ -197,7 +197,7 @@ origin-mcp status --stop
 | --- | --- |
 | `ORIGIN_MCP_BRIDGE_HANDSHAKE` | Explicit path to `bridge.json` handshake file |
 | `ORIGIN_MCP_BRIDGE_PORT` | Preferred Windows loopback port (default: `47631`) |
-| `ORIGIN_MCP_TEMP_DIR` | Windows Temp directory used for staging and default handshake |
+| `ORIGIN_MCP_TEMP_DIR` | Windows Temp directory used for staging and default handshake (on Windows accounts with non-ASCII usernames such as `C:\Users\张三`, set e.g. `C:\OriginMCPTemp` if 8.3 short paths are disabled; verified by `origin-mcp doctor` via `windows_temp_ascii_safe`) |
 | `ORIGIN_MCP_PREVIEW_DIR` | Directory used for default `origin_render_preview` PNG cache |
 | `ORIGIN_MCP_APPS_DIR` | Target OriginLab `Apps` directory for `install-bridge` |
 | `ORIGIN_MCP_WIN_USER` | Windows username override (primarily for WSL auto-detection from `/mnt/c/Users`) |

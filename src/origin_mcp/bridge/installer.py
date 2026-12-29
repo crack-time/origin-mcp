@@ -9,15 +9,16 @@ import os
 import shutil
 import struct
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
+from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT, replace_file_with_retry
 from origin_mcp.protocol import ErrorCode, OriginMCPError
-from origin_mcp.wsl_path import to_origin_windows_path
+from origin_mcp.wsl_path import _clear_readonly_tree, to_origin_windows_path
 
 APP_NAME = "Origin MCP Bridge"
 APP_PKG_ID = 98700
@@ -580,13 +581,73 @@ def _upsert_opx_list_xml(apps_dir: Path, *, app_files: list[Path]) -> Path:
             handle.write(xml_bytes)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, opx_path)
+        replace_file_with_retry(tmp_path, opx_path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise OriginMCPError(
+            ErrorCode.PATH_STAGING_ERROR,
+            f"Failed to update OPXList.xml at '{opx_path}': {exc}",
+            details={"opx_list_path": str(opx_path)},
+            hint=(
+                "Stop Origin MCP Bridge or close Origin before re-running install-bridge --replace."
+            ),
+        ) from exc
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
 
     return opx_path
+
+
+_WINDOWS_TRANSIENT_WINERRORS = frozenset({5, 32, 33})
+
+
+def _remove_existing_path_with_retry(
+    path: Path,
+    *,
+    retries: int = 5,
+    retry_delay_s: float = 0.05,
+) -> None:
+    """Remove an existing bridge folder/file, clearing read-only bits and retrying brief locks."""
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            _clear_readonly_tree(path)
+            if attempt >= attempts - 1:
+                raise OriginMCPError(
+                    ErrorCode.PATH_STAGING_ERROR,
+                    f"Failed to remove existing Origin bridge path '{path}': {exc}",
+                    details={"path": str(path)},
+                    hint=(
+                        "Stop Origin MCP Bridge or close Origin before re-running "
+                        "install-bridge --replace."
+                    ),
+                ) from exc
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror in _WINDOWS_TRANSIENT_WINERRORS and attempt < attempts - 1:
+                _clear_readonly_tree(path)
+            else:
+                raise OriginMCPError(
+                    ErrorCode.PATH_STAGING_ERROR,
+                    f"Failed to remove existing Origin bridge path '{path}': {exc}",
+                    details={"path": str(path)},
+                    hint=(
+                        "Stop Origin MCP Bridge or close Origin before re-running "
+                        "install-bridge --replace."
+                    ),
+                ) from exc
+        time.sleep(retry_delay_s * (attempt + 1))
 
 
 def install_bridge_apps(
@@ -630,23 +691,42 @@ def install_bridge_apps(
     removed: list[Path] = []
     if replace:
         for path in existing:
-            if path.is_dir():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
+            _remove_existing_path_with_retry(path)
             removed.append(path)
 
     bridge_src_dir = Path(__file__).resolve().parent
     created: list[Path] = []
 
     def _write_bytes(path: Path, data: bytes) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        except OSError as exc:
+            raise OriginMCPError(
+                ErrorCode.PATH_STAGING_ERROR,
+                f"Failed to write Origin bridge file '{path}': {exc}",
+                details={"path": str(path)},
+                hint=(
+                    "Stop Origin MCP Bridge or close Origin before re-running "
+                    "install-bridge --replace."
+                ),
+            ) from exc
         created.append(path)
 
     def _write_text(path: Path, text: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8", newline="")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8", newline="")
+        except OSError as exc:
+            raise OriginMCPError(
+                ErrorCode.PATH_STAGING_ERROR,
+                f"Failed to write Origin bridge file '{path}': {exc}",
+                details={"path": str(path)},
+                hint=(
+                    "Stop Origin MCP Bridge or close Origin before re-running "
+                    "install-bridge --replace."
+                ),
+            ) from exc
         created.append(path)
 
     app_dir.mkdir(parents=True, exist_ok=True)

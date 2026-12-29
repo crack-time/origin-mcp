@@ -118,7 +118,7 @@ class OriginBridgeClient:
                 raise TimeoutError(
                     f"RPC '{method}' timed out after {socket_timeout_s:.2f}s."
                 ) from exc
-            except ConnectionError as exc:
+            except OSError as exc:
                 raise OriginMCPError(
                     ErrorCode.BRIDGE_UNREACHABLE,
                     f"Connection to Origin bridge dropped during '{method}': {exc}",

@@ -103,6 +103,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     preview_dir = default_preview_dir()
     apps_dir = default_apps_dir()
     runtime_mode = detect_runtime_mode()
+    temp_ascii_safe = str(temp_dir).isascii()
 
     report: dict[str, Any] = {
         "version": __version__,
@@ -114,6 +115,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "windows_user": detect_windows_user(),
         "windows_temp_dir": str(temp_dir),
         "windows_temp_exists": temp_dir.is_dir(),
+        "windows_temp_ascii_safe": temp_ascii_safe,
         "preview_dir": str(preview_dir),
         "apps_dir": str(apps_dir),
         "apps_dir_exists": apps_dir.is_dir(),
@@ -123,6 +125,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "origin_status": None,
         "healthy": False,
     }
+    if not temp_ascii_safe:
+        report["windows_temp_hint"] = (
+            "Windows Temp path contains non-ASCII characters; set "
+            r"ORIGIN_MCP_TEMP_DIR=C:\OriginMCPTemp so Origin always receives pure-ASCII paths."
+        )
 
     client = OriginBridgeClient(handshake_path=hs_path)
     try:

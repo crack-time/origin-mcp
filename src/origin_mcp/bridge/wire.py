@@ -13,7 +13,9 @@ import os
 import secrets
 import socket
 import struct
+import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
 DEFAULT_BRIDGE_PORT: int = 47631
 MAX_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 _HEADER_STRUCT = struct.Struct(">I")
+_WINDOWS_TRANSIENT_WINERRORS = frozenset({5, 32, 33})
 
 
 class WireError(Exception):
@@ -120,15 +123,59 @@ def recv_frame(sock: socket.socket, *, max_bytes: int = MAX_FRAME_BYTES) -> dict
     return decoded
 
 
+def _normalize_drive_only(value: str) -> str:
+    """Prevent drive-only env values like ``'C:'`` from becoming drive-relative paths."""
+    if len(value) == 2 and value[0].isalpha() and value[1] == ":":
+        return f"{value}\\"
+    return value
+
+
+def default_bridge_temp_dir() -> Path:
+    """Resolve the bridge temp directory identically to ``wsl_path.default_windows_temp_dir``."""
+    temp_override = (os.environ.get("ORIGIN_MCP_TEMP_DIR") or "").strip()
+    if temp_override:
+        return Path(_normalize_drive_only(temp_override))
+    if sys.platform == "win32" or os.name == "nt":
+        for var in ("TEMP", "TMP"):
+            raw = (os.environ.get(var) or "").strip()
+            if not raw:
+                continue
+            candidate = Path(_normalize_drive_only(raw))
+            with contextlib.suppress(OSError):
+                if candidate.is_dir():
+                    return candidate
+    return Path(tempfile.gettempdir())
+
+
 def default_bridge_handshake_path() -> Path:
     """Return the default handshake path on the host where the bridge runs."""
-    override = os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE")
+    override = (os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE") or "").strip()
     if override:
-        return Path(override)
-    temp_override = os.environ.get("ORIGIN_MCP_TEMP_DIR")
-    if temp_override:
-        return Path(temp_override) / "origin-mcp" / "bridge.json"
-    return Path(tempfile.gettempdir()) / "origin-mcp" / "bridge.json"
+        return Path(_normalize_drive_only(override))
+    return default_bridge_temp_dir() / "origin-mcp" / "bridge.json"
+
+
+def replace_file_with_retry(
+    src: Path,
+    dst: Path,
+    *,
+    retries: int = 5,
+    retry_delay_s: float = 0.05,
+) -> None:
+    """Atomically replace *dst* with *src*, retrying brief Windows sharing violations."""
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= attempts - 1:
+                raise
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror not in _WINDOWS_TRANSIENT_WINERRORS or attempt >= attempts - 1:
+                raise
+        time.sleep(retry_delay_s * (attempt + 1))
 
 
 def write_handshake_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -145,7 +192,7 @@ def write_handshake_atomic(path: Path, payload: dict[str, Any]) -> None:
         if os.name == "posix":
             with contextlib.suppress(OSError):
                 os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
+        replace_file_with_retry(tmp_path, path)
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
