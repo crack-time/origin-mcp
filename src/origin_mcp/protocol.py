@@ -30,6 +30,8 @@ class ErrorCode(StrEnum):
 
     ORIGIN_UI_BLOCKED = "ORIGIN_UI_BLOCKED"
     BRIDGE_UNREACHABLE = "BRIDGE_UNREACHABLE"
+    AMBIGUOUS_ORIGIN_TARGET = "AMBIGUOUS_ORIGIN_TARGET"
+    ORIGIN_TARGET_NOT_FOUND = "ORIGIN_TARGET_NOT_FOUND"
     AUTH_FAILED = "AUTH_FAILED"
     LABTALK_SYNTAX_ERROR = "LABTALK_SYNTAX_ERROR"
     LABTALK_RUNTIME_ERROR = "LABTALK_RUNTIME_ERROR"
@@ -107,16 +109,23 @@ class OriginMCPError(Exception):
 class HandshakeInfo(BaseModel):
     """Bridge discovery handshake written atomically by the Windows Origin bridge."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     protocol_version: int = Field(default=PROTOCOL_VERSION, ge=1)
+    instance_id: str | None = None
     host: str = Field(default=DEFAULT_BRIDGE_HOST, min_length=1)
     port: int = Field(ge=1, le=65535)
     token: str = Field(min_length=16)
     pid: int = Field(ge=1)
     origin_version: str = Field(default="unknown")
+    initial_project_path: str = Field(default="")
     started_at: str = Field(min_length=1)
     bridge_version: str = Field(default="0.1.0")
+
+    @property
+    def resolved_instance_id(self) -> str:
+        """Stable identifier for this Origin instance (defaults to ``pid:<pid>``)."""
+        return self.instance_id or f"pid:{self.pid}"
 
 
 class BridgeRequest(BaseModel):

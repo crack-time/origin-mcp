@@ -38,6 +38,7 @@ class UiHealthSnapshot:
     ui_blocked: bool
     modal_dialog_title: str | None
     last_ui_tick_age_s: float
+    main_window_title: str = ""
 
 
 class _WorkItem(Generic[T]):
@@ -251,6 +252,7 @@ class Win32MessagePumpDispatcher(UiDispatcher):
     """
 
     WM_DESTROY = 0x0002
+    WM_ENDSESSION = 0x0016
     WM_NCDESTROY = 0x0082
     WM_TIMER = 0x0113
     WM_APP_WORK = 0x8001
@@ -270,11 +272,13 @@ class Win32MessagePumpDispatcher(UiDispatcher):
         user32: Any | None = None,
         kernel32: Any | None = None,
         require_win32: bool = True,
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self._watchdog_ms = watchdog_ms
         self._injected_user32 = user32
         self._injected_kernel32 = kernel32
         self._require_win32 = require_win32
+        self._on_shutdown = on_shutdown
 
         self._queue: queue.Queue[_WorkItem[Any]] = queue.Queue()
         self._lock = threading.Lock()
@@ -284,6 +288,7 @@ class Win32MessagePumpDispatcher(UiDispatcher):
         self._ui_busy_since: float | None = None
         self._ui_blocked = False
         self._modal_dialog_title: str | None = None
+        self._main_window_title: str = ""
         self._last_tick = time.monotonic()
 
         self._hwnd: int | None = None
@@ -302,7 +307,7 @@ class Win32MessagePumpDispatcher(UiDispatcher):
 
     @property
     def hwnd(self) -> int | None:
-        """Return the hidden message-only window handle used for UI dispatch and tray icon."""
+        """Return the hidden message-only window handle used for UI dispatch."""
         with self._lock:
             return self._hwnd
 
@@ -312,6 +317,11 @@ class Win32MessagePumpDispatcher(UiDispatcher):
         if self._main_hwnd is None and self._user32 is not None:
             self._main_hwnd = self._find_origin_main_window()
         return self._main_hwnd
+
+    def set_on_shutdown(self, callback: Callable[[], None] | None) -> None:
+        """Register an optional shutdown callback invoked on Windows ``WM_ENDSESSION``."""
+        with self._lock:
+            self._on_shutdown = callback
 
     def _bind_win32_api(self, user32: Any, kernel32: Any) -> None:
         """Declare exact x64-safe ``argtypes`` and ``restype`` for every Win32 API used."""
@@ -419,6 +429,7 @@ class Win32MessagePumpDispatcher(UiDispatcher):
 
         self._ui_thread_id = int(kernel32.GetCurrentThreadId())
         self._main_hwnd = self._find_origin_main_window()
+        self._refresh_main_window_title()
 
         def _wndproc(hwnd: Any, msg: int, wp: int, lp: int) -> int:
             try:
@@ -430,6 +441,14 @@ class Win32MessagePumpDispatcher(UiDispatcher):
                     return 0
                 if msg == self.WM_APP_STOP:
                     self._teardown_on_ui_thread()
+                    return 0
+                if msg == self.WM_ENDSESSION:
+                    if wp:
+                        with self._lock:
+                            cb = self._on_shutdown
+                        if cb is not None:
+                            with contextlib.suppress(Exception):
+                                cb()
                     return 0
                 if msg == self.WM_NCDESTROY:
                     hwnd_key = int(hwnd) if hwnd else None
@@ -557,9 +576,23 @@ class Win32MessagePumpDispatcher(UiDispatcher):
                 title = buf.value
         return True, title or "Modal dialog active"
 
+    def _refresh_main_window_title(self) -> str:
+        """Read Origin's main window title on the UI thread for lock-free heartbeat snapshots."""
+        if self._user32 is None or self._main_hwnd is None:
+            return self._main_window_title
+        if not self._user32.IsWindow(ctypes.c_void_p(self._main_hwnd)):
+            return self._main_window_title
+        buf = ctypes.create_unicode_buffer(512)
+        nchars = int(self._user32.GetWindowTextW(ctypes.c_void_p(self._main_hwnd), buf, 512))
+        title = buf.value if nchars > 0 else ""
+        with self._lock:
+            self._main_window_title = title
+        return title
+
     def _on_ui_tick(self, *, drain: bool) -> None:
         now = time.monotonic()
         blocked, dialog_title = self._check_modal_dialog()
+        self._refresh_main_window_title()
         with self._lock:
             self._last_tick = now
             self._ui_blocked = blocked
@@ -686,6 +719,7 @@ class Win32MessagePumpDispatcher(UiDispatcher):
                 ui_blocked=self._ui_blocked,
                 modal_dialog_title=self._modal_dialog_title,
                 last_ui_tick_age_s=round(tick_age, 3),
+                main_window_title=self._main_window_title,
             )
 
 

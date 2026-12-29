@@ -13,21 +13,23 @@ from typing import Any
 
 from origin_mcp import __version__
 from origin_mcp.bridge.installer import install_bridge_apps
-from origin_mcp.bridge.wire import DEFAULT_BRIDGE_PORT
+from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.paths import (
     default_apps_dir,
     default_handshake_path,
+    default_instances_dir,
     default_preview_dir,
     default_windows_temp_dir,
     detect_runtime_mode,
     detect_windows_user,
+    explicit_handshake_path,
     is_windows,
     is_windows_path,
     is_wsl,
     to_local_path,
 )
-from origin_mcp.protocol import OriginMCPError
+from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.server import create_server
 from origin_mcp.tools.implementations import origin_status
 
@@ -84,11 +86,24 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_version_tuple(version: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for seg in version.strip().split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     hs = _resolve_cli_path(args.handshake) if args.handshake else None
     client = OriginBridgeClient(handshake_path=hs)
     try:
-        st = origin_status(client, stop_bridge=bool(args.stop), timeout_s=float(args.timeout))
+        st = origin_status(
+            client,
+            target=args.target,
+            stop_bridge=bool(args.stop),
+            timeout_s=float(args.timeout),
+        )
     except OriginMCPError as exc:
         print(json.dumps({"ok": False, "error": exc.to_dict()}, indent=2))
         return 1
@@ -98,13 +113,16 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    hs_path = _resolve_cli_path(args.handshake) if args.handshake else default_handshake_path()
+    explicit_hs = _resolve_cli_path(args.handshake) if args.handshake else explicit_handshake_path()
+    hs_path = explicit_hs if explicit_hs is not None else default_handshake_path()
+    instances_dir = default_instances_dir()
     temp_dir = default_windows_temp_dir()
     preview_dir = default_preview_dir()
     apps_dir = default_apps_dir()
     runtime_mode = detect_runtime_mode()
     temp_ascii_safe = str(temp_dir).isascii()
 
+    warnings: list[str] = []
     report: dict[str, Any] = {
         "version": __version__,
         "python": platform.python_version(),
@@ -119,10 +137,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "preview_dir": str(preview_dir),
         "apps_dir": str(apps_dir),
         "apps_dir_exists": apps_dir.is_dir(),
+        "instances_dir": str(instances_dir),
+        "instances_dir_exists": instances_dir.is_dir(),
         "handshake_path": str(hs_path),
         "handshake_exists": hs_path.is_file(),
+        "pinned_handshake_mode": explicit_hs is not None,
+        "pruned_stale_files": [],
+        "pruned_stale_count": 0,
+        "instance_count": 0,
+        "instances": [],
         "bridge_heartbeat": None,
         "origin_status": None,
+        "warnings": warnings,
         "healthy": False,
     }
     if not temp_ascii_safe:
@@ -131,16 +157,79 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             r"ORIGIN_MCP_TEMP_DIR=C:\OriginMCPTemp so Origin always receives pure-ASCII paths."
         )
 
-    client = OriginBridgeClient(handshake_path=hs_path)
+    if explicit_hs is not None:
+        client = OriginBridgeClient(handshake_path=explicit_hs)
+        try:
+            hb = client.heartbeat(timeout=2.0)
+            report["bridge_heartbeat"] = hb.model_dump(mode="json")
+            st = origin_status(client, timeout_s=4.0)
+            report["origin_status"] = st.model_dump(mode="json")
+            report["instance_count"] = st.instance_count
+            report["instances"] = [item.model_dump(mode="json") for item in st.instances]
+            if _parse_version_tuple(hb.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
+                warnings.append(
+                    f"Legacy Origin bridge v{hb.bridge_version} detected (pid:{hb.pid}); "
+                    "run `origin-mcp install-bridge --replace` and restart Origin."
+                )
+            report["healthy"] = bool(st.connected and st.ui_healthy)
+        except OriginMCPError as exc:
+            report["error"] = exc.to_dict()
+        print(json.dumps(report, indent=2))
+        return 0 if report["healthy"] else 1
+
+    client = OriginBridgeClient()
+    disc = client.discover_instances(include_status=True, prune_stale=True, status_timeout_s=4.0)
+    report["pruned_stale_files"] = [str(p) for p in disc.pruned_files]
+    report["pruned_stale_count"] = len(disc.pruned_files)
+    report["instance_count"] = len(disc.instances)
+    report["instances"] = [inst.to_brief_dict() for inst in disc.instances]
+
+    if not disc.instances:
+        err = OriginMCPError(
+            ErrorCode.BRIDGE_UNREACHABLE,
+            "No live Origin bridge instances found.",
+            details={
+                "instances_dir": str(instances_dir),
+                "handshake_path": str(hs_path),
+                "pruned_stale_count": len(disc.pruned_files),
+            },
+            hint=(
+                "Start the bridge inside Windows Origin 2026/2027 via the "
+                "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
+            ),
+        )
+        report["error"] = err.to_dict()
+        print(json.dumps(report, indent=2))
+        return 1
+
+    for inst in disc.instances:
+        if _parse_version_tuple(inst.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
+            warnings.append(
+                f"Legacy Origin bridge v{inst.bridge_version} detected on {inst.instance_id} "
+                f"({inst.project_name}); run `origin-mcp install-bridge --replace` and restart "
+                "that Origin instance for full multi-instance support."
+            )
+        if inst.heartbeat.ui_blocked:
+            warnings.append(
+                f"Origin instance {inst.instance_id} ({inst.project_name}) UI thread is blocked"
+                + (
+                    f" by modal dialog {inst.heartbeat.modal_dialog_title!r}."
+                    if inst.heartbeat.modal_dialog_title
+                    else "."
+                )
+            )
+
+    if len(disc.instances) == 1:
+        only = disc.instances[0]
+        report["bridge_heartbeat"] = only.heartbeat.model_dump(mode="json")
+
     try:
-        hb = client.heartbeat(timeout=2.0)
-        report["bridge_heartbeat"] = hb.model_dump(mode="json")
         st = origin_status(client, timeout_s=4.0)
         report["origin_status"] = st.model_dump(mode="json")
-        report["healthy"] = bool(st.connected and st.ui_healthy)
     except OriginMCPError as exc:
         report["error"] = exc.to_dict()
 
+    report["healthy"] = all(not inst.heartbeat.ui_blocked for inst in disc.instances)
     print(json.dumps(report, indent=2))
     return 0 if report["healthy"] else 1
 
@@ -192,6 +281,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Inspect live Origin bridge status or stop it.")
     p_status.add_argument("--handshake", default=argparse.SUPPRESS)
+    p_status.add_argument(
+        "--target",
+        default=None,
+        help=(
+            "Target Origin instance selector (project name, full path, 'pid:<N>', 'port:<N>', "
+            "or 'all' when combined with --stop)."
+        ),
+    )
     p_status.add_argument("--stop", action="store_true", help="Stop the running Origin bridge.")
     p_status.add_argument("--timeout", type=float, default=5.0)
     p_status.set_defaults(func=_cmd_status)

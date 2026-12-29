@@ -8,7 +8,6 @@ import json
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -72,14 +71,15 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     assert "[MCP Bridge: ON]" not in toggle_py
     assert "窗口标题" not in toggle_py
 
-    # 64x64 RGBA PNG icon + valid ICO tray icon
+    # 64x64 RGBA PNG icon and ZERO system tray .ico artifact
     icon_path = res.app_dir / "AppIcon.png"
     assert read_png_dimensions(icon_path) == (64, 64)
     raw_icon = icon_path.read_bytes()
     assert raw_icon[24] == 8  # bit depth = 8
     assert raw_icon[25] == 6  # color type = 6 (RGBA)
-    ico_bytes = (res.app_dir / "tray_connected.ico").read_bytes()
-    assert ico_bytes[:4] == b"\x00\x00\x01\x00"
+    assert not (res.app_dir / "tray_connected.ico").exists()
+    assert "系统托盘" not in toggle_py
+    assert "tray_connected.ico" not in toggle_py
 
     # OPXList.xml uses pure CRLF newlines and registers ONLY the single toggle App
     raw_opx_bytes = res.opx_list_path.read_bytes()
@@ -101,7 +101,7 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     listed_files = decoded_blob[:-2].decode("utf-8").split("\x00")
     assert f"{APP_NAME}\\Launch.ogs" in listed_files
     assert f"{APP_NAME}\\toggle_bridge.py" in listed_files
-    assert f"{APP_NAME}\\tray_connected.ico" in listed_files
+    assert f"{APP_NAME}\\tray_connected.ico" not in listed_files
     assert f"{APP_NAME}\\origin_mcp_bridge\\ux.py" in listed_files
 
     # Refuses to overwrite without replace=True
@@ -155,61 +155,26 @@ def test_deployed_bridge_package_has_zero_third_party_dependencies(tmp_path: Pat
                 assert top in stdlib_names, f"Non-stdlib import {top!r} in {py_file.name}"
 
 
-def test_status_indicator_manages_tray_icon_without_modifying_window_title(
+def test_status_indicator_has_no_tray_or_window_title_code_and_logs_pid(
     tmp_path: Path,
 ) -> None:
-    """Verify BridgeStatusIndicator adds/removes tray icon and never touches Origin's title."""
+    """Verify tray icon and title-bar mutators are completely removed and logs include [pid=...]."""
     assert not hasattr(bridge_ux, "TITLE_SUFFIX")
+    assert not hasattr(bridge_ux, "_NOTIFYICONDATAW")
+    assert not hasattr(bridge_ux, "_TRAY_ICON_ID")
+    assert not hasattr(bridge_ux, "_NIM_ADD")
 
-    state: dict[str, Any] = {
-        "tray_ops": [],
-        "destroyed_icons": [],
-    }
-
-    class _Fn:
-        def __init__(self, impl: Any) -> None:
-            self._impl = impl
-            self.argtypes: Any = None
-            self.restype: Any = None
-
-        def __call__(self, *args: Any) -> Any:
-            assert self.argtypes is not None and self.restype is not None
-            return self._impl(*args)
-
-    def _notify(msg: int, nid_ptr: Any) -> int:
-        nid = nid_ptr._obj
-        state["tray_ops"].append((msg, str(nid.szTip)))
-        return 1
-
-    # Intentionally omit GetWindowTextW/SetWindowTextW so any window-title access fails fast.
-    class _User32:
-        MessageBoxW = _Fn(lambda *_a: 1)
-        LoadImageW = _Fn(lambda *_a: 0x12345678)
-        LoadIconW = _Fn(lambda *_a: 0x1111)
-        DestroyIcon = _Fn(lambda h: (state["destroyed_icons"].append(h), 1)[1])
-
-    class _Shell32:
-        Shell_NotifyIconW = _Fn(_notify)
-
-    ico = tmp_path / "tray.ico"
-    ico.write_bytes(b"fake-ico")
-
-    ind = BridgeStatusIndicator(
-        tray_ico_path=ico,
-        user32=_User32(),
-        shell32=_Shell32(),
-        require_win32=False,
-    )
-    ind.activate(port=53519, tray_hwnd=0x10002)
-    assert state["tray_ops"] == [(0, "Origin MCP Bridge: Running (port 53519)")]
-
+    # BridgeStatusIndicator activates cleanly as a no-op when main_hwnd is omitted (no tray code).
+    ind = BridgeStatusIndicator(require_win32=False, log_path=tmp_path / "bridge.log")
+    ind.activate(port=53519, main_hwnd=None)
+    assert ind.pill is None
     ind.deactivate()
-    assert state["tray_ops"][-1][0] == 2  # NIM_DELETE
-    assert len(state["destroyed_icons"]) == 1
 
     log_file = tmp_path / "bridge.log"
     append_bridge_log("test entry", log_path=log_file)
-    assert "test entry" in log_file.read_text(encoding="utf-8")
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "test entry" in log_text
+    assert "[pid=" in log_text
 
 
 def test_cli_handshake_not_shadowed_by_subparsers_and_smoke(
@@ -232,7 +197,7 @@ def test_cli_handshake_not_shadowed_by_subparsers_and_smoke(
     assert out["ok"] is True
     assert out["app_dir"] == str(apps_dir / APP_NAME)
     assert out["opx_list_path"] == str(apps_dir / "OPXList.xml")
-    assert out["created_files_count"] >= 11
+    assert out["created_files_count"] >= 10
 
     rc_doc = cli_main(["--handshake", str(tmp_path / "missing_bridge.json"), "doctor"])
     assert rc_doc == 1

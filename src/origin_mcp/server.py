@@ -71,26 +71,42 @@ def create_server(
     mcp = FastMCP("origin-mcp")
 
     @mcp.tool()
-    def origin_status(stop_bridge: bool = False, timeout_s: float = 5.0) -> dict[str, Any]:
-        """Check Origin 2027 bridge connectivity, UI health, active window, or stop the bridge."""
+    def origin_status(
+        target: str | None = None,
+        select: bool = False,
+        clear_selection: bool = False,
+        stop_bridge: bool = False,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Inspect all live Origin instances, select a session default, or stop target bridge(s)."""
         return _execute_tool(
             lambda: impl.origin_status(
                 bridge_client,
+                target=target,
+                select=select,
+                clear_selection=clear_selection,
                 stop_bridge=stop_bridge,
                 timeout_s=timeout_s,
             )
         )
 
     @mcp.tool()
-    def origin_list_project() -> dict[str, Any]:
+    def origin_list_project(target: str | None = None) -> dict[str, Any]:
         """List all graphs and workbooks with exact PE folder paths and physical mm dimensions."""
-        return _execute_tool(lambda: impl.origin_list_project(bridge_client))
+        return _execute_tool(lambda: impl.origin_list_project(bridge_client, target=target))
 
     @mcp.tool()
-    def origin_inspect_graph(graph_name: str) -> dict[str, Any]:
+    def origin_inspect_graph(
+        graph_name: str,
+        target: str | None = None,
+    ) -> dict[str, Any]:
         """Inspect a graph's layers (mm geometry, axes/ticks), plotted datasets, and text labels."""
         return _execute_tool(
-            lambda: impl.origin_inspect_graph(bridge_client, graph_name=graph_name)
+            lambda: impl.origin_inspect_graph(
+                bridge_client,
+                graph_name=graph_name,
+                target=target,
+            )
         )
 
     @mcp.tool()
@@ -100,6 +116,7 @@ def create_server(
         book_name: str = "Data",
         long_name: str | None = None,
         sparklines: bool = False,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Stage a table to Windows Temp, import via impASC, verify rows/samples, and clean up."""
         return _execute_tool(
@@ -110,6 +127,7 @@ def create_server(
                 book_name=book_name,
                 long_name=long_name,
                 sparklines=sparklines,
+                target=target,
             )
         )
 
@@ -120,6 +138,7 @@ def create_server(
         derived_columns: list[DerivedColumnSpec] | None = None,
         column_metadata: list[ColumnMetadataSpec] | None = None,
         delete_rows: list[RowRangeSpec] | None = None,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Derive formula columns, update column metadata/designations, or delete full rows."""
         return _execute_tool(
@@ -130,6 +149,7 @@ def create_server(
                 derived_columns=derived_columns or [],
                 column_metadata=column_metadata or [],
                 delete_rows=delete_rows or [],
+                target=target,
             )
         )
 
@@ -140,6 +160,7 @@ def create_server(
         long_name: str | None = None,
         template: str = "origin",
         fit_page: bool = False,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Build a multi-layer physical-size (mm) figure and verify datasets via readback."""
         return _execute_tool(
@@ -150,6 +171,7 @@ def create_server(
                 long_name=long_name,
                 template=template,
                 fit_page=fit_page,
+                target=target,
             )
         )
 
@@ -158,6 +180,7 @@ def create_server(
         graph_name: str,
         layers: list[LayerStyleSpec],
         check_corner_minor_ticks: bool = False,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Apply publication styling (pt widths, #RRGGBB colors, closed box, outward ticks)."""
         return _execute_tool(
@@ -166,6 +189,7 @@ def create_server(
                 graph_name=graph_name,
                 layers=layers,
                 check_corner_minor_ticks=check_corner_minor_ticks,
+                target=target,
             )
         )
 
@@ -176,6 +200,7 @@ def create_server(
         run_pfit2l_first: bool = False,
         pfit2l_margin: PfitMargin = "tight",
         drift_tolerance: float = 0.02,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Place labels drift-proof with isolated pfit2l round-trip, dy_mm, and readback check."""
         return _execute_tool(
@@ -186,6 +211,7 @@ def create_server(
                 run_pfit2l_first=run_pfit2l_first,
                 pfit2l_margin=pfit2l_margin,
                 drift_tolerance=drift_tolerance,
+                target=target,
             )
         )
 
@@ -204,6 +230,7 @@ def create_server(
         right_margin: float = 5.0,
         top_margin: float = 5.0,
         bottom_margin: float = 5.0,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Non-destructively merge graphs (keep_sources=True) with +char(10)$+ delimiter."""
         return _execute_tool(
@@ -222,6 +249,7 @@ def create_server(
                 right_margin=right_margin,
                 top_margin=top_margin,
                 bottom_margin=bottom_margin,
+                target=target,
             )
         )
 
@@ -230,6 +258,7 @@ def create_server(
         graph_name: str,
         output_path: str | None = None,
         max_width_px: int = 1600,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Activate a graph, export a PNG preview to a local path, and return dimensions."""
         return _execute_tool(
@@ -238,6 +267,7 @@ def create_server(
                 graph_name=graph_name,
                 output_path=output_path,
                 max_width_px=max_width_px,
+                target=target,
             )
         )
 
@@ -248,6 +278,7 @@ def create_server(
         fmt: ExportFormat = "png",
         dpi: int = 600,
         width_px: int | None = None,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Export a publication figure (default PNG-only; PDF only if requested) at target DPI."""
         return _execute_tool(
@@ -258,6 +289,7 @@ def create_server(
                 fmt=fmt,
                 dpi=dpi,
                 width_px=width_px,
+                target=target,
             )
         )
 
@@ -267,6 +299,7 @@ def create_server(
         capture_log: bool = True,
         allow_unsafe: bool = False,
         timeout_s: float = 30.0,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Run LabTalk with type-log capture, static syntax guard, and UI-block detection."""
         return _execute_tool(
@@ -276,6 +309,7 @@ def create_server(
                 capture_log=capture_log,
                 allow_unsafe=allow_unsafe,
                 timeout_s=timeout_s,
+                target=target,
             )
         )
 

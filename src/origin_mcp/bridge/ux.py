@@ -1,21 +1,20 @@
 """Pure-stdlib Windows UX helpers for the Origin MCP Bridge single-toggle App.
 
 Provides:
-- File logging (``bridge.log``) so Launch.ogs never triggers Origin's Script Window via ``print()``.
+- File logging (``bridge.log``) prefixed with ``[pid=...]`` so Launch.ogs never triggers
+  Origin's Script Window via ``print()``.
 - Native Windows ``MessageBoxW`` confirmation/error dialogs.
-- Live connected-state indicators:
-  - Windows System Tray icon (``Shell_NotifyIconW``) with hover tooltip
-    ``"Origin MCP Bridge: Running (port N)"`` (removed cleanly on stop).
-  - Origin-owned floating status pill (``"MCP ON"``): borderless, non-activating,
-    non-topmost (floats over Origin only), DPI-scaled, left-drag movable,
-    auto-following Origin move/resize/minimize, with right-click context menu
-    to inspect the port or stop the bridge cleanly.
+- Origin-owned floating status pill (``"MCP ON"``): borderless, non-activating,
+  non-topmost (floats over Origin only), DPI-scaled, left-drag movable,
+  auto-following Origin move/resize/minimize, with right-click context menu
+  showing the live project name, PID, port, and ``"停止当前窗口 Bridge"``.
 """
 
 from __future__ import annotations
 
 import contextlib
 import ctypes
+import ntpath
 import os
 import sys
 import threading
@@ -25,17 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from origin_mcp.bridge.wire import default_bridge_temp_dir
+from origin_mcp.bridge.wire import default_bridge_instances_dir, default_bridge_temp_dir
 
-_TRAY_ICON_ID = 0x4F4D  # 'OM'
-_NIM_ADD = 0x00000000
-_NIM_DELETE = 0x00000002
-_NIF_ICON = 0x00000002
-_NIF_TIP = 0x00000004
-_IMAGE_ICON = 1
-_LR_LOADFROMFILE = 0x00000010
-_LR_DEFAULTSIZE = 0x00000040
-_IDI_APPLICATION = 32512
 _IDC_ARROW = 32512
 
 MB_OK = 0x00000000
@@ -82,35 +72,6 @@ def _win32_callback_factory() -> Any:
     return getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
 
 
-class _GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", ctypes.c_uint32),
-        ("Data2", ctypes.c_uint16),
-        ("Data3", ctypes.c_uint16),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-
-class _NOTIFYICONDATAW(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", ctypes.c_uint32),
-        ("hWnd", ctypes.c_void_p),
-        ("uID", ctypes.c_uint32),
-        ("uFlags", ctypes.c_uint32),
-        ("uCallbackMessage", ctypes.c_uint32),
-        ("hIcon", ctypes.c_void_p),
-        ("szTip", ctypes.c_wchar * 128),
-        ("dwState", ctypes.c_uint32),
-        ("dwStateMask", ctypes.c_uint32),
-        ("szInfo", ctypes.c_wchar * 256),
-        ("uTimeoutOrVersion", ctypes.c_uint32),
-        ("szInfoTitle", ctypes.c_wchar * 64),
-        ("dwInfoFlags", ctypes.c_uint32),
-        ("guidItem", _GUID),
-        ("hBalloonIcon", ctypes.c_void_p),
-    ]
-
-
 class _RECT(ctypes.Structure):
     _fields_ = [
         ("left", ctypes.c_int32),
@@ -148,41 +109,55 @@ class _MONITORINFO(ctypes.Structure):
 
 
 def default_bridge_log_path() -> Path:
-    """Return the default ``bridge.log`` path next to ``bridge.json``."""
+    """Return the default ``bridge.log`` path under ``<temp>/origin-mcp``."""
     return default_bridge_temp_dir() / "origin-mcp" / "bridge.log"
 
 
 def append_bridge_log(message: str, *, log_path: Path | None = None) -> None:
-    """Append a UTF-8 timestamped log entry without ever writing to Origin's Script Window."""
+    """Append a UTF-8 ``[pid=...]`` log entry without touching Origin's Script Window."""
     target = log_path if log_path is not None else default_bridge_log_path()
     with contextlib.suppress(OSError):
         target.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         with target.open("a", encoding="utf-8") as handle:
-            handle.write(f"[{ts}] {message.rstrip()}\n")
+            handle.write(f"[{ts}] [pid={os.getpid()}] {message.rstrip()}\n")
 
 
-def _bind_ux_win32_api(user32: Any, shell32: Any | None = None) -> None:
-    """Bind x64-safe ``argtypes`` / ``restype`` for native Windows UX APIs."""
+def format_project_display_name(
+    project_path: str = "",
+    *,
+    window_title: str = "",
+    untitled_label: str = "(未保存项目)",
+) -> str:
+    """Derive a concise display name for an Origin project from its path or window title."""
+    cleaned = project_path.strip().rstrip("\\/")
+    if cleaned:
+        base = ntpath.basename(cleaned)
+        if base and base.lower() not in {"untitled", "untitled.opju", "untitled.opj"}:
+            return base
+    title = window_title.strip()
+    if " - " in title:
+        tail = title.split(" - ", 1)[1].strip()
+        if tail:
+            if tail.endswith(" *"):
+                tail = tail[:-2].strip()
+            candidate = ntpath.basename(tail.rstrip("\\/"))
+            if candidate and candidate.lower() not in {"untitled", "untitled.opju", "untitled.opj"}:
+                return candidate
+    return untitled_label
+
+
+def _truncate_menu_text(text: str, *, max_len: int = 44) -> str:
+    if len(text) <= max_len:
+        return text
+    return f"{text[: max_len - 1]}…"
+
+
+def _bind_ux_win32_api(user32: Any) -> None:
+    """Bind x64-safe ``argtypes`` / ``restype`` for native Windows ``MessageBoxW``."""
     hwnd_t = ctypes.c_void_p
     user32.MessageBoxW.argtypes = [hwnd_t, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
     user32.MessageBoxW.restype = ctypes.c_int
-    user32.LoadImageW.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_wchar_p,
-        ctypes.c_uint,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_uint,
-    ]
-    user32.LoadImageW.restype = ctypes.c_void_p
-    user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    user32.LoadIconW.restype = ctypes.c_void_p
-    user32.DestroyIcon.argtypes = [ctypes.c_void_p]
-    user32.DestroyIcon.restype = ctypes.c_int
-    if shell32 is not None:
-        shell32.Shell_NotifyIconW.argtypes = [ctypes.c_uint32, ctypes.POINTER(_NOTIFYICONDATAW)]
-        shell32.Shell_NotifyIconW.restype = ctypes.c_int
 
 
 def show_message_box(
@@ -339,8 +314,10 @@ class FloatingStatusPill:
     TPM_RIGHTBUTTON = 0x0002
     TPM_NONOTIFY = 0x0080
     TPM_RETURNCMD = 0x0100
-    CMD_INFO = 1001
-    CMD_STOP = 1002
+    CMD_INFO_PROJECT = 1001
+    CMD_INFO_CONN = 1002
+    CMD_STOP = 1003
+    CMD_INFO = CMD_INFO_PROJECT
 
     MONITOR_DEFAULTTONEAREST = 0x00000002
     SM_XVIRTUALSCREEN = 76
@@ -356,7 +333,11 @@ class FloatingStatusPill:
         *,
         main_hwnd: int,
         port: int,
+        pid: int | None = None,
         on_stop: Callable[[], None] | None = None,
+        on_owner_close: Callable[[], None] | None = None,
+        get_status_info: Callable[[], dict[str, Any]] | None = None,
+        instances_dir: Path | None = None,
         poll_ms: int = _PILL_POLL_MS,
         user32: Any | None = None,
         gdi32: Any | None = None,
@@ -367,7 +348,11 @@ class FloatingStatusPill:
     ) -> None:
         self._main_hwnd = int(main_hwnd)
         self._port = int(port)
+        self._pid = int(pid) if pid is not None else os.getpid()
         self._on_stop = on_stop
+        self._on_owner_close = on_owner_close
+        self._get_status_info = get_status_info
+        self._instances_dir = instances_dir
         self._poll_ms = max(30, int(poll_ms))
         self._injected_user32 = user32
         self._injected_gdi32 = gdi32
@@ -386,6 +371,8 @@ class FloatingStatusPill:
 
         self._lock = threading.Lock()
         self._destroy_done = threading.Event()
+        self._explicit_destroy = False
+        self._owner_close_notified = False
         self._ui_thread_id: int | None = None
         self._hinstance: int | None = None
         self._class_name: str | None = None
@@ -586,6 +573,11 @@ class FloatingStatusPill:
         if get_dpi is not None:
             get_dpi.argtypes = [hwnd_t]
             get_dpi.restype = uint_t
+
+        get_window_text = getattr(user32, "GetWindowTextW", None)
+        if get_window_text is not None:
+            get_window_text.argtypes = [hwnd_t, ctypes.c_wchar_p, ctypes.c_int]
+            get_window_text.restype = ctypes.c_int
 
         # gdi32
         gdi32.CreateRoundRectRgn.argtypes = [
@@ -947,7 +939,7 @@ class FloatingStatusPill:
             self._on_rbutton_up(hwnd_int)
             return 0
         if msg == self.WM_APP_DESTROY:
-            self._destroy_on_ui_thread()
+            self._destroy_on_ui_thread(explicit=True)
             return 0
         if msg == self.WM_DESTROY:
             # Handle owner-triggered destruction gracefully as well as explicit teardown.
@@ -957,11 +949,14 @@ class FloatingStatusPill:
                 self._hwnd = None
                 self._visible = False
                 self._dragging = False
+                explicit = self._explicit_destroy
             if timer_id is not None and hwnd_ptr is not None:
                 with contextlib.suppress(Exception):
                     user32.KillTimer(hwnd_ptr, timer_id)
             self._release_gdi_objects()
             self._destroy_done.set()
+            if not explicit:
+                self._notify_owner_close()
             return 0
         if msg == self.WM_NCDESTROY:
             if hwnd_int:
@@ -1045,7 +1040,8 @@ class FloatingStatusPill:
         user32 = self._user32
         main_ptr = ctypes.c_void_p(self._main_hwnd)
         if not user32.IsWindow(main_ptr):
-            self._destroy_on_ui_thread()
+            self._destroy_on_ui_thread(explicit=False)
+            self._notify_owner_close()
             return
 
         pill_ptr = ctypes.c_void_p(hwnd)
@@ -1155,6 +1151,75 @@ class FloatingStatusPill:
             self._user32.ReleaseCapture()
         self._update_offset_from_pos(self._pos[0], self._pos[1])
 
+    def _notify_owner_close(self) -> None:
+        """Invoke ``on_owner_close`` at most once when Origin's main window closes."""
+        with self._lock:
+            if self._explicit_destroy or self._owner_close_notified:
+                return
+            self._owner_close_notified = True
+            cb = self._on_owner_close
+        if cb is not None:
+            try:
+                cb()
+            except Exception as exc:
+                append_bridge_log(
+                    f"FloatingStatusPill owner-close callback error: {exc}",
+                    log_path=self._log_path,
+                )
+
+    def _read_owner_title(self) -> str:
+        get_text = getattr(self._user32, "GetWindowTextW", None)
+        if get_text is None:
+            return ""
+        with contextlib.suppress(Exception):
+            buf = ctypes.create_unicode_buffer(512)
+            nchars = int(get_text(ctypes.c_void_p(self._main_hwnd), buf, 512))
+            if nchars > 0:
+                return buf.value
+        return ""
+
+    def _count_registered_instances(self) -> int:
+        inst_dir = (
+            self._instances_dir
+            if self._instances_dir is not None
+            else default_bridge_instances_dir()
+        )
+        with contextlib.suppress(OSError):
+            if inst_dir.is_dir():
+                count = sum(1 for p in inst_dir.glob("bridge-*.json") if p.is_file())
+                if count >= 1:
+                    return count
+        return 1
+
+    def _resolve_menu_info(self) -> tuple[str, int, int, int]:
+        project_name = ""
+        project_path = ""
+        pid = self._pid
+        port = self._port
+        instance_count: int | None = None
+
+        if self._get_status_info is not None:
+            with contextlib.suppress(Exception):
+                info = self._get_status_info()
+                if isinstance(info, dict):
+                    project_name = str(info.get("project_name") or "").strip()
+                    project_path = str(info.get("project_path") or "").strip()
+                    if info.get("pid") is not None:
+                        pid = int(info["pid"])
+                    if info.get("port") is not None:
+                        port = int(info["port"])
+                    if info.get("instance_count") is not None:
+                        instance_count = int(info["instance_count"])
+
+        if not project_name:
+            project_name = format_project_display_name(
+                project_path,
+                window_title=self._read_owner_title(),
+            )
+        if instance_count is None:
+            instance_count = self._count_registered_instances()
+        return project_name, pid, port, max(1, instance_count)
+
     def _on_rbutton_up(self, hwnd_int: int) -> None:
         user32 = self._user32
         hwnd_ptr = ctypes.c_void_p(hwnd_int)
@@ -1172,17 +1237,34 @@ class FloatingStatusPill:
         if not hmenu_int:
             return
 
+        project_name, pid, port, instance_count = self._resolve_menu_info()
+        project_line = f"当前项目: {_truncate_menu_text(project_name)}"
+        conn_line = f"PID {pid} · 端口 {port}"
+        if instance_count > 1:
+            conn_line = f"{conn_line} · 共 {instance_count} 个连接"
+
         selected_cmd = 0
         try:
             menu_ptr = ctypes.c_void_p(hmenu_int)
             user32.AppendMenuW(
                 menu_ptr,
                 self.MF_STRING | self.MF_GRAYED | self.MF_DISABLED,
-                self.CMD_INFO,
-                f"Origin MCP Bridge (端口 {self._port})",
+                self.CMD_INFO_PROJECT,
+                project_line,
+            )
+            user32.AppendMenuW(
+                menu_ptr,
+                self.MF_STRING | self.MF_GRAYED | self.MF_DISABLED,
+                self.CMD_INFO_CONN,
+                conn_line,
             )
             user32.AppendMenuW(menu_ptr, self.MF_SEPARATOR, 0, None)
-            user32.AppendMenuW(menu_ptr, self.MF_STRING, self.CMD_STOP, "停止 Bridge")
+            user32.AppendMenuW(
+                menu_ptr,
+                self.MF_STRING,
+                self.CMD_STOP,
+                "停止当前窗口 Bridge",
+            )
 
             # Required by Win32 TrackPopupMenuEx so clicking outside dismisses the menu cleanly.
             with contextlib.suppress(Exception):
@@ -1216,8 +1298,10 @@ class FloatingStatusPill:
                     log_path=self._log_path,
                 )
 
-    def _destroy_on_ui_thread(self) -> None:
+    def _destroy_on_ui_thread(self, *, explicit: bool = True) -> None:
         with self._lock:
+            if explicit:
+                self._explicit_destroy = True
             hwnd = self._hwnd
             self._hwnd = None
             class_name = self._class_name
@@ -1244,6 +1328,7 @@ class FloatingStatusPill:
     def destroy(self) -> None:
         """Idempotently and thread-safely destroy the floating pill and release all resources."""
         with self._lock:
+            self._explicit_destroy = True
             hwnd = self._hwnd
             if hwnd is None:
                 self._destroy_done.set()
@@ -1253,7 +1338,7 @@ class FloatingStatusPill:
             with contextlib.suppress(Exception):
                 curr_tid = int(self._kernel32.GetCurrentThreadId())
                 if curr_tid == self._ui_thread_id:
-                    self._destroy_on_ui_thread()
+                    self._destroy_on_ui_thread(explicit=True)
                 else:
                     posted = self._user32.PostMessageW(
                         ctypes.c_void_p(hwnd),
@@ -1266,35 +1351,26 @@ class FloatingStatusPill:
 
 
 class BridgeStatusIndicator:
-    """Manages the live Windows system tray icon and Origin-owned floating status pill."""
+    """Manages the Origin-owned floating status pill lifecycle."""
 
     def __init__(
         self,
         *,
-        tray_ico_path: Path | None = None,
         user32: Any | None = None,
-        shell32: Any | None = None,
         gdi32: Any | None = None,
         kernel32: Any | None = None,
         dwmapi: Any | None = None,
         require_win32: bool = True,
         log_path: Path | None = None,
+        instances_dir: Path | None = None,
     ) -> None:
-        self._tray_ico_path = tray_ico_path
         self._injected_user32 = user32
-        self._injected_shell32 = shell32
         self._injected_gdi32 = gdi32
         self._injected_kernel32 = kernel32
         self._injected_dwmapi = dwmapi
         self._require_win32 = require_win32
         self._log_path = log_path
-
-        self._user32: Any = None
-        self._shell32: Any = None
-        self._tray_hwnd: int | None = None
-        self._hicon: int | None = None
-        self._owns_hicon = False
-        self._tray_added = False
+        self._instances_dir = instances_dir
         self._pill: FloatingStatusPill | None = None
 
     @property
@@ -1302,122 +1378,64 @@ class BridgeStatusIndicator:
         """Return the active floating status pill instance, if created."""
         return self._pill
 
-    def _ensure_apis(self) -> bool:
-        if self._user32 is not None and self._shell32 is not None:
-            return True
-        if self._injected_user32 is not None and self._injected_shell32 is not None:
-            self._user32 = self._injected_user32
-            self._shell32 = self._injected_shell32
-            _bind_ux_win32_api(self._user32, self._shell32)
-            return True
-        if self._require_win32 and sys.platform != "win32":
-            return False
-        if sys.platform == "win32":
-            self._user32 = ctypes.WinDLL("user32", use_last_error=True)
-            self._shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-            _bind_ux_win32_api(self._user32, self._shell32)
-            return True
-        return False
-
     def activate(
         self,
         *,
         port: int,
-        tray_hwnd: int | None,
         main_hwnd: int | None = None,
+        pid: int | None = None,
         on_stop: Callable[[], None] | None = None,
+        on_owner_close: Callable[[], None] | None = None,
+        get_status_info: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
-        """Add the Windows system tray icon and create the Origin-owned floating status pill."""
-        if not self._ensure_apis():
+        """Create and attach the Origin-owned floating status pill."""
+        if not main_hwnd:
             return
-        user32 = self._user32
-        shell32 = self._shell32
+        if (
+            self._require_win32
+            and sys.platform != "win32"
+            and (
+                self._injected_user32 is None
+                or self._injected_gdi32 is None
+                or self._injected_kernel32 is None
+            )
+        ):
+            return
 
-        if tray_hwnd:
-            self._tray_hwnd = tray_hwnd
+        if self._pill is not None:
             with contextlib.suppress(Exception):
-                hicon: Any = None
-                owns = False
-                if self._tray_ico_path is not None and self._tray_ico_path.is_file():
-                    hicon = user32.LoadImageW(
-                        None,
-                        str(self._tray_ico_path),
-                        _IMAGE_ICON,
-                        0,
-                        0,
-                        _LR_LOADFROMFILE | _LR_DEFAULTSIZE,
-                    )
-                    if hicon:
-                        owns = True
-                if not hicon:
-                    hicon = user32.LoadIconW(None, ctypes.c_void_p(_IDI_APPLICATION))
-                    owns = False
+                self._pill.destroy()
+            self._pill = None
 
-                nid = _NOTIFYICONDATAW()
-                nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
-                nid.hWnd = ctypes.c_void_p(tray_hwnd)
-                nid.uID = _TRAY_ICON_ID
-                nid.uFlags = _NIF_ICON | _NIF_TIP
-                nid.hIcon = ctypes.c_void_p(int(hicon)) if hicon else None
-                nid.szTip = f"Origin MCP Bridge: Running (port {port})"[:127]
-
-                if shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid)):
-                    self._tray_added = True
-                    self._hicon = int(hicon) if hicon else None
-                    self._owns_hicon = owns
-                elif owns and hicon:
-                    user32.DestroyIcon(ctypes.c_void_p(int(hicon)))
-
-        if main_hwnd:
-            if self._pill is not None:
-                with contextlib.suppress(Exception):
-                    self._pill.destroy()
-                self._pill = None
-            try:
-                pill = FloatingStatusPill(
-                    main_hwnd=main_hwnd,
-                    port=port,
-                    on_stop=on_stop,
-                    user32=self._injected_user32,
-                    gdi32=self._injected_gdi32,
-                    kernel32=self._injected_kernel32,
-                    dwmapi=self._injected_dwmapi,
-                    require_win32=self._require_win32,
-                    log_path=self._log_path,
-                )
-                pill.create()
-                self._pill = pill
-            except Exception as exc:
-                self._pill = None
-                append_bridge_log(
-                    f"Floating status pill creation failed (continuing with tray icon): {exc}",
-                    log_path=self._log_path,
-                )
+        try:
+            pill = FloatingStatusPill(
+                main_hwnd=main_hwnd,
+                port=port,
+                pid=pid,
+                on_stop=on_stop,
+                on_owner_close=on_owner_close,
+                get_status_info=get_status_info,
+                instances_dir=self._instances_dir,
+                user32=self._injected_user32,
+                gdi32=self._injected_gdi32,
+                kernel32=self._injected_kernel32,
+                dwmapi=self._injected_dwmapi,
+                require_win32=self._require_win32,
+                log_path=self._log_path,
+            )
+            pill.create()
+            self._pill = pill
+        except Exception as exc:
+            self._pill = None
+            append_bridge_log(
+                f"Floating status pill creation failed (bridge remains active): {exc}",
+                log_path=self._log_path,
+            )
 
     def deactivate(self) -> None:
-        """Destroy the floating status pill, remove the tray icon, and release all handles."""
+        """Destroy the floating status pill and release all Win32/GDI resources."""
         pill = self._pill
         self._pill = None
         if pill is not None:
             with contextlib.suppress(Exception):
                 pill.destroy()
-
-        if not self._ensure_apis():
-            return
-        user32 = self._user32
-        shell32 = self._shell32
-
-        if self._tray_added and self._tray_hwnd:
-            with contextlib.suppress(Exception):
-                nid = _NOTIFYICONDATAW()
-                nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
-                nid.hWnd = ctypes.c_void_p(self._tray_hwnd)
-                nid.uID = _TRAY_ICON_ID
-                shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
-            self._tray_added = False
-
-        if self._owns_hicon and self._hicon:
-            with contextlib.suppress(Exception):
-                user32.DestroyIcon(ctypes.c_void_p(self._hicon))
-            self._hicon = None
-            self._owns_hicon = False

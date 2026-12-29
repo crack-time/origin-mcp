@@ -11,7 +11,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from origin_mcp.bridge_client import OriginBridgeClient
+from origin_mcp.bridge_client import (
+    DiscoveredInstance,
+    OriginBridgeClient,
+    extract_project_name,
+    match_target,
+)
 from origin_mcp.labtalk import (
     FIELD_SEP,
     SENTINEL,
@@ -67,6 +72,7 @@ from origin_mcp.tools.models import (
     LayerStyleSpec,
     MergeDirection,
     MergeGraphsResult,
+    OriginInstanceSummary,
     PfitMargin,
     PlacedLabelVerification,
     PlaceLabelsResult,
@@ -77,6 +83,7 @@ from origin_mcp.tools.models import (
     RunLabTalkResult,
     SampledPoint,
     StatusResult,
+    StoppedInstanceResult,
     StyleLayersResult,
     WorkbookSummary,
 )
@@ -218,22 +225,183 @@ def _prune_preview_dir(preview_dir: Path, *, max_files: int = _PREVIEW_MAX_FILES
 # ---------------------------------------------------------------------------
 
 
+def _instance_to_summary(
+    inst: DiscoveredInstance,
+    *,
+    is_selected: bool = False,
+) -> OriginInstanceSummary:
+    return OriginInstanceSummary(
+        instance_id=inst.instance_id,
+        pid=inst.pid,
+        port=inst.port,
+        host=inst.host,
+        origin_version=inst.origin_version,
+        bridge_version=inst.bridge_version,
+        project_path=inst.project_path,
+        project_name=inst.project_name,
+        active_window=inst.active_window,
+        active_folder=inst.active_folder,
+        visible=inst.visible,
+        ui_healthy=not inst.heartbeat.ui_blocked,
+        ui_blocked=inst.heartbeat.ui_blocked,
+        modal_dialog_title=inst.heartbeat.modal_dialog_title,
+        queue_depth=inst.heartbeat.queue_depth,
+        uptime_s=inst.heartbeat.uptime_s,
+        is_selected=is_selected,
+        handshake_path=str(inst.handshake_path),
+    )
+
+
+def _status_from_instance(
+    inst: DiscoveredInstance,
+    *,
+    all_instances: Sequence[OriginInstanceSummary],
+    selected_target: str | None,
+    selection_required: bool = False,
+) -> StatusResult:
+    return StatusResult(
+        connected=True,
+        stopped=False,
+        instance_id=inst.instance_id,
+        origin_version=inst.origin_version,
+        project_path=inst.project_path,
+        project_name=inst.project_name,
+        active_window=inst.active_window,
+        active_folder=inst.active_folder,
+        visible=inst.visible,
+        ui_healthy=not inst.heartbeat.ui_blocked,
+        ui_blocked=inst.heartbeat.ui_blocked,
+        modal_dialog_title=inst.heartbeat.modal_dialog_title,
+        queue_depth=inst.heartbeat.queue_depth,
+        uptime_s=inst.heartbeat.uptime_s,
+        host=inst.host,
+        port=inst.port,
+        pid=inst.pid,
+        handshake_path=str(inst.handshake_path),
+        instance_count=len(all_instances),
+        selected_target=selected_target,
+        selection_required=selection_required,
+        instances=list(all_instances),
+    )
+
+
 def origin_status(
     client: OriginBridgeClient,
     *,
+    target: str | None = None,
+    select: bool = False,
+    clear_selection: bool = False,
     stop_bridge: bool = False,
     timeout_s: float = 5.0,
 ) -> StatusResult:
-    """Check bridge connectivity, Origin version, active project/window, or stop bridge."""
-    handshake = client.load_handshake()
-    hb = client.heartbeat(timeout=min(timeout_s, 2.0))
+    """Check bridge connectivity, inspect all live Origin instances, select, or stop bridges."""
+    if select and clear_selection:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "Cannot set both select=True and clear_selection=True in the same call.",
+        )
+    if select and stop_bridge:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "Cannot set both select=True and stop_bridge=True in the same call.",
+        )
 
-    if stop_bridge:
-        client.stop_bridge(timeout=min(timeout_s, 3.0))
+    if clear_selection:
+        client.clear_selection()
+
+    # Fast single-file path when explicitly pinned (--handshake / ORIGIN_MCP_BRIDGE_HANDSHAKE)
+    # and no explicit target selector was requested.
+    if client.is_pinned_single_file and target is None:
+        handshake = client.load_handshake()
+        hb = client.heartbeat(timeout=min(timeout_s, 2.0))
+        inst_id = f"pid:{hb.pid}"
+        fallback_proj = hb.last_project_path or handshake.initial_project_path
+        fallback_name = extract_project_name(fallback_proj, window_title=hb.window_title)
+
+        if stop_bridge:
+            client.stop_bridge(timeout=min(timeout_s, 3.0))
+            stopped_item = StoppedInstanceResult(
+                instance_id=inst_id,
+                pid=hb.pid,
+                port=handshake.port,
+                project_path=fallback_proj,
+                project_name=fallback_name,
+                stopped=True,
+            )
+            return StatusResult(
+                connected=False,
+                stopped=True,
+                instance_id=inst_id,
+                origin_version=hb.origin_version,
+                project_path=fallback_proj,
+                project_name=fallback_name,
+                ui_healthy=not hb.ui_blocked,
+                ui_blocked=hb.ui_blocked,
+                modal_dialog_title=hb.modal_dialog_title,
+                queue_depth=hb.queue_depth,
+                uptime_s=hb.uptime_s,
+                host=handshake.host,
+                port=handshake.port,
+                pid=hb.pid,
+                handshake_path=str(client.handshake_path),
+                instance_count=0,
+                selected_target=None,
+                selection_required=False,
+                instances=[],
+                stopped_instances=[stopped_item],
+            )
+
+        if hb.ui_blocked:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_UI_BLOCKED,
+                (
+                    "Origin's UI thread is currently blocked by a modal dialog"
+                    + (f": {hb.modal_dialog_title!r}" if hb.modal_dialog_title else ".")
+                ),
+                details={"heartbeat": hb.model_dump(mode="json")},
+                hint=(
+                    "Dismiss the modal dialog inside Origin, then retry or call "
+                    "origin_status(stop_bridge=True) before closing Origin."
+                ),
+            )
+
+        st = client.status(timeout=timeout_s)
+        proj_path = str(st.get("project_path") or "")
+        proj_name = extract_project_name(proj_path, window_title=hb.window_title)
+        version = str(st.get("origin_version") or hb.origin_version)
+        active_win = str(st.get("active_window") or "")
+        active_folder = str(st.get("active_folder") or "")
+        visible = bool(st.get("visible", True))
+        summary = OriginInstanceSummary(
+            instance_id=inst_id,
+            pid=hb.pid,
+            port=handshake.port,
+            host=handshake.host,
+            origin_version=version,
+            bridge_version=hb.bridge_version,
+            project_path=proj_path,
+            project_name=proj_name,
+            active_window=active_win,
+            active_folder=active_folder,
+            visible=visible,
+            ui_healthy=not hb.ui_blocked,
+            ui_blocked=hb.ui_blocked,
+            modal_dialog_title=hb.modal_dialog_title,
+            queue_depth=hb.queue_depth,
+            uptime_s=hb.uptime_s,
+            is_selected=False,
+            handshake_path=str(client.handshake_path),
+        )
         return StatusResult(
-            connected=False,
-            stopped=True,
-            origin_version=hb.origin_version,
+            connected=True,
+            stopped=False,
+            instance_id=inst_id,
+            origin_version=version,
+            project_path=proj_path,
+            project_name=proj_name,
+            active_window=active_win,
+            active_folder=active_folder,
+            visible=visible,
             ui_healthy=not hb.ui_blocked,
             ui_blocked=hb.ui_blocked,
             modal_dialog_title=hb.modal_dialog_title,
@@ -243,40 +411,251 @@ def origin_status(
             port=handshake.port,
             pid=hb.pid,
             handshake_path=str(client.handshake_path),
+            instance_count=1,
+            selected_target=client.selected_target,
+            selection_required=False,
+            instances=[summary],
         )
 
-    if hb.ui_blocked:
+    # Multi-instance discovery (or explicit target selector)
+    report = client.discover_instances(
+        include_status=True,
+        prune_stale=not client.is_pinned_single_file,
+        status_timeout_s=min(timeout_s, 2.0),
+    )
+    if not report.instances:
         raise OriginMCPError(
-            ErrorCode.ORIGIN_UI_BLOCKED,
-            (
-                "Origin's UI thread is currently blocked by a modal dialog"
-                + (f": {hb.modal_dialog_title!r}" if hb.modal_dialog_title else ".")
-            ),
-            details={"heartbeat": hb.model_dump(mode="json")},
+            ErrorCode.BRIDGE_UNREACHABLE,
+            "No live Origin bridge instances found.",
+            details={
+                "instances_dir": str(client.instances_dir),
+                "legacy_handshake_path": str(client.legacy_handshake_path),
+                "pruned_stale_files": [str(p) for p in report.pruned_files],
+            },
             hint=(
-                "Dismiss the modal dialog inside Origin, then retry or call "
-                "origin_status(stop_bridge=True) before closing Origin."
+                "Start the bridge inside Windows Origin 2026/2027 via the "
+                "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
             ),
         )
 
-    st = client.status(timeout=timeout_s)
+    # Handle graceful stop_bridge=True (requires explicit target when 2+ instances are live!)
+    if stop_bridge:
+        if target is not None and target.strip().lower() == "all":
+            stopped_results: list[StoppedInstanceResult] = []
+            remaining_instances: list[DiscoveredInstance] = []
+            for inst in report.instances:
+                try:
+                    client.pin_instance(inst).stop_bridge(timeout=min(timeout_s, 3.0))
+                    stopped_results.append(
+                        StoppedInstanceResult(
+                            instance_id=inst.instance_id,
+                            pid=inst.pid,
+                            port=inst.port,
+                            project_path=inst.project_path,
+                            project_name=inst.project_name,
+                            stopped=True,
+                        )
+                    )
+                except OriginMCPError as exc:
+                    stopped_results.append(
+                        StoppedInstanceResult(
+                            instance_id=inst.instance_id,
+                            pid=inst.pid,
+                            port=inst.port,
+                            project_path=inst.project_path,
+                            project_name=inst.project_name,
+                            stopped=False,
+                            error=exc.message,
+                        )
+                    )
+                    remaining_instances.append(inst)
+            client.clear_selection()
+            remaining_summaries = [
+                _instance_to_summary(inst, is_selected=False) for inst in remaining_instances
+            ]
+            all_stopped = all(item.stopped for item in stopped_results)
+            return StatusResult(
+                connected=bool(remaining_instances),
+                stopped=all_stopped,
+                instance_count=len(remaining_instances),
+                selected_target=None,
+                selection_required=len(remaining_instances) >= 2,
+                instances=remaining_summaries,
+                stopped_instances=stopped_results,
+            )
+
+        if target is None and len(report.instances) >= 2:
+            raise OriginMCPError(
+                ErrorCode.AMBIGUOUS_ORIGIN_TARGET,
+                (
+                    f"Multiple Origin instances ({len(report.instances)}) are running; "
+                    "origin_status(stop_bridge=True) requires an explicit target."
+                ),
+                details={
+                    "instance_count": len(report.instances),
+                    "selected_target": client.selected_target,
+                    "instances": [
+                        inst.to_brief_dict(is_selected=client.is_selected(inst))
+                        for inst in report.instances
+                    ],
+                },
+                hint=(
+                    "Pass target='<project_name|full_path|pid:N|port:N>' to stop one Origin "
+                    "window, or target='all' to stop every connected Origin bridge."
+                ),
+            )
+
+        matched = report.instances[0] if target is None else match_target(report.instances, target)
+        client.pin_instance(matched).stop_bridge(timeout=min(timeout_s, 3.0))
+        if client.is_selected(matched):
+            client.clear_selection()
+
+        remaining = [
+            inst
+            for inst in report.instances
+            if (inst.pid, inst.handshake.token) != (matched.pid, matched.handshake.token)
+        ]
+        remaining_summaries = [
+            _instance_to_summary(inst, is_selected=client.is_selected(inst)) for inst in remaining
+        ]
+        stopped_item = StoppedInstanceResult(
+            instance_id=matched.instance_id,
+            pid=matched.pid,
+            port=matched.port,
+            project_path=matched.project_path,
+            project_name=matched.project_name,
+            stopped=True,
+        )
+        return StatusResult(
+            connected=bool(remaining),
+            stopped=True,
+            instance_id=matched.instance_id,
+            origin_version=matched.origin_version,
+            project_path=matched.project_path,
+            project_name=matched.project_name,
+            ui_healthy=not matched.heartbeat.ui_blocked,
+            ui_blocked=matched.heartbeat.ui_blocked,
+            modal_dialog_title=matched.heartbeat.modal_dialog_title,
+            queue_depth=matched.heartbeat.queue_depth,
+            uptime_s=matched.heartbeat.uptime_s,
+            host=matched.host,
+            port=matched.port,
+            pid=matched.pid,
+            handshake_path=str(matched.handshake_path),
+            instance_count=len(remaining),
+            selected_target=client.selected_target,
+            selection_required=len(remaining) >= 2 and client.selected_target is None,
+            instances=remaining_summaries,
+            stopped_instances=[stopped_item],
+        )
+
+    # Read-only status / instance listing / sticky target selection
+    if target is not None:
+        matched = match_target(report.instances, target)
+        if select:
+            client.select_instance(matched)
+        summaries = [
+            _instance_to_summary(inst, is_selected=client.is_selected(inst))
+            for inst in report.instances
+        ]
+        if matched.heartbeat.ui_blocked:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_UI_BLOCKED,
+                (
+                    f"Origin instance '{matched.instance_id}' ({matched.project_name}) UI thread "
+                    "is currently blocked by a modal dialog"
+                    + (
+                        f": {matched.heartbeat.modal_dialog_title!r}"
+                        if matched.heartbeat.modal_dialog_title
+                        else "."
+                    )
+                ),
+                details={
+                    "instance_id": matched.instance_id,
+                    "pid": matched.pid,
+                    "project_name": matched.project_name,
+                    "heartbeat": matched.heartbeat.model_dump(mode="json"),
+                    "instances": [s.model_dump(mode="json") for s in summaries],
+                },
+                hint=(
+                    "Dismiss the modal dialog inside Origin, then retry or call "
+                    f"origin_status(target='{matched.instance_id}', stop_bridge=True)."
+                ),
+            )
+        return _status_from_instance(
+            matched,
+            all_instances=summaries,
+            selected_target=client.selected_target,
+            selection_required=False,
+        )
+
+    selected, _stale_cleared = client.resolve_selected(report.instances)
+
+    if len(report.instances) == 1:
+        only = report.instances[0]
+        if select:
+            client.select_instance(only)
+        summaries = [_instance_to_summary(only, is_selected=client.is_selected(only))]
+        if only.heartbeat.ui_blocked:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_UI_BLOCKED,
+                (
+                    "Origin's UI thread is currently blocked by a modal dialog"
+                    + (
+                        f": {only.heartbeat.modal_dialog_title!r}"
+                        if only.heartbeat.modal_dialog_title
+                        else "."
+                    )
+                ),
+                details={
+                    "instance_id": only.instance_id,
+                    "heartbeat": only.heartbeat.model_dump(mode="json"),
+                    "instances": [s.model_dump(mode="json") for s in summaries],
+                },
+                hint=(
+                    "Dismiss the modal dialog inside Origin, then retry or call "
+                    "origin_status(stop_bridge=True) before closing Origin."
+                ),
+            )
+        return _status_from_instance(
+            only,
+            all_instances=summaries,
+            selected_target=client.selected_target,
+            selection_required=False,
+        )
+
+    # 2+ live instances and target is omitted
+    if select:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "select=True requires an explicit target when multiple Origin instances are running.",
+            details={
+                "instances": [inst.to_brief_dict() for inst in report.instances],
+            },
+            hint="Call origin_status(target='<project_name|pid:N>', select=True).",
+        )
+
+    summaries = [
+        _instance_to_summary(inst, is_selected=client.is_selected(inst))
+        for inst in report.instances
+    ]
+    if selected is not None:
+        return _status_from_instance(
+            selected,
+            all_instances=summaries,
+            selected_target=selected.instance_id,
+            selection_required=False,
+        )
+
     return StatusResult(
         connected=True,
         stopped=False,
-        origin_version=str(st.get("origin_version") or hb.origin_version),
-        project_path=str(st.get("project_path") or ""),
-        active_window=str(st.get("active_window") or ""),
-        active_folder=str(st.get("active_folder") or ""),
-        visible=bool(st.get("visible", True)),
-        ui_healthy=not hb.ui_blocked,
-        ui_blocked=hb.ui_blocked,
-        modal_dialog_title=hb.modal_dialog_title,
-        queue_depth=hb.queue_depth,
-        uptime_s=hb.uptime_s,
-        host=handshake.host,
-        port=handshake.port,
-        pid=hb.pid,
-        handshake_path=str(client.handshake_path),
+        ui_healthy=any(not inst.heartbeat.ui_blocked for inst in report.instances),
+        ui_blocked=all(inst.heartbeat.ui_blocked for inst in report.instances),
+        instance_count=len(summaries),
+        selected_target=None,
+        selection_required=True,
+        instances=summaries,
     )
 
 
@@ -285,11 +664,16 @@ def origin_status(
 # ---------------------------------------------------------------------------
 
 
-def origin_list_project(client: OriginBridgeClient) -> ProjectListing:
+def origin_list_project(
+    client: OriginBridgeClient,
+    *,
+    target: str | None = None,
+) -> ProjectListing:
     """List all graphs and workbooks in the active Origin project with exact PE folder paths."""
+    bound = client.for_target(target)
     script = build_list_project_script()
     res = _run_and_check(
-        client, script, capture_log=True, read_only=True, operation="origin_list_project"
+        bound, script, capture_log=True, read_only=True, operation="origin_list_project"
     )
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
@@ -331,11 +715,17 @@ def origin_list_project(client: OriginBridgeClient) -> ProjectListing:
 # ---------------------------------------------------------------------------
 
 
-def origin_inspect_graph(client: OriginBridgeClient, *, graph_name: str) -> GraphInspection:
+def origin_inspect_graph(
+    client: OriginBridgeClient,
+    *,
+    graph_name: str,
+    target: str | None = None,
+) -> GraphInspection:
     """Inspect a graph's exact physical layer geometry, axis ticks, plotted datasets, and labels."""
+    bound = client.for_target(target)
     script = build_inspect_graph_script(graph_name)
     res = _run_and_check(
-        client, script, capture_log=True, read_only=True, operation="origin_inspect_graph"
+        bound, script, capture_log=True, read_only=True, operation="origin_inspect_graph"
     )
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
@@ -468,8 +858,10 @@ def origin_import_table(
     long_name: str | None = None,
     sparklines: bool = False,
     staging_root: Path | None = None,
+    target: str | None = None,
 ) -> ImportTableResult:
     """Stage a table to Windows Temp, import via ``impASC``, verify rows/samples, and clean up."""
+    bound = client.for_target(target)
     with stage_file_for_origin(source_path, staging_root=staging_root) as staged:
         script = build_import_table_script(
             windows_path=staged.staged_windows_path,
@@ -478,7 +870,7 @@ def origin_import_table(
             long_name=long_name,
             sparklines=sparklines,
         )
-        res = _run_and_check(client, script, capture_log=True, operation="origin_import_table")
+        res = _run_and_check(bound, script, capture_log=True, operation="origin_import_table")
 
     records = _parse_sentinel_records(str(res.get("log") or ""))
     imp_rec: list[str] | None = None
@@ -573,9 +965,11 @@ def origin_edit_worksheet(
     derived_columns: Sequence[DerivedColumnSpec] = (),
     column_metadata: Sequence[ColumnMetadataSpec] = (),
     delete_rows: Sequence[RowRangeSpec] = (),
+    target: str | None = None,
 ) -> EditWorksheetResult:
     """Safely derive columns, update metadata/designations, and delete full rows across all cols."""
     ordered_deletes = _validate_non_overlapping_ranges(delete_rows)
+    bound = client.for_target(target)
 
     fs = FIELD_SEP
     lines: list[str] = [
@@ -633,7 +1027,7 @@ def origin_edit_worksheet(
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
 
-    res = _run_and_check(client, script, capture_log=True, operation="origin_edit_worksheet")
+    res = _run_and_check(bound, script, capture_log=True, operation="origin_edit_worksheet")
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     wks_rec: list[str] | None = None
@@ -691,6 +1085,7 @@ def origin_compose_figure(
     long_name: str | None = None,
     template: str = "origin",
     fit_page: bool = False,
+    target: str | None = None,
 ) -> ComposeFigureResult:
     """Build a multi-layer physical-size figure and assert exact dataset bindings on readback."""
     if not layers:
@@ -712,6 +1107,7 @@ def origin_compose_figure(
             sanitize_labtalk_identifier(plot.book_short_name, field_name="book_short_name")
 
     safe_template = sanitize_template_name(template)
+    bound = client.for_target(target)
     ordered = sorted(layers, key=lambda spec: spec.layer_index)
     max_layer = max(spec.layer_index for spec in ordered)
 
@@ -779,7 +1175,7 @@ def origin_compose_figure(
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
 
-    res = _run_and_check(client, script, capture_log=True, operation="origin_compose_figure")
+    res = _run_and_check(bound, script, capture_log=True, operation="origin_compose_figure")
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     composed_rec: list[str] | None = None
@@ -934,6 +1330,7 @@ def origin_style_layers(
     graph_name: str,
     layers: Sequence[LayerStyleSpec],
     check_corner_minor_ticks: bool = False,
+    target: str | None = None,
 ) -> StyleLayersResult:
     """Apply declarative publication-grade styling across layers."""
     if not layers:
@@ -1072,7 +1469,8 @@ def origin_style_layers(
     lines.append(f'type "{SENTINEL}{fs}STYLED{fs}%(page.name$)";')
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
-    res = _run_and_check(client, script, capture_log=True, operation="origin_style_layers")
+    bound = client.for_target(target)
+    res = _run_and_check(bound, script, capture_log=True, operation="origin_style_layers")
 
     records = _parse_sentinel_records(str(res.get("log") or ""))
     styled_rec = next((r for r in records if r and r[0] == "STYLED" and len(r) >= 2), None)
@@ -1105,6 +1503,7 @@ def origin_place_labels(
     run_pfit2l_first: bool = False,
     pfit2l_margin: PfitMargin = "tight",
     drift_tolerance: float = 0.02,
+    target: str | None = None,
 ) -> PlaceLabelsResult:
     """Place labels with strict multi-round-trip ``pfit2l`` isolation and readback drift guard."""
     if not labels:
@@ -1116,6 +1515,8 @@ def origin_place_labels(
     for lbl in labels:
         sanitize_labtalk_identifier(lbl.name, field_name="label.name")
 
+    # Pin ONE resolved Origin PID across all sequential round-trips of this tool call.
+    bound = client.for_target(target)
     fs = FIELD_SEP
     round_trips = 0
     width_mm: float | None = None
@@ -1138,7 +1539,7 @@ def origin_place_labels(
         geom_script = "\n".join(geom_lines) + "\n"
         assert_labtalk_safe(geom_script)
         geom_res = _run_and_check(
-            client,
+            bound,
             geom_script,
             capture_log=True,
             read_only=True,
@@ -1200,14 +1601,14 @@ def origin_place_labels(
         seed_script = "\n".join(seed_lines) + "\n"
         assert_labtalk_safe(seed_script)
         _run_and_check(
-            client, seed_script, capture_log=True, operation="origin_place_labels(seed_before_pfit)"
+            bound, seed_script, capture_log=True, operation="origin_place_labels(seed_before_pfit)"
         )
         round_trips += 1
 
         pfit_script = build_pfit2l_script(graph_name, margin=pfit2l_margin)
         assert_labtalk_safe(pfit_script)
         pfit_res = _run_and_check(
-            client, pfit_script, capture_log=True, operation="origin_place_labels(pfit2l)"
+            bound, pfit_script, capture_log=True, operation="origin_place_labels(pfit2l)"
         )
         round_trips += 1
         pfit_rec = next(
@@ -1260,7 +1661,7 @@ def origin_place_labels(
     place_script = "\n".join(place_lines) + "\n"
     assert_labtalk_safe(place_script)
     place_res = _run_and_check(
-        client, place_script, capture_log=True, operation="origin_place_labels"
+        bound, place_script, capture_log=True, operation="origin_place_labels"
     )
     round_trips += 1
 
@@ -1355,6 +1756,7 @@ def origin_merge_graphs(
     right_margin: float = 5.0,
     top_margin: float = 5.0,
     bottom_margin: float = 5.0,
+    target: str | None = None,
 ) -> MergeGraphsResult:
     """Non-destructively merge multiple graphs with ``+char(10)$+`` delimiter and ``keep:=1``."""
     names = [g.strip() for g in graph_names if g.strip()]
@@ -1369,6 +1771,8 @@ def origin_merge_graphs(
         graphs_expr = build_merge_graph_list(names)
     except ValueError as exc:
         raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
+
+    bound = client.for_target(target)
 
     keep_flag = 1 if keep_sources else 0
     fs = FIELD_SEP
@@ -1395,7 +1799,7 @@ def origin_merge_graphs(
 
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
-    res = _run_and_check(client, script, capture_log=True, operation="origin_merge_graphs")
+    res = _run_and_check(bound, script, capture_log=True, operation="origin_merge_graphs")
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     merged_rec = next((r for r in records if r and r[0] == "MERGED" and len(r) >= 8), None)
@@ -1432,11 +1836,13 @@ def origin_render_preview(
     max_width_px: int = 1600,
     staging_root: Path | None = None,
     preview_cache_dir: Path | None = None,
+    target: str | None = None,
 ) -> RenderPreviewResult:
     """Activate graph, export PNG preview to a local path, and return dimensions."""
     if max_width_px <= 0:
         raise OriginMCPError(ErrorCode.INVALID_REQUEST, "max_width_px must be > 0.")
 
+    bound = client.for_target(target)
     using_default_cache = output_path is None
     if output_path is not None:
         dest_path = (
@@ -1463,7 +1869,7 @@ def origin_render_preview(
         )
         assert_labtalk_safe(script)
         res = _run_and_check(
-            client, script, capture_log=True, read_only=True, operation="origin_render_preview"
+            bound, script, capture_log=True, read_only=True, operation="origin_render_preview"
         )
         actual_graph, width_mm, height_mm = _extract_export_meta(str(res.get("log") or ""))
         _assert_active_window_matches(actual_graph, graph_name, kind="graph")
@@ -1508,6 +1914,7 @@ def origin_export_figure(
     dpi: int = 600,
     width_px: int | None = None,
     staging_root: Path | None = None,
+    target: str | None = None,
 ) -> ExportFigureResult:
     """Export final publication figure (default PNG-only; PDF only when explicitly requested)."""
     if fmt == "png" and dpi <= 0:
@@ -1530,6 +1937,9 @@ def origin_export_figure(
                 f"Use a '.{fmt}' output path or pass fmt='{dest_path.suffix.lstrip('.').lower()}'."
             ),
         )
+
+    # Pin ONE resolved Origin PID across both dim_script and expGraph round-trips.
+    bound = client.for_target(target)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Read physical page width first so PNG export hits exact physical DPI pixel dimensions.
@@ -1541,7 +1951,7 @@ def origin_export_figure(
         + f'$(page.height){fs}$(page.unit)";\n'
     )
     dim_res = _run_and_check(
-        client, dim_script, capture_log=True, read_only=True, operation="origin_export_figure(size)"
+        bound, dim_script, capture_log=True, read_only=True, operation="origin_export_figure(size)"
     )
     actual_graph, width_mm, height_mm = _extract_export_meta(str(dim_res.get("log") or ""))
     _assert_active_window_matches(actual_graph, graph_name, kind="graph")
@@ -1562,7 +1972,7 @@ def origin_export_figure(
         )
         assert_labtalk_safe(script)
         exp_res = _run_and_check(
-            client, script, capture_log=True, read_only=True, operation="origin_export_figure"
+            bound, script, capture_log=True, read_only=True, operation="origin_export_figure"
         )
         exp_graph, exp_w_mm, exp_h_mm = _extract_export_meta(str(exp_res.get("log") or ""))
         _assert_active_window_matches(exp_graph, graph_name, kind="graph")
@@ -1618,12 +2028,14 @@ def origin_run_labtalk(
     capture_log: bool = True,
     allow_unsafe: bool = False,
     timeout_s: float = 30.0,
+    target: str | None = None,
 ) -> RunLabTalkResult:
     """Escape hatch to run LabTalk with pre-flight static syntax guard and UI-block detection."""
     if not allow_unsafe:
         assert_labtalk_safe(script)
 
-    res = client.run_labtalk(script, capture_log=capture_log, timeout=timeout_s)
+    bound = client.for_target(target)
+    res = bound.run_labtalk(script, capture_log=capture_log, timeout=timeout_s)
     if not res.get("ok", True):
         raise OriginMCPError(
             ErrorCode.LABTALK_RUNTIME_ERROR,

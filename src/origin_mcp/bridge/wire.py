@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION: int = 1
-BRIDGE_VERSION: str = "0.1.0"
+BRIDGE_VERSION: str = "0.2.0"
 DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
 DEFAULT_BRIDGE_PORT: int = 47631
 MAX_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
@@ -147,11 +147,33 @@ def default_bridge_temp_dir() -> Path:
     return Path(tempfile.gettempdir())
 
 
-def default_bridge_handshake_path() -> Path:
-    """Return the default handshake path on the host where the bridge runs."""
+def explicit_bridge_handshake_path() -> Path | None:
+    """Return the explicitly pinned handshake path from ``ORIGIN_MCP_BRIDGE_HANDSHAKE``, if set."""
     override = (os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE") or "").strip()
     if override:
         return Path(_normalize_drive_only(override))
+    return None
+
+
+def default_bridge_instances_dir() -> Path:
+    """Return the per-PID bridge registry directory (``<temp>/origin-mcp/instances``)."""
+    return default_bridge_temp_dir() / "origin-mcp" / "instances"
+
+
+def default_bridge_instance_path(pid: int | None = None) -> Path:
+    """Return this Origin process's handshake path (pinned override or per-PID registry file)."""
+    explicit = explicit_bridge_handshake_path()
+    if explicit is not None:
+        return explicit
+    effective_pid = os.getpid() if pid is None else int(pid)
+    return default_bridge_instances_dir() / f"bridge-{effective_pid}.json"
+
+
+def default_bridge_handshake_path() -> Path:
+    """Return the explicit or legacy single-file handshake path on the bridge host."""
+    explicit = explicit_bridge_handshake_path()
+    if explicit is not None:
+        return explicit
     return default_bridge_temp_dir() / "origin-mcp" / "bridge.json"
 
 
@@ -203,3 +225,28 @@ def remove_handshake_safe(path: Path) -> None:
     """Best-effort removal of the bridge handshake file on shutdown."""
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
+
+
+def remove_handshake_if_owned(
+    path: Path,
+    *,
+    expected_pid: int,
+    expected_token: str,
+) -> bool:
+    """Remove *path* only when it still belongs to ``(expected_pid, expected_token)``."""
+    try:
+        if not path.is_file():
+            return False
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return False
+        file_pid = raw.get("pid")
+        file_token = str(raw.get("token") or "")
+        if file_pid != expected_pid or not verify_token(file_token, expected_token):
+            return False
+    except (OSError, ValueError, TypeError):
+        return False
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+        return True
+    return False

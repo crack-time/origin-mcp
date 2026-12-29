@@ -367,11 +367,24 @@ def default_windows_temp_dir() -> Path:
     return Path(tempfile.gettempdir())
 
 
-def default_handshake_path() -> Path:
-    """Return the default handshake JSON path (`bridge.json`)."""
+def explicit_handshake_path() -> Path | None:
+    """Return the explicitly pinned handshake path from ``ORIGIN_MCP_BRIDGE_HANDSHAKE``, if set."""
     override = (os.environ.get(ENV_HANDSHAKE) or "").strip()
     if override:
         return _path_from_env_value(override)
+    return None
+
+
+def default_instances_dir() -> Path:
+    """Return the per-PID multi-instance bridge registry directory."""
+    return default_windows_temp_dir() / "origin-mcp" / "instances"
+
+
+def default_handshake_path() -> Path:
+    """Return the explicit or legacy single-file handshake JSON path (`bridge.json`)."""
+    explicit = explicit_handshake_path()
+    if explicit is not None:
+        return explicit
     return default_windows_temp_dir() / "origin-mcp" / "bridge.json"
 
 

@@ -14,7 +14,6 @@ import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
 
 from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT, replace_file_with_retry
 from origin_mcp.paths import _clear_readonly_tree, to_origin_windows_path
@@ -74,14 +73,6 @@ def _encode_rgba_png(width: int, height: int, rgba_rows: list[bytes]) -> bytes:
         + _chunk(b"IDAT", zlib.compress(raw, level=9))
         + _chunk(b"IEND", b"")
     )
-
-
-def _wrap_png_as_ico(png_bytes: bytes, *, size: int = 32) -> bytes:
-    """Wrap a PNG-compressed RGBA image inside a standard Windows ``.ico`` container."""
-    dim = 0 if size >= 256 else size
-    icon_dir = struct.pack("<HHH", 0, 1, 1)  # reserved=0, type=1 (ICO), count=1
-    entry = struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png_bytes), 6 + 16)
-    return icon_dir + entry + png_bytes
 
 
 def _sdf_rounded_box(
@@ -144,17 +135,11 @@ def _power_glyph_dist(gx: float, gy: float) -> float:
     return min(d_stem, d_arc)
 
 
-def _make_bridge_icon_png(
-    kind: Literal["toggle", "tray_on"] = "toggle",
-    *,
-    size: int = 64,
-) -> bytes:
+def _make_bridge_icon_png(*, size: int = 64) -> bytes:
     """Render a 4x supersampled anti-aliased RGBA PNG icon using pure stdlib.
 
-    - ``"toggle"``: Sleek 64x64 rounded blue-teal badge with scientific spectrum curve
-      motif and crisp centered white power-toggle symbol (for Origin Apps Gallery).
-    - ``"tray_on"``: Connected-state icon with bright emerald status dot in bottom-right
-      (for the Windows System Tray icon when the bridge is actively listening).
+    Sleek 64x64 rounded blue-teal badge with scientific spectrum curve motif and crisp
+    centered white power-toggle symbol for Origin's Apps Gallery.
     """
     ss = 4
     inv_ss = 1.0 / ss
@@ -239,14 +224,6 @@ def _make_bridge_icon_png(
                         if d_fg <= 0.0:
                             pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.98)
 
-                    # 5. Connected-state glowing green dot badge for Windows System Tray icon
-                    if kind == "tray_on":
-                        dot_d = math.hypot(nx - 49.0, ny - 49.0)
-                        if dot_d <= 10.5:
-                            pixel = _blend_over(pixel, (255.0, 255.0, 255.0), 0.96)
-                        if dot_d <= 8.0:
-                            pixel = _blend_over(pixel, (34.0, 197.0, 94.0), 1.0)  # #22C55E
-
                     pa = pixel[3]
                     acc_r += pixel[0] * pa
                     acc_g += pixel[1] * pa
@@ -315,7 +292,8 @@ def _render_toggle_script(*, port: int, windows_handshake_path: str | None) -> s
 
 ZERO print() calls so Origin's Script Window never pops open.
 All diagnostics are written to ``bridge.log``, and user feedback uses native
-Windows ``MessageBoxW``, an Origin-owned floating status pill, and a system tray icon.
+Windows ``MessageBoxW`` and an Origin-owned floating ``MCP ON`` status pill.
+Strictly isolated per Origin PID so clicking one Origin window NEVER affects another.
 """
 
 from __future__ import annotations
@@ -334,12 +312,16 @@ if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
 import origin_mcp_bridge.server as _srv  # noqa: E402
-from origin_mcp_bridge.ux import append_bridge_log, show_message_box  # noqa: E402
+from origin_mcp_bridge.ux import (  # noqa: E402
+    append_bridge_log,
+    format_project_display_name,
+    show_message_box,
+)
 from origin_mcp_bridge.wire import (  # noqa: E402
     PROTOCOL_VERSION,
-    default_bridge_handshake_path,
+    default_bridge_instance_path,
     recv_frame,
-    remove_handshake_safe,
+    remove_handshake_if_owned,
     send_frame,
 )
 
@@ -361,76 +343,116 @@ def _maybe_reload_bridge() -> None:
             importlib.reload(mod)
 
 
-def _stop_via_rpc(hs_path: Path) -> bool:
+def _stop_via_rpc(hs_path: Path, *, expected_pid: int) -> dict[str, object] | None:
+    """Stop a same-PID bridge via loopback RPC. Never touches another Origin PID."""
     if not hs_path.is_file():
-        return False
+        return None
     try:
         info = json.loads(hs_path.read_text(encoding="utf-8"))
-        with socket.create_connection((info["host"], int(info["port"])), timeout=1.5) as sock:
+        if not isinstance(info, dict):
+            return None
+        file_pid = int(info.get("pid", -1))
+        if file_pid != expected_pid:
+            return None
+        host = str(info["host"])
+        port = int(info["port"])
+        token = str(info["token"])
+    except Exception:
+        return None
+
+    try:
+        with socket.create_connection((host, port), timeout=1.5) as sock:
             sock.settimeout(1.5)
             send_frame(
                 sock,
                 {{
                     "protocol_version": PROTOCOL_VERSION,
                     "request_id": uuid.uuid4().hex,
-                    "token": str(info["token"]),
+                    "token": token,
                     "method": "stop_bridge",
                     "params": {{}},
                 }},
             )
             resp = recv_frame(sock)
-            return bool(resp.get("ok"))
+            if bool(resp.get("ok")):
+                return info
+            return None
     except Exception:
-        remove_handshake_safe(hs_path)
-        return False
+        remove_handshake_if_owned(hs_path, expected_pid=expected_pid, expected_token=token)
+        return None
 
 
 def main() -> None:
-    hs_override = os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE")
+    current_pid = os.getpid()
+    hs_override = (os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE") or "").strip()
     hs_path = Path(hs_override) if hs_override else {hs_expr}
-    effective_hs = hs_path if hs_path is not None else default_bridge_handshake_path()
-    tray_ico = _APP_DIR / "tray_connected.ico"
+    effective_hs = (
+        hs_path if hs_path is not None else default_bridge_instance_path(pid=current_pid)
+    )
 
     try:
-        # 1. If already running (in-process or via live loopback RPC), toggle OFF cleanly.
+        # 1. If already running in THIS Origin process, toggle OFF cleanly.
         active = _srv.get_active_bridge()
         if active is not None:
             if active.is_running:
+                stopped_port = active.port
+                stopped_pid = active.pid
+                proj_label, _ = active.get_live_project_info()
                 _srv.stop_bridge()
-                append_bridge_log("Bridge toggled OFF (in-process).")
+                append_bridge_log(
+                    f"Bridge toggled OFF (in-process, port={{stopped_port}}, "
+                    f"project={{proj_label}})."
+                )
                 show_message_box(
                     "{APP_NAME}",
-                    "Origin MCP Bridge 已停止\\n\\n现在可以安全关闭 Origin。",
+                    "Origin MCP Bridge 已停止\\n\\n"
+                    f"• 当前项目：{{proj_label}}\\n"
+                    f"• 实例：PID {{stopped_pid}} · 端口 {{stopped_port}}\\n\\n"
+                    "现在可以安全关闭当前 Origin 窗口。",
                 )
                 return
             _srv.stop_bridge()
 
-        if _stop_via_rpc(effective_hs):
-            append_bridge_log("Bridge toggled OFF (loopback RPC).")
+        # 2. Same-PID loopback fallback ONLY (verifies pid == os.getpid() before connecting).
+        stopped_info = _stop_via_rpc(effective_hs, expected_pid=current_pid)
+        if stopped_info is not None:
+            stopped_port = int(stopped_info.get("port", 0))
+            proj_label = format_project_display_name(
+                str(stopped_info.get("initial_project_path") or "")
+            )
+            append_bridge_log(
+                f"Bridge toggled OFF (same-PID loopback RPC, port={{stopped_port}})."
+            )
             show_message_box(
                 "{APP_NAME}",
-                "Origin MCP Bridge 已停止\\n\\n现在可以安全关闭 Origin。",
+                "Origin MCP Bridge 已停止\\n\\n"
+                f"• 当前项目：{{proj_label}}\\n"
+                f"• 实例：PID {{current_pid}} · 端口 {{stopped_port}}\\n\\n"
+                "现在可以安全关闭当前 Origin 窗口。",
             )
             return
 
-        # 2. Not running -> reload any updated modules and toggle ON!
+        # 3. Not running in this Origin window -> reload updated modules and toggle ON!
         _maybe_reload_bridge()
         port = int(os.environ.get("ORIGIN_MCP_BRIDGE_PORT", "{port}"))
         info = _srv.start_bridge(
             port=port,
             handshake_path=hs_path,
-            tray_ico_path=tray_ico if tray_ico.is_file() else None,
         )
-        bound_port = info["port"]
+        bound_port = int(info["port"])
+        bound_pid = int(info["pid"])
+        proj_label = format_project_display_name(str(info.get("initial_project_path") or ""))
         append_bridge_log(
             f"Bridge toggled ON on {{info['host']}}:{{bound_port}} "
-            f"(pid={{info['pid']}}, Origin={{info['origin_version']}})."
+            f"(pid={{bound_pid}}, Origin={{info['origin_version']}}, project={{proj_label}})."
         )
         show_message_box(
             "{APP_NAME}",
-            f"Origin MCP Bridge 已启动（端口 {{bound_port}}）\\n\\n"
-            "• 右上角已显示可拖动的「MCP ON」浮标（右键可停止 Bridge），系统托盘图标亦同步在线\\n"
-            "• 再次点击 Origin MCP Bridge 图标或右键浮标即可停止并安全关闭 Origin",
+            "Origin MCP Bridge 已启动\\n\\n"
+            f"• 当前项目：{{proj_label}}\\n"
+            f"• 实例：PID {{bound_pid}} · 端口 {{bound_port}}\\n"
+            "• 右上角已显示可拖动的「MCP ON」浮标（右键可查看项目/PID 并停止当前窗口 Bridge）\\n"
+            "• 再次点击 Origin MCP Bridge 图标或右键浮标即可停止当前窗口 Bridge",
         )
     except Exception as exc:
         append_bridge_log(f"Toggle error: {{exc}}\\n{{traceback.format_exc()}}")
@@ -745,11 +767,7 @@ def install_bridge_apps(
         ),
     )
     _write_text(app_dir / "Launch.ogs", _render_toggle_ogs())
-    _write_bytes(app_dir / "AppIcon.png", _make_bridge_icon_png("toggle", size=64))
-    _write_bytes(
-        app_dir / "tray_connected.ico",
-        _wrap_png_as_ico(_make_bridge_icon_png("tray_on", size=32), size=32),
-    )
+    _write_bytes(app_dir / "AppIcon.png", _make_bridge_icon_png(size=64))
     _write_text(
         app_dir / "toggle_bridge.py",
         _render_toggle_script(port=port, windows_handshake_path=win_handshake),

@@ -55,14 +55,14 @@ def _as_int(val: Any) -> int:
 
 
 class _FakePillWin32Env:
-    """Simulated 64-bit Windows user32/gdi32/kernel32/shell32/dwmapi environment for pill tests."""
+    """Simulated 64-bit Windows user32/gdi32/kernel32/dwmapi environment for pill tests."""
 
     def __init__(self) -> None:
         self.ui_tid = 4001
         self.current_tid_fn: Any = lambda: self.ui_tid
         self.hmodule_64bit = 0x00007FF712340000
         self.main_hwnd = 0x0000000200010000
-        self.tray_hwnd = 0x0000000200010002
+        self.main_title = "OriginPro 2027 - sample.opju"
         self.next_hwnd = 0x0000000200020000
         self.next_gdi = 0x0000000300010000
         self.next_menu = 0x0000000400010000
@@ -105,14 +105,11 @@ class _FakePillWin32Env:
         self.round_rect_calls: list[tuple[int, int, int, int, int, int]] = []
         self.ellipse_calls: list[tuple[int, int, int, int]] = []
         self.drawn_texts: list[str] = []
-        self.tray_ops: list[tuple[int, str]] = []
-        self.destroyed_icons: list[int] = []
         self.timers_active: set[tuple[int, int]] = set()
 
         self.kernel32 = self._build_kernel32()
         self.gdi32 = self._build_gdi32()
         self.user32 = self._build_user32()
-        self.shell32 = self._build_shell32()
         self.dwmapi = self._build_dwmapi()
 
     def _alloc_gdi(self, kind: str) -> int:
@@ -361,9 +358,11 @@ class _FakePillWin32Env:
             env.foreground_calls.append(_as_int(hwnd_ptr))
             return 1
 
-        def _destroy_icon(h: Any) -> int:
-            env.destroyed_icons.append(_as_int(h))
-            return 1
+        def _get_window_text(hwnd_ptr: Any, buf: Any, _n: int) -> int:
+            h = _as_int(hwnd_ptr)
+            txt = env.main_title if h == env.main_hwnd else ""
+            buf.value = txt
+            return len(txt)
 
         def _get_monitor_info(_hmon: Any, mi_ptr: Any) -> int:
             mi = mi_ptr._obj
@@ -380,9 +379,6 @@ class _FakePillWin32Env:
 
         class _User32:
             MessageBoxW = _StrictWin32Fn("user32.MessageBoxW", lambda *_a: 1)
-            LoadImageW = _StrictWin32Fn("user32.LoadImageW", lambda *_a: 0x0000000700010000)
-            LoadIconW = _StrictWin32Fn("user32.LoadIconW", lambda *_a: 0x0000000700001111)
-            DestroyIcon = _StrictWin32Fn("user32.DestroyIcon", _destroy_icon)
             DefWindowProcW = _StrictWin32Fn("user32.DefWindowProcW", lambda *_a: 0)
             RegisterClassExW = _StrictWin32Fn("user32.RegisterClassExW", _register_class)
             UnregisterClassW = _StrictWin32Fn("user32.UnregisterClassW", _unregister_class)
@@ -393,6 +389,7 @@ class _FakePillWin32Env:
             SetWindowPos = _StrictWin32Fn("user32.SetWindowPos", _set_window_pos)
             SetWindowRgn = _StrictWin32Fn("user32.SetWindowRgn", _set_window_rgn)
             GetWindowRect = _StrictWin32Fn("user32.GetWindowRect", _get_window_rect)
+            GetWindowTextW = _StrictWin32Fn("user32.GetWindowTextW", _get_window_text)
             IsWindow = _StrictWin32Fn("user32.IsWindow", _is_window)
             IsWindowVisible = _StrictWin32Fn("user32.IsWindowVisible", _is_window_visible)
             IsIconic = _StrictWin32Fn("user32.IsIconic", _is_iconic)
@@ -419,19 +416,6 @@ class _FakePillWin32Env:
             GetDpiForWindow = _StrictWin32Fn("user32.GetDpiForWindow", lambda _h: env.dpi)
 
         return _User32()
-
-    def _build_shell32(self) -> Any:
-        env = self
-
-        def _notify(msg: int, nid_ptr: Any) -> int:
-            nid = nid_ptr._obj
-            env.tray_ops.append((int(msg), str(nid.szTip)))
-            return 1
-
-        class _Shell32:
-            Shell_NotifyIconW = _StrictWin32Fn("shell32.Shell_NotifyIconW", _notify)
-
-        return _Shell32()
 
     def _build_dwmapi(self) -> Any:
         env = self
@@ -670,18 +654,24 @@ def test_pill_manual_left_drag_updates_offset_and_tracks_origin_move() -> None:
 
 
 def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path) -> None:
-    """Right-click '停止 Bridge' stops server, removes bridge.json, tray icon, pill & singleton."""
+    """Right-click menu shows live project, PID, port & '停止当前窗口 Bridge' and tears down."""
     env = _FakePillWin32Env()
-    hs_path = tmp_path / "bridge.json"
-    ico_path = tmp_path / "tray.ico"
-    ico_path.write_bytes(b"fake-ico")
+    inst_dir = tmp_path / "instances"
+    inst_dir.mkdir()
+    hs_path = inst_dir / "bridge-7701.json"
+    # Plant a second instance file to verify "· 共 2 个连接" appears in right-click menu.
+    (inst_dir / "bridge-7702.json").write_text("{}", encoding="utf-8")
 
     class _MinRuntime:
         def get_origin_version(self) -> str:
             return "10.40"
 
         def get_status(self) -> dict[str, Any]:
-            return {"origin_version": "10.40"}
+            return {
+                "origin_version": "10.40",
+                "project_path": r"D:\exp\电输运.opju",
+                "active_window": "Graph1",
+            }
 
         def run_labtalk(
             self, script: str, *, capture_log: bool = True, read_only: bool = False
@@ -695,23 +685,22 @@ def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path)
             return 0.0
 
     class _FakeDispatcher(ThreadPumpDispatcher):
-        hwnd = env.tray_hwnd
         main_hwnd = env.main_hwnd
 
     ind = BridgeStatusIndicator(
-        tray_ico_path=ico_path,
         user32=env.user32,
-        shell32=env.shell32,
         gdi32=env.gdi32,
         kernel32=env.kernel32,
         dwmapi=env.dwmapi,
         require_win32=False,
         log_path=tmp_path / "bridge.log",
+        instances_dir=inst_dir,
     )
     server = OriginBridgeServer(
         runtime=_MinRuntime(),
         dispatcher=_FakeDispatcher(tick_interval_s=0.01),
         port=0,
+        pid=7701,
         handshake_path=hs_path,
         status_indicator=ind,
     )
@@ -721,36 +710,39 @@ def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path)
         assert ind.pill is not None and ind.pill.hwnd is not None
         pill_hwnd = ind.pill.hwnd
         assert hs_path.is_file()
-        assert env.tray_ops == [(0, f"Origin MCP Bridge: Running (port {info['port']})")]
 
-        # Right-click and choose "停止 Bridge"
+        # Right-click and choose "停止当前窗口 Bridge"
         env.menu_return_cmd = FloatingStatusPill.CMD_STOP
         env.send(pill_hwnd, FloatingStatusPill.WM_RBUTTONUP)
 
-        # Verify popup menu structure, foreground + WM_NULL dismissal, and DestroyMenu
+        # Verify popup menu shows live project, PID/port/count, foreground + WM_NULL, DestroyMenu
         assert len(env.menus_created) == 1
         hmenu, items = next(iter(env.menus_created.items()))
+        disabled_flags = (
+            FloatingStatusPill.MF_STRING
+            | FloatingStatusPill.MF_GRAYED
+            | FloatingStatusPill.MF_DISABLED
+        )
         assert items == [
+            (disabled_flags, FloatingStatusPill.CMD_INFO_PROJECT, "当前项目: 电输运.opju"),
             (
-                FloatingStatusPill.MF_STRING
-                | FloatingStatusPill.MF_GRAYED
-                | FloatingStatusPill.MF_DISABLED,
-                FloatingStatusPill.CMD_INFO,
-                f"Origin MCP Bridge (端口 {info['port']})",
+                disabled_flags,
+                FloatingStatusPill.CMD_INFO_CONN,
+                f"PID 7701 · 端口 {info['port']} · 共 2 个连接",
             ),
             (FloatingStatusPill.MF_SEPARATOR, 0, None),
-            (FloatingStatusPill.MF_STRING, FloatingStatusPill.CMD_STOP, "停止 Bridge"),
+            (FloatingStatusPill.MF_STRING, FloatingStatusPill.CMD_STOP, "停止当前窗口 Bridge"),
         ]
         assert env.foreground_calls == [pill_hwnd]
         assert (pill_hwnd, FloatingStatusPill.WM_NULL, 0, 0) in env.posted_messages
         assert env.menus_destroyed == [hmenu]
 
-        # Server, handshake, singleton, tray icon, pill, GDI handles & class all torn down!
+        # Server, own handshake, singleton, pill, GDI handles & class torn down; other PID intact!
         assert not server.is_running
         assert get_active_bridge() is None
         assert not hs_path.exists()
+        assert (inst_dir / "bridge-7702.json").is_file()
         assert ind.pill is None
-        assert env.tray_ops[-1][0] == 2  # NIM_DELETE
         assert env.registered_classes == {}
         assert env.gdi_live == {}
     finally:
@@ -824,29 +816,26 @@ def test_pill_cross_thread_destroy_unique_classes_and_create_failure_cleanup() -
 
 
 def test_indicator_graceful_fallback_when_pill_creation_fails(tmp_path: Path) -> None:
-    """If pill creation fails, BridgeStatusIndicator logs to bridge.log and keeps tray icon."""
+    """If pill creation fails, BridgeStatusIndicator logs to bridge.log without crashing."""
     env = _FakePillWin32Env()
     env.fail_create_window = True
-    ico = tmp_path / "tray.ico"
-    ico.write_bytes(b"fake-ico")
     log_path = tmp_path / "bridge.log"
 
     ind = BridgeStatusIndicator(
-        tray_ico_path=ico,
         user32=env.user32,
-        shell32=env.shell32,
         gdi32=env.gdi32,
         kernel32=env.kernel32,
         require_win32=False,
         log_path=log_path,
     )
-    ind.activate(port=47631, tray_hwnd=env.tray_hwnd, main_hwnd=env.main_hwnd)
+    ind.activate(port=47631, main_hwnd=env.main_hwnd, pid=9001)
     assert ind.pill is None
-    assert env.tray_ops == [(0, "Origin MCP Bridge: Running (port 47631)")]
-    assert "Floating status pill creation failed" in log_path.read_text(encoding="utf-8")
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Floating status pill creation failed" in log_text
+    assert "[pid=" in log_text
 
     ind.deactivate()
-    assert env.tray_ops[-1][0] == 2  # NIM_DELETE
+    assert ind.pill is None
 
 
 def test_toggle_bridge_script_starts_fresh_after_stop_via_pill(
@@ -860,10 +849,11 @@ def test_toggle_bridge_script_starts_fresh_after_stop_via_pill(
     toggle_path = res.app_dir / "toggle_bridge.py"
     toggle_src = toggle_path.read_text(encoding="utf-8")
 
-    # Verify concise updated startup MessageBoxW mentions draggable MCP ON pill + right-click stop
+    # Verify concise updated startup MessageBoxW mentions draggable MCP ON pill & NO system tray
     assert "MCP ON" in toggle_src
     assert "右键" in toggle_src
-    assert "系统托盘" in toggle_src
+    assert "系统托盘" not in toggle_src
+    assert "tray_connected.ico" not in toggle_src
 
     # Load the installed toggle_bridge.py in isolation, stubbing origin_mcp_bridge -> real modules
     monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(hs_path))
@@ -877,7 +867,10 @@ def test_toggle_bridge_script_starts_fresh_after_stop_via_pill(
             return "10.40"
 
         def get_status(self) -> dict[str, Any]:
-            return {"origin_version": "10.40"}
+            return {
+                "origin_version": "10.40",
+                "project_path": r"C:\work\demo.opju",
+            }
 
         def run_labtalk(
             self, script: str, *, capture_log: bool = True, read_only: bool = False
@@ -896,7 +889,6 @@ def test_toggle_bridge_script_starts_fresh_after_stop_via_pill(
             handshake_path=kwargs.get("handshake_path"),
             runtime=_MinRuntime(),
             dispatcher=ThreadPumpDispatcher(tick_interval_s=0.01),
-            tray_ico_path=kwargs.get("tray_ico_path"),
         )
         active = get_active_bridge()
         assert active is not None

@@ -20,13 +20,50 @@ ExportFormat = Literal["png", "pdf"]
 # ---------------------------------------------------------------------------
 
 
+class OriginInstanceSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instance_id: str
+    pid: int
+    port: int
+    host: str = "127.0.0.1"
+    origin_version: str = "unknown"
+    bridge_version: str = "0.1.0"
+    project_path: str = ""
+    project_name: str = "(untitled)"
+    active_window: str = ""
+    active_folder: str = ""
+    visible: bool = True
+    ui_healthy: bool = True
+    ui_blocked: bool = False
+    modal_dialog_title: str | None = None
+    queue_depth: int = 0
+    uptime_s: float = 0.0
+    is_selected: bool = False
+    handshake_path: str = ""
+
+
+class StoppedInstanceResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instance_id: str
+    pid: int
+    port: int
+    project_path: str = ""
+    project_name: str = "(untitled)"
+    stopped: bool = True
+    error: str | None = None
+
+
 class StatusResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     connected: bool
     stopped: bool = False
+    instance_id: str = ""
     origin_version: str = "unknown"
     project_path: str = ""
+    project_name: str = ""
     active_window: str = ""
     active_folder: str = ""
     visible: bool = True
@@ -39,6 +76,11 @@ class StatusResult(BaseModel):
     port: int = 0
     pid: int = 0
     handshake_path: str = ""
+    instance_count: int = 0
+    selected_target: str | None = None
+    selection_required: bool = False
+    instances: list[OriginInstanceSummary] = Field(default_factory=list)
+    stopped_instances: list[StoppedInstanceResult] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

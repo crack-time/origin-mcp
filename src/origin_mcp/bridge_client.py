@@ -1,15 +1,28 @@
-"""Resilient TCP bridge client with handshake discovery and modal-dialog UI-block detection."""
+"""Resilient multi-instance TCP bridge client with discovery, stale pruning, and safe routing."""
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import json
+import ntpath
+import re
 import socket
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from origin_mcp.paths import default_handshake_path
+from origin_mcp.paths import (
+    default_handshake_path,
+    default_instances_dir,
+    explicit_handshake_path,
+)
 from origin_mcp.protocol import (
     PROTOCOL_VERSION,
     BridgeRequest,
@@ -22,6 +35,11 @@ from origin_mcp.protocol import (
     send_frame,
 )
 
+_WSAECONNREFUSED = 10061
+_CORRUPT_PRUNE_MIN_AGE_S = 1.0
+_TMP_PRUNE_MIN_AGE_S = 60.0
+_WSL_DRIVE_PREFIX_RE = re.compile(r"^/mnt/(?P<drive>[A-Za-z])(?:/(?P<rest>.*))?$")
+
 
 class HeartbeatResult(BaseModel):
     """Structured result returned immediately by the bridge IO thread."""
@@ -29,10 +47,14 @@ class HeartbeatResult(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     alive: bool
+    instance_id: str | None = None
     pid: int
     uptime_s: float
     origin_version: str = "unknown"
     bridge_version: str = "0.1.0"
+    last_project_path: str = ""
+    window_title: str = ""
+    active_window: str = ""
     dispatcher_kind: str = "unknown"
     queue_depth: int = 0
     ui_busy: bool = False
@@ -42,27 +64,377 @@ class HeartbeatResult(BaseModel):
     last_ui_tick_age_s: float = 0.0
 
 
-class OriginBridgeClient:
-    """Loopback TCP client for the Windows Origin 2027 embedded bridge.
+def extract_project_name(project_path: str = "", *, window_title: str = "") -> str:
+    """Return the concise ``.opju`` filename or ``'(untitled)'`` for an Origin instance."""
+    cleaned = project_path.strip().rstrip("\\/")
+    if cleaned:
+        base = ntpath.basename(cleaned)
+        if base and base.lower() not in {"untitled", "untitled.opju", "untitled.opj"}:
+            return base
+    title = window_title.strip()
+    if " - " in title:
+        tail = title.split(" - ", 1)[1].strip()
+        if tail.endswith(" *"):
+            tail = tail[:-2].strip()
+        if tail:
+            candidate = ntpath.basename(tail.rstrip("\\/"))
+            if candidate and candidate.lower() not in {
+                "untitled",
+                "untitled.opju",
+                "untitled.opj",
+            }:
+                return candidate
+    return "(untitled)"
 
-    Automatically distinguishes between:
-    - ``BRIDGE_UNREACHABLE`` (handshake missing / connection refused / heartbeat dead)
-    - ``ORIGIN_UI_BLOCKED`` (IO-thread heartbeat succeeds while UI-thread is blocked by a modal)
-    - ``TIMEOUT`` (IO-thread heartbeat confirms Origin is actively executing a slow task)
+
+def _normalize_match_path(raw: str) -> str:
+    """Normalize Windows or WSL paths into a lowercase forward-slash comparison form."""
+    text = raw.strip()
+    if not text:
+        return ""
+    wsl_match = _WSL_DRIVE_PREFIX_RE.match(text)
+    if wsl_match is not None:
+        drive = wsl_match.group("drive").lower()
+        rest = (wsl_match.group("rest") or "").replace("\\", "/").lstrip("/")
+        return f"{drive}:/{rest}".rstrip("/") if rest else f"{drive}:"
+    return text.replace("\\", "/").rstrip("/").lower()
+
+
+def _strip_project_ext(name: str) -> str:
+    lower = name.lower()
+    if lower.endswith(".opju"):
+        return name[:-5]
+    if lower.endswith(".opj"):
+        return name[:-4]
+    return name
+
+
+def _is_connection_refused(exc: OSError) -> bool:
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    err_no = getattr(exc, "errno", None)
+    win_err = getattr(exc, "winerror", None)
+    return err_no == errno.ECONNREFUSED or win_err == _WSAECONNREFUSED
+
+
+def _safe_unlink_if_unchanged(
+    path: Path,
+    *,
+    expected_mtime_ns: int,
+    expected_size: int,
+) -> bool:
+    """Unlink *path* ONLY if its ``(st_mtime_ns, st_size)`` still matches the probed snapshot."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if st.st_mtime_ns != expected_mtime_ns or st.st_size != expected_size:
+        return False
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _prune_stale_tmp_files(directory: Path, *, max_age_s: float = _TMP_PRUNE_MIN_AGE_S) -> None:
+    """Remove orphaned ``.bridge-*.tmp`` files older than *max_age_s*."""
+    now = time.time()
+    with contextlib.suppress(OSError):
+        if not directory.is_dir():
+            return
+        for candidate in directory.glob(".bridge-*.tmp"):
+            with contextlib.suppress(OSError):
+                st = candidate.stat()
+                if now - st.st_mtime >= max_age_s:
+                    _safe_unlink_if_unchanged(
+                        candidate,
+                        expected_mtime_ns=st.st_mtime_ns,
+                        expected_size=st.st_size,
+                    )
+
+
+@dataclass(frozen=True)
+class DiscoveredInstance:
+    """Live, authenticated Origin bridge instance discovered from the registry."""
+
+    handshake: HandshakeInfo
+    handshake_path: Path
+    heartbeat: HeartbeatResult
+    status: dict[str, Any] | None = None
+    is_legacy: bool = False
+
+    @property
+    def instance_id(self) -> str:
+        return self.handshake.resolved_instance_id
+
+    @property
+    def pid(self) -> int:
+        return self.handshake.pid
+
+    @property
+    def port(self) -> int:
+        return self.handshake.port
+
+    @property
+    def host(self) -> str:
+        return self.handshake.host
+
+    @property
+    def origin_version(self) -> str:
+        if self.status and self.status.get("origin_version"):
+            return str(self.status["origin_version"])
+        return self.heartbeat.origin_version or self.handshake.origin_version
+
+    @property
+    def bridge_version(self) -> str:
+        return self.heartbeat.bridge_version or self.handshake.bridge_version
+
+    @property
+    def project_path(self) -> str:
+        if self.status is not None and "project_path" in self.status:
+            return str(self.status.get("project_path") or "")
+        return self.heartbeat.last_project_path or self.handshake.initial_project_path
+
+    @property
+    def project_name(self) -> str:
+        return extract_project_name(
+            self.project_path,
+            window_title=self.heartbeat.window_title,
+        )
+
+    @property
+    def active_window(self) -> str:
+        if self.status is not None and "active_window" in self.status:
+            return str(self.status.get("active_window") or "")
+        return self.heartbeat.active_window
+
+    @property
+    def active_folder(self) -> str:
+        if self.status is not None:
+            return str(self.status.get("active_folder") or "")
+        return ""
+
+    @property
+    def visible(self) -> bool:
+        if self.status is not None:
+            return bool(self.status.get("visible", True))
+        return True
+
+    def to_brief_dict(self, *, is_selected: bool = False) -> dict[str, Any]:
+        """Compact summary used inside structured error payloads and diagnostics."""
+        return {
+            "instance_id": self.instance_id,
+            "pid": self.pid,
+            "port": self.port,
+            "host": self.host,
+            "origin_version": self.origin_version,
+            "bridge_version": self.bridge_version,
+            "project_path": self.project_path,
+            "project_name": self.project_name,
+            "active_window": self.active_window,
+            "active_folder": self.active_folder,
+            "visible": self.visible,
+            "ui_healthy": not self.heartbeat.ui_blocked,
+            "ui_blocked": self.heartbeat.ui_blocked,
+            "modal_dialog_title": self.heartbeat.modal_dialog_title,
+            "queue_depth": self.heartbeat.queue_depth,
+            "uptime_s": self.heartbeat.uptime_s,
+            "is_selected": is_selected,
+            "handshake_path": str(self.handshake_path),
+        }
+
+
+@dataclass(frozen=True)
+class DiscoveryReport:
+    """Result of scanning and probing all Origin bridge handshakes."""
+
+    instances: list[DiscoveredInstance] = field(default_factory=list)
+    pruned_files: list[Path] = field(default_factory=list)
+    unreachable_files: list[Path] = field(default_factory=list)
+
+
+def match_target(
+    instances: list[DiscoveredInstance],
+    target: str,
+) -> DiscoveredInstance:
+    """Match *target* against live *instances* using strict precedence and ambiguity checks."""
+    raw = target.strip()
+    if not raw:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "Origin target selector cannot be empty.",
+        )
+
+    lower = raw.lower()
+    available = [inst.to_brief_dict() for inst in instances]
+
+    def _raise_ambiguous(matches: list[DiscoveredInstance], reason: str) -> DiscoveredInstance:
+        raise OriginMCPError(
+            ErrorCode.AMBIGUOUS_ORIGIN_TARGET,
+            f"Origin target {raw!r} is ambiguous ({reason}).",
+            details={
+                "target": raw,
+                "matched_instances": [m.to_brief_dict() for m in matches],
+                "instances": available,
+            },
+            hint=(
+                "Disambiguate using a full project path, 'pid:<PID>', or 'port:<PORT>', "
+                "or call origin_status(target='pid:<PID>', select=True)."
+            ),
+        )
+
+    def _raise_not_found() -> DiscoveredInstance:
+        raise OriginMCPError(
+            ErrorCode.ORIGIN_TARGET_NOT_FOUND,
+            f"No live Origin instance matched target {raw!r}.",
+            details={"target": raw, "available_instances": available},
+            hint=(
+                "Call origin_status() to inspect all live Origin instances and pass a matching "
+                "project name, full path, 'pid:<PID>', or 'port:<PORT>'."
+            ),
+        )
+
+    # Tier 1: Explicit pid:<N>
+    if lower.startswith("pid:"):
+        pid_str = raw[4:].strip()
+        if not pid_str.isdigit():
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"Invalid PID target selector {raw!r}; expected 'pid:<integer>'.",
+                details={"target": raw},
+            )
+        pid_val = int(pid_str)
+        matches = [inst for inst in instances if inst.pid == pid_val]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            return _raise_ambiguous(matches, f"multiple instances with pid {pid_val}")
+        return _raise_not_found()
+
+    # Tier 2: Explicit port:<N>
+    if lower.startswith("port:"):
+        port_str = raw[5:].strip()
+        if not port_str.isdigit():
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"Invalid port target selector {raw!r}; expected 'port:<integer>'.",
+                details={"target": raw},
+            )
+        port_val = int(port_str)
+        matches = [inst for inst in instances if inst.port == port_val]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            return _raise_ambiguous(matches, f"multiple instances on port {port_val}")
+        return _raise_not_found()
+
+    # Tier 3: Bare integer matching PID or port
+    if raw.isdigit():
+        num = int(raw)
+        matches = [inst for inst in instances if inst.pid == num or inst.port == num]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            return _raise_ambiguous(matches, "numeric selector matches multiple PIDs/ports")
+
+    # Tier 4: Exact full path (Windows or WSL normalized)
+    norm_target = _normalize_match_path(raw)
+    if norm_target:
+        exact_path_matches = [
+            inst
+            for inst in instances
+            if inst.project_path and _normalize_match_path(inst.project_path) == norm_target
+        ]
+        if len(exact_path_matches) == 1:
+            return exact_path_matches[0]
+        if len(exact_path_matches) > 1:
+            return _raise_ambiguous(exact_path_matches, "multiple instances have the same path")
+
+    # Tier 5: Exact filename or stem (case-insensitive)
+    if "/" not in raw and "\\" not in raw:
+        target_stem = _strip_project_ext(raw).lower()
+        name_matches = [
+            inst
+            for inst in instances
+            if inst.project_name != "(untitled)"
+            and (
+                inst.project_name.lower() == lower
+                or _strip_project_ext(inst.project_name).lower() == target_stem
+            )
+        ]
+        if len(name_matches) == 1:
+            return name_matches[0]
+        if len(name_matches) > 1:
+            return _raise_ambiguous(
+                name_matches,
+                f"multiple Origin instances have {raw!r} open in different folders",
+            )
+
+    # Tier 6: Unique path suffix match (e.g. 'exp1/test.opju' or 'exp1/test')
+    if norm_target:
+        suffix_candidates = (
+            f"/{norm_target}",
+            f"/{norm_target}.opju",
+            f"/{norm_target}.opj",
+        )
+        suffix_matches = [
+            inst
+            for inst in instances
+            if inst.project_path
+            and _normalize_match_path(inst.project_path).endswith(suffix_candidates)
+        ]
+        if len(suffix_matches) == 1:
+            return suffix_matches[0]
+        if len(suffix_matches) > 1:
+            return _raise_ambiguous(suffix_matches, "path suffix matched multiple instances")
+
+    return _raise_not_found()
+
+
+class OriginBridgeClient:
+    """Loopback TCP client for single- or multi-instance Windows Origin 2026/2027 bridges.
+
+    Supports:
+    - Per-PID multi-instance discovery (``instances/bridge-*.json`` + legacy ``bridge.json``)
+    - Race-safe automatic stale-file pruning when an Origin window exits directly
+    - Strict ``AMBIGUOUS_ORIGIN_TARGET`` refusal when 2+ instances are open and ``target``
+      is omitted without a session sticky selection (and zero silent fallback on exit)
+    - ``for_target(target)`` single-instance pinning across multi-round-trip tools
+    - ``BRIDGE_UNREACHABLE`` vs ``ORIGIN_UI_BLOCKED`` vs ``TIMEOUT`` diagnosis
     """
 
     def __init__(
         self,
         *,
         handshake_path: Path | None = None,
+        instances_dir: Path | None = None,
+        legacy_handshake_path: Path | None = None,
+        pinned_handshake: HandshakeInfo | None = None,
         connect_timeout_s: float = 2.0,
         default_timeout_s: float = 30.0,
         heartbeat_timeout_s: float = 1.5,
+        discovery_timeout_s: float = 1.0,
     ) -> None:
         self._explicit_handshake_path = handshake_path
+        self._instances_dir = instances_dir
+        self._legacy_handshake_path = legacy_handshake_path
+        self._pinned_handshake = pinned_handshake
         self._connect_timeout_s = connect_timeout_s
         self._default_timeout_s = default_timeout_s
         self._heartbeat_timeout_s = heartbeat_timeout_s
+        self._discovery_timeout_s = discovery_timeout_s
+        self._selection_lock = threading.Lock()
+        self._selected_key: tuple[int, str] | None = None
+
+    @property
+    def is_pinned_single_file(self) -> bool:
+        """Return True when explicitly pinned to one handshake file or resolved instance."""
+        if self._pinned_handshake is not None:
+            return True
+        if self._explicit_handshake_path is not None:
+            return True
+        return self._instances_dir is None and explicit_handshake_path() is not None
 
     @property
     def handshake_path(self) -> Path:
@@ -70,9 +442,89 @@ class OriginBridgeClient:
             return self._explicit_handshake_path
         return default_handshake_path()
 
+    @property
+    def instances_dir(self) -> Path:
+        if self._instances_dir is not None:
+            return self._instances_dir
+        return default_instances_dir()
+
+    @property
+    def legacy_handshake_path(self) -> Path:
+        if self._legacy_handshake_path is not None:
+            return self._legacy_handshake_path
+        return default_handshake_path()
+
+    @property
+    def selected_target(self) -> str | None:
+        """Return the currently pinned session sticky target (``'pid:<N>'``), if any."""
+        with self._selection_lock:
+            if self._selected_key is None:
+                return None
+            return f"pid:{self._selected_key[0]}"
+
+    def select_instance(self, instance: DiscoveredInstance) -> None:
+        """Pin *instance* as this client's session-scoped default target."""
+        with self._selection_lock:
+            self._selected_key = (instance.pid, instance.handshake.token)
+
+    def clear_selection(self) -> None:
+        """Clear any session-scoped sticky target."""
+        with self._selection_lock:
+            self._selected_key = None
+
+    def is_selected(self, instance: DiscoveredInstance) -> bool:
+        with self._selection_lock:
+            return self._selected_key == (instance.pid, instance.handshake.token)
+
+    def resolve_selected(
+        self,
+        instances: list[DiscoveredInstance],
+    ) -> tuple[DiscoveredInstance | None, str | None]:
+        """Look up the active sticky target inside *instances*.
+
+        Returns ``(matched_instance, cleared_stale_id)``. If a previously selected instance is
+        no longer running, clears the selection immediately and returns its ``'pid:<N>'`` ID so
+        callers can refuse instead of silently falling back to another Origin instance.
+        """
+        with self._selection_lock:
+            key = self._selected_key
+        if key is None:
+            return None, None
+        for inst in instances:
+            if (inst.pid, inst.handshake.token) == key:
+                return inst, None
+        with self._selection_lock:
+            if self._selected_key == key:
+                self._selected_key = None
+        return None, f"pid:{key[0]}"
+
     def load_handshake(self) -> HandshakeInfo:
-        """Read and validate the current bridge handshake file."""
-        return read_handshake(self.handshake_path)
+        """Read and validate the active pinned handshake (or resolve when in registry mode)."""
+        if self._pinned_handshake is not None:
+            return self._pinned_handshake
+        if self.is_pinned_single_file:
+            return read_handshake(self.handshake_path)
+        bound = self.for_target(None)
+        assert bound._pinned_handshake is not None
+        return bound._pinned_handshake
+
+    def _make_pinned_client(
+        self,
+        handshake: HandshakeInfo,
+        hs_path: Path,
+    ) -> OriginBridgeClient:
+        return OriginBridgeClient(
+            handshake_path=hs_path,
+            pinned_handshake=handshake,
+            connect_timeout_s=self._connect_timeout_s,
+            default_timeout_s=self._default_timeout_s,
+            heartbeat_timeout_s=self._heartbeat_timeout_s,
+            discovery_timeout_s=self._discovery_timeout_s,
+        )
+
+    def pin_instance(self, instance: DiscoveredInstance) -> OriginBridgeClient:
+        """Return a single-instance client pinned directly to a previously discovered instance."""
+        return self._make_pinned_client(instance.handshake, instance.handshake_path)
 
     def _raw_rpc(
         self,
@@ -81,6 +533,8 @@ class OriginBridgeClient:
         params: dict[str, Any],
         *,
         socket_timeout_s: float,
+        handshake_path: Path | None = None,
+        connect_timeout_s: float | None = None,
     ) -> BridgeResponse:
         request = BridgeRequest(
             protocol_version=PROTOCOL_VERSION,
@@ -89,11 +543,21 @@ class OriginBridgeClient:
             method=method,
             params=params,
         )
+        eff_connect = (
+            connect_timeout_s
+            if connect_timeout_s is not None
+            else min(self._connect_timeout_s, socket_timeout_s)
+        )
         try:
             sock = socket.create_connection(
                 (handshake.host, handshake.port),
-                timeout=min(self._connect_timeout_s, socket_timeout_s),
+                timeout=eff_connect,
             )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Connecting to Origin bridge at {handshake.host}:{handshake.port} "
+                f"timed out after {eff_connect:.2f}s."
+            ) from exc
         except OSError as exc:
             raise OriginMCPError(
                 ErrorCode.BRIDGE_UNREACHABLE,
@@ -101,7 +565,8 @@ class OriginBridgeClient:
                 details={
                     "host": handshake.host,
                     "port": handshake.port,
-                    "handshake_path": str(self.handshake_path),
+                    "handshake_path": str(handshake_path or self.handshake_path),
+                    "connection_refused": _is_connection_refused(exc),
                 },
                 hint=(
                     "Ensure Origin 2026/2027 is open and click 'Origin MCP Bridge' "
@@ -134,12 +599,381 @@ class OriginBridgeClient:
                 details={"method": method},
             ) from exc
 
-    def heartbeat(self, *, timeout: float | None = None) -> HeartbeatResult:
+    def _probe_single_candidate(
+        self,
+        *,
+        hs_path: Path,
+        info: HandshakeInfo,
+        mtime_ns: int,
+        size: int,
+        is_legacy: bool,
+        include_status: bool,
+        prune_stale: bool,
+        status_timeout_s: float,
+    ) -> tuple[DiscoveredInstance | None, Path | None, Path | None]:
+        """Probe one candidate and return ``(live_instance, pruned_path, unreachable_path)``."""
+        hb_timeout = min(self._heartbeat_timeout_s, self._discovery_timeout_s)
+        connect_timeout = min(0.5, hb_timeout)
+        try:
+            resp = self._raw_rpc(
+                info,
+                "heartbeat",
+                {},
+                socket_timeout_s=hb_timeout,
+                handshake_path=hs_path,
+                connect_timeout_s=connect_timeout,
+            )
+        except TimeoutError:
+            # Never prune on transient read/connect timeout (host may be briefly busy).
+            return None, None, hs_path
+        except OriginMCPError as exc:
+            if exc.code == ErrorCode.BRIDGE_UNREACHABLE and exc.details.get("connection_refused"):
+                if prune_stale and _safe_unlink_if_unchanged(
+                    hs_path, expected_mtime_ns=mtime_ns, expected_size=size
+                ):
+                    return None, hs_path, None
+                return None, None, hs_path
+            return None, None, hs_path
+
+        if not resp.ok:
+            if (
+                resp.error is not None
+                and resp.error.code == ErrorCode.AUTH_FAILED
+                and prune_stale
+                and _safe_unlink_if_unchanged(
+                    hs_path, expected_mtime_ns=mtime_ns, expected_size=size
+                )
+            ):
+                # Port recycled to a different process/instance -> stale handshake!
+                return None, hs_path, None
+            return None, None, hs_path
+
+        try:
+            hb = HeartbeatResult.model_validate(resp.result or {})
+        except ValidationError:
+            return None, None, hs_path
+
+        if not hb.alive:
+            return None, None, hs_path
+
+        if hb.pid != info.pid:
+            # Ephemeral port recycled to a different Origin PID -> stale file!
+            if prune_stale and _safe_unlink_if_unchanged(
+                hs_path, expected_mtime_ns=mtime_ns, expected_size=size
+            ):
+                return None, hs_path, None
+            return None, None, hs_path
+
+        status_data: dict[str, Any] | None = None
+        if include_status and not hb.ui_blocked:
+            with contextlib.suppress(OriginMCPError, TimeoutError):
+                st_resp = self._raw_rpc(
+                    info,
+                    "status",
+                    {"timeout": status_timeout_s},
+                    socket_timeout_s=status_timeout_s + 0.5,
+                    handshake_path=hs_path,
+                    connect_timeout_s=connect_timeout,
+                )
+                if st_resp.ok and isinstance(st_resp.result, dict):
+                    status_data = dict(st_resp.result)
+
+        return (
+            DiscoveredInstance(
+                handshake=info,
+                handshake_path=hs_path,
+                heartbeat=hb,
+                status=status_data,
+                is_legacy=is_legacy,
+            ),
+            None,
+            None,
+        )
+
+    def discover_instances(
+        self,
+        *,
+        include_status: bool = True,
+        prune_stale: bool = True,
+        status_timeout_s: float = 1.5,
+    ) -> DiscoveryReport:
+        """Discover all live Origin instances in parallel and prune verifiably stale files."""
+        # Pinned resolved instance (created by for_target)
+        if self._pinned_handshake is not None:
+            hs_path = self.handshake_path
+            live, _, unreach = self._probe_single_candidate(
+                hs_path=hs_path,
+                info=self._pinned_handshake,
+                mtime_ns=0,
+                size=0,
+                is_legacy=False,
+                include_status=include_status,
+                prune_stale=False,
+                status_timeout_s=status_timeout_s,
+            )
+            return DiscoveryReport(
+                instances=[live] if live is not None else [],
+                unreachable_files=[unreach] if unreach is not None else [],
+            )
+
+        # Explicitly pinned single-file mode (--handshake or ORIGIN_MCP_BRIDGE_HANDSHAKE)
+        if self.is_pinned_single_file:
+            hs_path = self.handshake_path
+            if not hs_path.is_file():
+                return DiscoveryReport()
+            try:
+                st = hs_path.stat()
+                info = read_handshake(hs_path)
+            except (OSError, OriginMCPError):
+                return DiscoveryReport(unreachable_files=[hs_path])
+            live, _, unreach = self._probe_single_candidate(
+                hs_path=hs_path,
+                info=info,
+                mtime_ns=st.st_mtime_ns,
+                size=st.st_size,
+                is_legacy=False,
+                include_status=include_status,
+                prune_stale=False,
+                status_timeout_s=status_timeout_s,
+            )
+            return DiscoveryReport(
+                instances=[live] if live is not None else [],
+                unreachable_files=[unreach] if unreach is not None else [],
+            )
+
+        # Multi-instance registry mode: scan instances/bridge-*.json + legacy bridge.json
+        inst_dir = self.instances_dir
+        legacy_path = self.legacy_handshake_path
+
+        if prune_stale:
+            _prune_stale_tmp_files(inst_dir)
+            _prune_stale_tmp_files(legacy_path.parent)
+
+        raw_candidates: list[tuple[Path, bool]] = []
+        if inst_dir.is_dir():
+            with contextlib.suppress(OSError):
+                for p in sorted(inst_dir.glob("bridge-*.json")):
+                    if p.is_file():
+                        raw_candidates.append((p, False))
+        if legacy_path.is_file():
+            raw_candidates.append((legacy_path, True))
+
+        pruned: list[Path] = []
+        unreachable: list[Path] = []
+        valid_candidates: list[tuple[Path, HandshakeInfo, int, int, bool]] = []
+        seen_keys: set[tuple[int, int, str]] = set()
+        now = time.time()
+
+        for cand_path, is_legacy in raw_candidates:
+            try:
+                st = cand_path.stat()
+                raw_text = cand_path.read_text(encoding="utf-8")
+                raw_data = json.loads(raw_text)
+                info = HandshakeInfo.model_validate(raw_data)
+            except (OSError, json.JSONDecodeError, ValidationError):
+                # Only prune corrupt/truncated files older than 1.0s to avoid mid-write races.
+                try:
+                    st_chk = cand_path.stat()
+                    age = now - st_chk.st_mtime
+                except OSError:
+                    continue
+                if prune_stale and age >= _CORRUPT_PRUNE_MIN_AGE_S:
+                    if _safe_unlink_if_unchanged(
+                        cand_path,
+                        expected_mtime_ns=st_chk.st_mtime_ns,
+                        expected_size=st_chk.st_size,
+                    ):
+                        pruned.append(cand_path)
+                else:
+                    unreachable.append(cand_path)
+                continue
+
+            if info.protocol_version != PROTOCOL_VERSION:
+                unreachable.append(cand_path)
+                continue
+
+            dedup_key = (info.pid, info.port, info.token)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            valid_candidates.append((cand_path, info, st.st_mtime_ns, st.st_size, is_legacy))
+
+        if not valid_candidates:
+            return DiscoveryReport(pruned_files=pruned, unreachable_files=unreachable)
+
+        live_instances: list[DiscoveredInstance] = []
+        max_workers = min(8, len(valid_candidates))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [
+                pool.submit(
+                    self._probe_single_candidate,
+                    hs_path=cand_path,
+                    info=info,
+                    mtime_ns=mtime_ns,
+                    size=size,
+                    is_legacy=is_legacy,
+                    include_status=include_status,
+                    prune_stale=prune_stale,
+                    status_timeout_s=status_timeout_s,
+                )
+                for cand_path, info, mtime_ns, size, is_legacy in valid_candidates
+            ]
+            for fut in futs:
+                live, pruned_path, unreach_path = fut.result()
+                if live is not None:
+                    live_instances.append(live)
+                if pruned_path is not None:
+                    pruned.append(pruned_path)
+                if unreach_path is not None:
+                    unreachable.append(unreach_path)
+
+        live_instances.sort(key=lambda inst: (inst.handshake.started_at, inst.pid))
+        return DiscoveryReport(
+            instances=live_instances,
+            pruned_files=pruned,
+            unreachable_files=unreachable,
+        )
+
+    def for_target(
+        self,
+        target: str | None = None,
+        *,
+        require_explicit_when_multiple: bool = False,
+    ) -> OriginBridgeClient:
+        """Resolve *target* once and return a client pinned to that exact Origin PID/token."""
+        # Already pinned to a specific resolved instance
+        if self._pinned_handshake is not None:
+            if target is None:
+                return self
+            report = self.discover_instances(include_status=True, prune_stale=False)
+            if not report.instances:
+                raise OriginMCPError(
+                    ErrorCode.BRIDGE_UNREACHABLE,
+                    f"Pinned Origin instance {self._pinned_handshake.resolved_instance_id} "
+                    "is no longer reachable.",
+                )
+            matched = match_target(report.instances, target)
+            return self._make_pinned_client(matched.handshake, matched.handshake_path)
+
+        # Explicitly pinned single-file mode (--handshake / ORIGIN_MCP_BRIDGE_HANDSHAKE)
+        if self.is_pinned_single_file:
+            hs_path = self.handshake_path
+            if target is None:
+                info = read_handshake(hs_path)
+                return self._make_pinned_client(info, hs_path)
+            report = self.discover_instances(include_status=True, prune_stale=False)
+            if not report.instances:
+                raise OriginMCPError(
+                    ErrorCode.BRIDGE_UNREACHABLE,
+                    f"Origin bridge at pinned handshake '{hs_path}' is not reachable.",
+                    details={"handshake_path": str(hs_path)},
+                    hint=(
+                        "Ensure Origin 2026/2027 is open and click 'Origin MCP Bridge' "
+                        "in Origin's Apps Gallery."
+                    ),
+                )
+            matched = match_target(report.instances, target)
+            return self._make_pinned_client(matched.handshake, matched.handshake_path)
+
+        # Multi-instance registry mode
+        report = self.discover_instances(include_status=True, prune_stale=True)
+        if not report.instances:
+            raise OriginMCPError(
+                ErrorCode.BRIDGE_UNREACHABLE,
+                "No live Origin bridge instances found.",
+                details={
+                    "instances_dir": str(self.instances_dir),
+                    "legacy_handshake_path": str(self.legacy_handshake_path),
+                    "pruned_stale_files": [str(p) for p in report.pruned_files],
+                },
+                hint=(
+                    "Start the bridge inside Windows Origin 2026/2027 via the "
+                    "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
+                ),
+            )
+
+        if target is not None:
+            matched = match_target(report.instances, target)
+            return self._make_pinned_client(matched.handshake, matched.handshake_path)
+
+        # Omitted target: verify sticky selection BEFORE auto-routing so an exited sticky
+        # target NEVER silently falls back to a different Origin window!
+        selected, stale_cleared_id = self.resolve_selected(report.instances)
+        if stale_cleared_id is not None:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_TARGET_NOT_FOUND,
+                (
+                    f"Previously selected Origin instance '{stale_cleared_id}' is no longer "
+                    "running; selection was cleared and no fallback was applied."
+                ),
+                details={
+                    "cleared_target": stale_cleared_id,
+                    "available_instances": [inst.to_brief_dict() for inst in report.instances],
+                },
+                hint=(
+                    "Inspect the remaining open project(s) with origin_status() and pass "
+                    "target='...' explicitly (or call origin_status(target='...', select=True))."
+                ),
+            )
+
+        if len(report.instances) == 1:
+            only = report.instances[0]
+            return self._make_pinned_client(only.handshake, only.handshake_path)
+
+        if selected is not None and not require_explicit_when_multiple:
+            return self._make_pinned_client(selected.handshake, selected.handshake_path)
+
+        raise OriginMCPError(
+            ErrorCode.AMBIGUOUS_ORIGIN_TARGET,
+            (
+                f"Multiple Origin instances ({len(report.instances)}) are running and no "
+                "explicit target was specified."
+            ),
+            details={
+                "instance_count": len(report.instances),
+                "selected_target": self.selected_target,
+                "instances": [
+                    inst.to_brief_dict(is_selected=self.is_selected(inst))
+                    for inst in report.instances
+                ],
+            },
+            hint=(
+                "Pass target='<project_name|full_path|pid:N|port:N>' on this tool call, or "
+                "call origin_status(target='...', select=True) to set a session default."
+            ),
+        )
+
+    def heartbeat(
+        self,
+        *,
+        timeout: float | None = None,
+        target: str | None = None,
+    ) -> HeartbeatResult:
         """Probe the bridge's IO thread directly (never waits for Origin's UI thread)."""
-        handshake = self.load_handshake()
+        bound = self if (self._pinned_handshake is not None and target is None) else None
+        if bound is None:
+            if self.is_pinned_single_file and target is None:
+                handshake = read_handshake(self.handshake_path)
+                hs_path = self.handshake_path
+            else:
+                bound = self.for_target(target)
+                assert bound._pinned_handshake is not None
+                handshake = bound._pinned_handshake
+                hs_path = bound.handshake_path
+        else:
+            assert bound._pinned_handshake is not None
+            handshake = bound._pinned_handshake
+            hs_path = bound.handshake_path
+
         hb_timeout = timeout if timeout is not None else self._heartbeat_timeout_s
         try:
-            resp = self._raw_rpc(handshake, "heartbeat", {}, socket_timeout_s=hb_timeout)
+            resp = self._raw_rpc(
+                handshake,
+                "heartbeat",
+                {},
+                socket_timeout_s=hb_timeout,
+                handshake_path=hs_path,
+            )
         except TimeoutError as exc:
             raise OriginMCPError(
                 ErrorCode.BRIDGE_UNREACHABLE,
@@ -167,9 +1001,23 @@ class OriginBridgeClient:
         params: dict[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Execute an authenticated bridge RPC with automatic UI-block vs busy-timeout diagnosis."""
-        handshake = self.load_handshake()
+        if self._pinned_handshake is not None and target is None:
+            bound = self
+            handshake = self._pinned_handshake
+            hs_path = self.handshake_path
+        elif self.is_pinned_single_file and target is None:
+            handshake = read_handshake(self.handshake_path)
+            hs_path = self.handshake_path
+            bound = self._make_pinned_client(handshake, hs_path)
+        else:
+            bound = self.for_target(target)
+            assert bound._pinned_handshake is not None
+            handshake = bound._pinned_handshake
+            hs_path = bound.handshake_path
+
         rpc_timeout = timeout if timeout is not None else self._default_timeout_s
         call_params = dict(params) if params is not None else {}
         if method not in ("heartbeat", "stop_bridge") and "timeout" not in call_params:
@@ -182,7 +1030,13 @@ class OriginBridgeClient:
         )
 
         try:
-            resp = self._raw_rpc(handshake, method, call_params, socket_timeout_s=sock_timeout)
+            resp = bound._raw_rpc(
+                handshake,
+                method,
+                call_params,
+                socket_timeout_s=sock_timeout,
+                handshake_path=hs_path,
+            )
         except TimeoutError as exc:
             if method in ("heartbeat", "stop_bridge"):
                 raise OriginMCPError(
@@ -192,7 +1046,7 @@ class OriginBridgeClient:
                 ) from exc
             # Probe IO-thread heartbeat to distinguish modal block, busy task, or dead bridge.
             try:
-                hb = self.heartbeat(timeout=self._heartbeat_timeout_s)
+                hb = bound.heartbeat(timeout=self._heartbeat_timeout_s)
             except OriginMCPError:
                 raise OriginMCPError(
                     ErrorCode.BRIDGE_UNREACHABLE,
@@ -253,9 +1107,14 @@ class OriginBridgeClient:
 
         return dict(resp.result or {})
 
-    def status(self, *, timeout: float | None = None) -> dict[str, Any]:
+    def status(
+        self,
+        *,
+        timeout: float | None = None,
+        target: str | None = None,
+    ) -> dict[str, Any]:
         """Query Origin UI-thread status (version, active project, window, visibility)."""
-        return self.call("status", {}, timeout=timeout)
+        return self.call("status", {}, timeout=timeout, target=target)
 
     def run_labtalk(
         self,
@@ -264,12 +1123,13 @@ class OriginBridgeClient:
         capture_log: bool = True,
         read_only: bool = False,
         timeout: float | None = None,
+        target: str | None = None,
     ) -> dict[str, Any]:
         """Execute a LabTalk script on Origin's UI thread."""
         params: dict[str, Any] = {"script": script, "capture_log": capture_log}
         if read_only:
             params["read_only"] = True
-        return self.call("run_labtalk", params, timeout=timeout)
+        return self.call("run_labtalk", params, timeout=timeout, target=target)
 
     def eval_labtalk(
         self,
@@ -277,11 +1137,22 @@ class OriginBridgeClient:
         *,
         kind: str = "str",
         timeout: float | None = None,
+        target: str | None = None,
     ) -> Any:
         """Evaluate a LabTalk string or float expression on Origin's UI thread."""
-        res = self.call("eval_labtalk", {"expr": expr, "kind": kind}, timeout=timeout)
+        res = self.call(
+            "eval_labtalk",
+            {"expr": expr, "kind": kind},
+            timeout=timeout,
+            target=target,
+        )
         return res.get("value")
 
-    def stop_bridge(self, *, timeout: float = 3.0) -> dict[str, Any]:
+    def stop_bridge(
+        self,
+        *,
+        timeout: float = 3.0,
+        target: str | None = None,
+    ) -> dict[str, Any]:
         """Gracefully stop the remote Origin bridge so Origin can close cleanly."""
-        return self.call("stop_bridge", {}, timeout=timeout)
+        return self.call("stop_bridge", {}, timeout=timeout, target=target)

@@ -15,6 +15,7 @@ import atexit
 import contextlib
 import os
 import socket
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -23,17 +24,21 @@ from typing import Any
 
 from origin_mcp.bridge.dispatcher import UiDispatcher, create_default_dispatcher
 from origin_mcp.bridge.runtime import EmbeddedOriginRuntime, OriginRuntime
-from origin_mcp.bridge.ux import BridgeStatusIndicator, append_bridge_log
+from origin_mcp.bridge.ux import (
+    BridgeStatusIndicator,
+    append_bridge_log,
+    format_project_display_name,
+)
 from origin_mcp.bridge.wire import (
     BRIDGE_VERSION,
     DEFAULT_BRIDGE_HOST,
     DEFAULT_BRIDGE_PORT,
     PROTOCOL_VERSION,
     WireError,
-    default_bridge_handshake_path,
+    default_bridge_instance_path,
     generate_token,
     recv_frame,
-    remove_handshake_safe,
+    remove_handshake_if_owned,
     send_frame,
     verify_token,
     write_handshake_atomic,
@@ -56,10 +61,10 @@ class OriginBridgeServer:
         port: int = DEFAULT_BRIDGE_PORT,
         handshake_path: Path | None = None,
         token: str | None = None,
+        pid: int | None = None,
         ui_timeout_s: float = 30.0,
         max_connections: int = _MAX_CONCURRENT_CONNS,
         status_indicator: BridgeStatusIndicator | None = None,
-        tray_ico_path: Path | None = None,
     ) -> None:
         self._runtime: OriginRuntime = runtime if runtime is not None else EmbeddedOriginRuntime()
         self._dispatcher: UiDispatcher = (
@@ -68,16 +73,17 @@ class OriginBridgeServer:
         self._host = host
         self._requested_port = port
         self._bound_port: int = port
+        self._pid = int(pid) if pid is not None else os.getpid()
         self._handshake_path = (
-            handshake_path if handshake_path is not None else default_bridge_handshake_path()
+            handshake_path
+            if handshake_path is not None
+            else default_bridge_instance_path(pid=self._pid)
         )
         self._token = token if token is not None else generate_token()
         self._ui_timeout_s = ui_timeout_s
         self._conn_sem = threading.BoundedSemaphore(max(1, max_connections))
         self._indicator = (
-            status_indicator
-            if status_indicator is not None
-            else BridgeStatusIndicator(tray_ico_path=tray_ico_path)
+            status_indicator if status_indicator is not None else BridgeStatusIndicator()
         )
 
         self._server_sock: socket.socket | None = None
@@ -86,6 +92,9 @@ class OriginBridgeServer:
         self._started_monotonic: float = 0.0
         self._started_at_iso: str = ""
         self._origin_version: str = "unknown"
+        self._meta_lock = threading.Lock()
+        self._last_project_path: str = ""
+        self._last_active_window: str = ""
         self._running = False
         self._stopping = False
         self._shutdown_lock = threading.Lock()
@@ -99,6 +108,14 @@ class OriginBridgeServer:
         return self._bound_port
 
     @property
+    def pid(self) -> int:
+        return self._pid
+
+    @property
+    def instance_id(self) -> str:
+        return f"pid:{self._pid}"
+
+    @property
     def token(self) -> str:
         return self._token
 
@@ -110,6 +127,45 @@ class OriginBridgeServer:
     def is_running(self) -> bool:
         return self._running and not self._stopping and not self._stop_event.is_set()
 
+    def _update_cached_meta(
+        self,
+        *,
+        project_path: str | None = None,
+        active_window: str | None = None,
+    ) -> None:
+        with self._meta_lock:
+            if project_path is not None:
+                self._last_project_path = project_path
+            if active_window is not None:
+                self._last_active_window = active_window
+
+    def get_live_project_info(self) -> tuple[str, str]:
+        """Return ``(display_name, project_path)`` using live status on Origin's UI thread."""
+        project_path = ""
+        try:
+            st = self._dispatcher.submit(self._runtime.get_status, timeout=0.5)
+            project_path = str(st.get("project_path") or "")
+            active_window = str(st.get("active_window") or "")
+            self._update_cached_meta(project_path=project_path, active_window=active_window)
+        except Exception:
+            with self._meta_lock:
+                project_path = self._last_project_path
+        health = self._dispatcher.ui_health()
+        display = format_project_display_name(
+            project_path,
+            window_title=health.main_window_title,
+        )
+        return display, project_path
+
+    def _get_pill_menu_info(self) -> dict[str, Any]:
+        project_name, project_path = self.get_live_project_info()
+        return {
+            "project_name": project_name,
+            "project_path": project_path,
+            "pid": self._pid,
+            "port": self._bound_port,
+        }
+
     def start(self) -> dict[str, Any]:
         """Start the UI dispatcher, TCP listener thread, and write handshake atomically."""
         with self._shutdown_lock:
@@ -118,9 +174,12 @@ class OriginBridgeServer:
 
             self._stop_event.clear()
             self._stopping = False
+            set_shutdown = getattr(self._dispatcher, "set_on_shutdown", None)
+            if callable(set_shutdown):
+                set_shutdown(self._stop_from_owner_close)
             self._dispatcher.start()
 
-            # Query Origin version via dispatcher (uses same-thread fast path on Windows UI thread).
+            # Query Origin version & initial project path via dispatcher (same-thread fast path).
             try:
                 self._origin_version = self._dispatcher.submit(
                     self._runtime.get_origin_version,
@@ -128,6 +187,15 @@ class OriginBridgeServer:
                 )
             except Exception:
                 self._origin_version = "unknown"
+
+            with contextlib.suppress(Exception):
+                initial_status = self._dispatcher.submit(self._runtime.get_status, timeout=2.0)
+                if isinstance(initial_status, dict):
+                    proj_path = str(initial_status.get("project_path") or "")
+                    active_win = str(initial_status.get("active_window") or "")
+                    self._update_cached_meta(project_path=proj_path, active_window=active_win)
+                    if self._origin_version == "unknown" and initial_status.get("origin_version"):
+                        self._origin_version = str(initial_status["origin_version"])
 
             sock = self._bind_listener_socket()
             self._bound_port = int(sock.getsockname()[1])
@@ -140,13 +208,15 @@ class OriginBridgeServer:
             payload = self.handshake_payload()
             write_handshake_atomic(self._handshake_path, payload)
 
-            # Activate live UX indicators (Windows system tray icon + Origin-owned floating pill).
+            # Activate Origin-owned floating status pill.
             with contextlib.suppress(Exception):
                 self._indicator.activate(
                     port=self._bound_port,
-                    tray_hwnd=getattr(self._dispatcher, "hwnd", None),
                     main_hwnd=getattr(self._dispatcher, "main_hwnd", None),
+                    pid=self._pid,
                     on_stop=self._stop_from_ux,
+                    on_owner_close=self._stop_from_owner_close,
+                    get_status_info=self._get_pill_menu_info,
                 )
 
             self._io_thread = threading.Thread(
@@ -160,11 +230,11 @@ class OriginBridgeServer:
     def _bind_listener_socket(self) -> socket.socket:
         """Bind loopback TCP socket, automatically falling back to OS ephemeral port 0.
 
-        On Windows with Hyper-V / WSL2 enabled, fixed high ports can fall inside Windows'
-        dynamic excluded port ranges (WinError 10013 / EACCES) or be occupied (EADDRINUSE).
-        Falling back to ``(host, 0)`` guarantees a clean non-excluded port recorded in
-        ``bridge.json``. On fatal bind failure, stops the UI dispatcher to avoid leaking
-        Win32 timers or message windows.
+        On Windows (Winsock2), ``SO_REUSEADDR`` permits a second process to double-bind an
+        actively listening port instead of raising ``WSAEADDRINUSE``. We therefore set
+        ``SO_EXCLUSIVEADDRUSE`` on Windows and ``SO_REUSEADDR`` on POSIX so a second Origin
+        instance reliably receives ``WSAEADDRINUSE`` and falls back to ephemeral port ``0``.
+        On fatal bind failure, stops the UI dispatcher to avoid leaking Win32 timers/windows.
         """
         candidate_ports = (
             [self._requested_port]
@@ -177,7 +247,13 @@ class OriginBridgeServer:
         last_exc: OSError | None = None
         for port in candidate_ports:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if sys.platform == "win32":
+                exclusive_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if exclusive_opt is not None:
+                    with contextlib.suppress(OSError):
+                        sock.setsockopt(socket.SOL_SOCKET, exclusive_opt, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind((self._host, port))
                 sock.listen(16)
@@ -193,14 +269,18 @@ class OriginBridgeServer:
         raise last_exc
 
     def handshake_payload(self) -> dict[str, Any]:
-        """Return the handshake JSON dictionary written to ``bridge.json``."""
+        """Return the handshake JSON dictionary written to the per-PID registry file."""
+        with self._meta_lock:
+            initial_project_path = self._last_project_path
         return {
             "protocol_version": PROTOCOL_VERSION,
+            "instance_id": self.instance_id,
             "host": self._host,
             "port": self._bound_port,
             "token": self._token,
-            "pid": os.getpid(),
+            "pid": self._pid,
             "origin_version": self._origin_version,
+            "initial_project_path": initial_project_path,
             "started_at": self._started_at_iso,
             "bridge_version": BRIDGE_VERSION,
         }
@@ -210,15 +290,29 @@ class OriginBridgeServer:
         append_bridge_log("Bridge stopped via floating status pill.")
         self.stop()
 
+    def _stop_from_owner_close(self) -> None:
+        """Cleanly tear down this bridge and remove its handshake when Origin's window closes."""
+        append_bridge_log("Origin main window closing; tearing down bridge and handshake.")
+        remove_handshake_if_owned(
+            self._handshake_path,
+            expected_pid=self._pid,
+            expected_token=self._token,
+        )
+        self.stop()
+
     def stop(self) -> None:
-        """Idempotently stop the TCP server, unregister UI pump, and remove ``bridge.json``."""
+        """Idempotently stop the TCP server, unregister UI pump, and remove owned handshake."""
         global _ACTIVE_BRIDGE
         with _ACTIVE_LOCK:
             if _ACTIVE_BRIDGE is self:
                 _ACTIVE_BRIDGE = None
         with self._shutdown_lock:
             if not self._running and self._server_sock is None:
-                remove_handshake_safe(self._handshake_path)
+                remove_handshake_if_owned(
+                    self._handshake_path,
+                    expected_pid=self._pid,
+                    expected_token=self._token,
+                )
                 return
             self._running = False
             self._stopping = True
@@ -239,7 +333,11 @@ class OriginBridgeServer:
                     self._indicator.deactivate()
                 self._dispatcher.stop()
             finally:
-                remove_handshake_safe(self._handshake_path)
+                remove_handshake_if_owned(
+                    self._handshake_path,
+                    expected_pid=self._pid,
+                    expected_token=self._token,
+                )
 
     def _accept_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -353,15 +451,22 @@ class OriginBridgeServer:
         if method == "heartbeat":
             health = self._dispatcher.ui_health()
             uptime_s = round(max(0.0, time.monotonic() - self._started_monotonic), 3)
+            with self._meta_lock:
+                last_project_path = self._last_project_path
+                last_active_window = self._last_active_window
             return (
                 self._ok_response(
                     request_id,
                     {
-                        "alive": True,
-                        "pid": os.getpid(),
+                        "alive": not self._stopping,
+                        "instance_id": self.instance_id,
+                        "pid": self._pid,
                         "uptime_s": uptime_s,
                         "origin_version": self._origin_version,
                         "bridge_version": BRIDGE_VERSION,
+                        "last_project_path": last_project_path,
+                        "window_title": health.main_window_title,
+                        "active_window": last_active_window,
                         "dispatcher_kind": health.dispatcher_kind,
                         "queue_depth": health.queue_depth,
                         "ui_busy": health.ui_busy,
@@ -374,13 +479,18 @@ class OriginBridgeServer:
                 False,
             )
 
-        # 2. Graceful stop: clear active singleton immediately so concurrent start_bridge
-        # never hands out a dying bridge, then ACK client and tear down asynchronously.
+        # 2. Graceful stop: clear active singleton & owned handshake immediately so concurrent
+        # start_bridge or discovery never observes a dying bridge during the 30ms deferred stop.
         if method == "stop_bridge":
             self._stopping = True
             with _ACTIVE_LOCK:
                 if _ACTIVE_BRIDGE is self:
                     _ACTIVE_BRIDGE = None
+            remove_handshake_if_owned(
+                self._handshake_path,
+                expected_pid=self._pid,
+                expected_token=self._token,
+            )
             return self._ok_response(request_id, {"stopped": True}), True
 
         # 3. UI-thread RPC methods.
@@ -390,6 +500,11 @@ class OriginBridgeServer:
         try:
             if method in ("ping", "status"):
                 result = self._dispatcher.submit(self._runtime.get_status, timeout=ui_timeout)
+                if isinstance(result, dict):
+                    self._update_cached_meta(
+                        project_path=str(result.get("project_path") or ""),
+                        active_window=str(result.get("active_window") or ""),
+                    )
                 return self._ok_response(request_id, result), False
 
             if method == "run_labtalk":
@@ -404,6 +519,8 @@ class OriginBridgeServer:
                     ),
                     timeout=ui_timeout,
                 )
+                if isinstance(result, dict) and result.get("active_window"):
+                    self._update_cached_meta(active_window=str(result["active_window"]))
                 return self._ok_response(request_id, result), False
 
             if method == "eval_labtalk":
@@ -502,7 +619,7 @@ def start_bridge(
     handshake_path: Path | None = None,
     runtime: OriginRuntime | None = None,
     dispatcher: UiDispatcher | None = None,
-    tray_ico_path: Path | None = None,
+    pid: int | None = None,
 ) -> dict[str, Any]:
     """Start (or return) the singleton Origin bridge server. Returns immediately to Origin."""
     global _ACTIVE_BRIDGE
@@ -515,7 +632,7 @@ def start_bridge(
             host=host,
             port=port,
             handshake_path=handshake_path,
-            tray_ico_path=tray_ico_path,
+            pid=pid,
         )
         info = bridge.start()
         _ACTIVE_BRIDGE = bridge
