@@ -35,7 +35,7 @@ from origin_mcp.protocol import ErrorCode, HandshakeInfo, OriginMCPError
 from origin_mcp.tools import implementations as impl
 from origin_mcp.tools.models import LabelSpec
 from test_floating_pill import _FakePillWin32Env
-from test_tools_mock_bridge import StrictMockOriginRuntime
+from test_tools_mock_bridge import StrictMockOriginRuntime, _install_mock_staging_path_map
 
 
 class _ProjectMockRuntime(StrictMockOriginRuntime):
@@ -914,8 +914,10 @@ def test_accidental_mutation_guard_sticky_selection_and_zero_silent_fallback(
 
 def test_multi_round_trip_tools_pin_resolved_pid_across_concurrent_origin_start(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Multi-round-trip tools stay pinned even if a 2nd Origin starts mid-call."""
+    _install_mock_staging_path_map(monkeypatch, tmp_path)
     inst_dir = tmp_path / "instances"
     inst_dir.mkdir()
     legacy_hs = tmp_path / "bridge.json"
