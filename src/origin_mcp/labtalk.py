@@ -60,6 +60,10 @@ _MERGE_GRAPH_SPACE_GRAPHS_RE = re.compile(
     re.IGNORECASE,
 )
 _PAGE_HEIGHT_SET_RE = re.compile(r"\bpage\.height\s*=", re.IGNORECASE)
+_SIMPLE_PAGE_SIZE_SET_RE = re.compile(
+    r"page\.(?:width|height)\s*=\s*(?:\d+(?:\.\d+)?|[a-z_]\w*)", re.IGNORECASE
+)
+_PAGE_UNLOCK_RE = re.compile(r"page\.kar\s*=\s*0", re.IGNORECASE)
 _PFIT2L_CMD_RE = re.compile(r"(?:^|[;\s])pfit2l\b", re.IGNORECASE)
 _LABEL_POS_RE = re.compile(r"\b[A-Za-z_]\w*\.(?:x|y)\s*=|\blabel\s+-s\b", re.IGNORECASE)
 _LAYER_SIZE_SET_RE = re.compile(r"\blayer\d*\.(?:width|height)\s*=", re.IGNORECASE)
@@ -375,6 +379,9 @@ def _strip_comments(line: str, in_block: bool) -> tuple[str, bool]:
             in_quotes = not in_quotes
         elif not in_quotes and line.startswith("//", i):
             break
+        elif not in_quotes and line[i] == "#" and not any(part.strip() for part in out):
+            if not line.startswith("#!", i):
+                break
         elif not in_quotes and line.startswith("/*", i):
             out.append(" ")
             in_block = True
@@ -404,14 +411,64 @@ def _mask_quoted_strings(code: str) -> str:
     return "".join(out)
 
 
+def _unsafe_page_height_lines(masked_lines: Sequence[str], debug_lines: set[int]) -> set[int]:
+    """Find height assignments without a proven unlock of the active page."""
+    page_unlocked = False
+    brace_depth = paren_depth = 0
+    unsafe_lines: set[int] = set()
+    lineno = 1
+
+    # A statement can span lines, including over a stripped block comment.
+    for fragment in "\n".join(masked_lines).split(";"):
+        statement = fragment.lstrip()
+        first_content = len(fragment) - len(statement)
+        statement = statement.rstrip()
+        if statement and not _SIMPLE_PAGE_SIZE_SET_RE.fullmatch(statement):
+            if brace_depth == paren_depth == 0 and _PAGE_UNLOCK_RE.fullmatch(statement):
+                first_line = lineno + fragment.count("\n", 0, first_content)
+                last_line = first_line + statement.count("\n")
+                # A debug unlock can preserve an established unlock but cannot establish one.
+                if debug_lines.isdisjoint(range(first_line, last_line + 1)):
+                    page_unlocked = True
+            else:
+                # Other commands may change the lock or switch the active page.
+                page_unlocked = False
+        if not page_unlocked:
+            unsafe_lines.update(
+                lineno + fragment.count("\n", 0, match.start())
+                for match in _PAGE_HEIGHT_SET_RE.finditer(fragment)
+            )
+        brace_depth = max(0, brace_depth + statement.count("{") - statement.count("}"))
+        paren_depth = max(0, paren_depth + statement.count("(") - statement.count(")"))
+        lineno += fragment.count("\n")
+    return unsafe_lines
+
+
 def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     """Inspect a LabTalk script for known Origin 2027 syntax traps and silent-failure pitfalls."""
     issues: list[LabTalkLintIssue] = []
-    lines = script.splitlines()
-
     in_block_comment = False
-    page_unlocked = False
-    statement_start = True
+    lines: list[str] = []
+    for raw_line in script.splitlines():
+        code, in_block_comment = _strip_comments(raw_line, in_block_comment)
+        lines.append(code)
+    masked_lines = [_mask_quoted_strings(code) for code in lines]
+
+    # Origin can execute every statement on a #! line when @B is enabled.
+    debug_lines = {i for i, masked in enumerate(masked_lines, 1) if masked.startswith("#!")}
+    unsafe_height_lines = _unsafe_page_height_lines(
+        [masked[2:] if i in debug_lines else masked for i, masked in enumerate(masked_lines, 1)],
+        debug_lines,
+    )
+    if debug_lines:
+        # A skipped debug line can leave an earlier statement unfinished.
+        unsafe_height_lines.update(
+            _unsafe_page_height_lines(
+                ["" if i in debug_lines else masked for i, masked in enumerate(masked_lines, 1)],
+                set(),
+            )
+        )
+
     brace_depth = 0
     loop_depths: list[int] = []
     pending_loop_body = False
@@ -424,11 +481,9 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     label_pos_lines: list[int] = []
     layer_size_lines: list[int] = []
 
-    for lineno, raw_line in enumerate(lines, start=1):
-        code, in_block_comment = _strip_comments(raw_line, in_block_comment)
+    for lineno, (code, masked) in enumerate(zip(lines, masked_lines, strict=True), start=1):
         if not code:
             continue
-        masked = _mask_quoted_strings(code)
 
         if _C_ARRAY_INIT_RE.search(masked):
             issues.append(
@@ -573,26 +628,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
-        # Other commands may switch the active page or change the lock.
-        unsafe_height = False
-        for statement in masked.split(";"):
-            statement = statement.strip()
-            if not statement:
-                continue
-            if not re.fullmatch(
-                r"page\.(width|height)\s*=\s*(?:\d+(?:\.\d+)?|[a-z_]\w*)", statement, re.I
-            ):
-                page_unlocked = (
-                    statement_start
-                    and brace_depth == 0
-                    and bool(re.fullmatch(r"page\.kar\s*=\s*0", statement, re.I))
-                )
-            if _PAGE_HEIGHT_SET_RE.search(statement) and not page_unlocked:
-                unsafe_height = True
-            statement_start = True
-        # A preceding unterminated line may be a conditional such as if(flag).
-        statement_start = masked.rstrip().endswith(";")
-        if unsafe_height:
+        if lineno in unsafe_height_lines:
             issues.append(
                 LabTalkLintIssue(
                     rule_id="LT012",

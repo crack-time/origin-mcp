@@ -397,3 +397,40 @@ def test_page_unlock_with_comments_and_quoted_delimiters() -> None:
         '/* page.kar=1;\n" // win -a Graph2; */ page.width=756; // page.kar=1;\n'
         "page.height=756;"
     )
+
+
+@pytest.mark.parametrize(
+    ("script", "issue_lines"),
+    [
+        ('  #!type "test"; page.kar=0;\npage.height=756;', [2]),
+        ('#!type "test"; page.height=756;', [1]),
+        ("page.kar=0;\n#!page.kar=1;\npage.height=756;", [3]),
+        ("page.kar=0;\n#!win -a Graph2; page.height=756;\npage.height=756;", [2, 3]),
+        ('if (flag)\n#!type "test";\npage.kar=0;\npage.height=756;', [4]),
+        ('page.height\n#!type "test";\n=756;', [1]),
+        ("page.height\n#! =756;", [1]),
+        ("# ignored; page.kar=0; /*\npage.height=756;", [2]),
+        ("page.kar=0;\n#!page.width=756; page.height=756;\npage.height=756;", []),
+        ("# ignored; page.height=756;\npage.kar=0;\npage.height=756;", []),
+    ],
+)
+def test_debug_line_page_lock_tracking(script: str, issue_lines: list[int]) -> None:
+    assert [(issue.rule_id, issue.line) for issue in check_labtalk_safety(script)] == [
+        ("LT012", line) for line in issue_lines
+    ]
+
+
+def test_multiline_page_height_reports_the_property_line() -> None:
+    issues = check_labtalk_safety(
+        'type "ready";\r\npage.height /* a\r\ncomment;\r\n*/ =756; page.height\r\n=757;'
+    )
+    assert [(issue.rule_id, issue.line, issue.snippet) for issue in issues] == [
+        ("LT012", 2, "page.height"),
+        ("LT012", 4, "=756; page.height"),
+    ]
+
+
+def test_multiline_page_size_tracking() -> None:
+    assert_labtalk_safe("page.kar=0;\npage.width /* width\n*/ =756;\npage.height\n=756;")
+    issues = check_labtalk_safety("if (flag)\npage.kar /* lock\n*/ =0;\npage.height\n=756;")
+    assert [(issue.rule_id, issue.line) for issue in issues] == [("LT012", 4)]
