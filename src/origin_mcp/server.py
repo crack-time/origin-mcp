@@ -229,7 +229,7 @@ def create_server(
         output_path: str | None = None,
         max_width_px: int = 1600,
     ) -> dict[str, Any]:
-        """Activate a graph, export a PNG preview to WSL, and return mm/cm + pixel dimensions."""
+        """Activate a graph, export a PNG preview to a local path, and return dimensions."""
         return _execute_tool(
             lambda: impl.origin_render_preview(
                 bridge_client,

@@ -104,7 +104,7 @@ class OriginBridgeClient:
                     "handshake_path": str(self.handshake_path),
                 },
                 hint=(
-                    "Ensure Origin 2027 is open and click 'Origin MCP Bridge Start' "
+                    "Ensure Origin 2026/2027 is open and click 'Origin MCP Bridge' "
                     "in Origin's Apps Gallery."
                 ),
             ) from exc

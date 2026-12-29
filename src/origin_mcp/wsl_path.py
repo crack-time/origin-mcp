@@ -1,21 +1,30 @@
-"""WSL <-> Windows path translation, atomic staging context managers, and PNG inspection."""
+"""Cross-platform (Win-to-Win & WSL-to-Win) path translation, staging, and PNG inspection."""
 
 from __future__ import annotations
 
+import logging
+import ntpath
 import os
 import platform
 import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from typing import Literal
 
 from origin_mcp.protocol import ErrorCode, OriginMCPError
+
+logger = logging.getLogger(__name__)
+
+RuntimeMode = Literal["win-to-win", "wsl-to-win", "other"]
 
 _WIN_DRIVE_RE = re.compile(r"^(?P<drive>[A-Za-z]):[\\/](?P<rest>.*)$")
 _WSL_MNT_RE = re.compile(r"^/mnt/(?P<drive>[A-Za-z])(?:/(?P<rest>.*))?$")
@@ -23,11 +32,13 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SAFE_EXT_RE = re.compile(r"[^A-Za-z0-9]+")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _EXCLUDED_WIN_USERS = frozenset({"Public", "Default", "Default User", "All Users", "desktop.ini"})
+_WINDOWS_TRANSIENT_WINERRORS = frozenset({5, 32, 33})
 
 ENV_HANDSHAKE = "ORIGIN_MCP_BRIDGE_HANDSHAKE"
 ENV_TEMP_DIR = "ORIGIN_MCP_TEMP_DIR"
 ENV_APPS_DIR = "ORIGIN_MCP_APPS_DIR"
 ENV_WIN_USER = "ORIGIN_MCP_WIN_USER"
+ENV_PREVIEW_DIR = "ORIGIN_MCP_PREVIEW_DIR"
 
 
 @dataclass(frozen=True)
@@ -39,6 +50,11 @@ class StagedFile:
     staged_windows_path: str
     staging_dir: Path
 
+    @property
+    def staged_local_path(self) -> Path:
+        """Local filesystem path to the staged file (alias for ``staged_wsl_path``)."""
+        return self.staged_wsl_path
+
 
 @dataclass(frozen=True)
 class StagedDirectory:
@@ -47,9 +63,21 @@ class StagedDirectory:
     wsl_path: Path
     windows_path: str
 
+    @property
+    def local_path(self) -> Path:
+        """Local filesystem path to the staging directory (alias for ``wsl_path``)."""
+        return self.wsl_path
+
+
+def is_windows() -> bool:
+    """Return True when running natively on Windows."""
+    return sys.platform == "win32" or os.name == "nt"
+
 
 def is_wsl() -> bool:
     """Return True when running inside Windows Subsystem for Linux."""
+    if is_windows():
+        return False
     if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
         return True
     if platform.system().lower() != "linux":
@@ -61,30 +89,55 @@ def is_wsl() -> bool:
     return "microsoft" in version_text or "wsl" in version_text
 
 
+def detect_runtime_mode() -> RuntimeMode:
+    """Detect whether origin-mcp is running in ``win-to-win``, ``wsl-to-win``, or ``other``."""
+    if is_windows():
+        return "win-to-win"
+    if is_wsl():
+        return "wsl-to-win"
+    return "other"
+
+
 def is_windows_path(path: str) -> bool:
     """Return True if *path* is already a Windows drive or UNC path."""
     return bool(_WIN_DRIVE_RE.match(path)) or path.startswith("\\\\")
 
 
-def detect_windows_user(*, users_root: Path = Path("/mnt/c/Users")) -> str | None:
-    """Best-effort detection of the Windows username from WSL or Windows."""
+def _path_from_env_value(value: str) -> Path:
+    """Convert an environment-variable path into a local ``Path`` for the current host."""
+    if is_windows():
+        if is_windows_path(value) or value.startswith("//"):
+            return Path(ntpath.normpath(value))
+        return Path(value)
+    return windows_to_wsl_path(value) if is_windows_path(value) else Path(value)
+
+
+def detect_windows_user(*, users_root: Path | None = None) -> str | None:
+    """Best-effort detection of the Windows username from Windows or WSL."""
     override = os.environ.get(ENV_WIN_USER)
     if override:
         return override
 
-    if os.name == "nt":
-        return os.environ.get("USERNAME") or Path.home().name
+    if is_windows():
+        username = os.environ.get("USERNAME")
+        if username:
+            return username
+        userprofile = os.environ.get("USERPROFILE")
+        if userprofile:
+            return PureWindowsPath(userprofile).name or Path(userprofile).name
+        return Path.home().name
 
-    if not users_root.is_dir():
+    root = users_root if users_root is not None else Path("/mnt/c/Users")
+    if not root.is_dir():
         return None
 
     linux_user = os.environ.get("USER") or os.environ.get("LOGNAME")
-    if linux_user and (users_root / linux_user / "AppData" / "Local").is_dir():
+    if linux_user and (root / linux_user / "AppData" / "Local").is_dir():
         return linux_user
 
     candidates: list[str] = []
     try:
-        for entry in sorted(users_root.iterdir(), key=lambda p: p.name.lower()):
+        for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
             if entry.name in _EXCLUDED_WIN_USERS or not entry.is_dir():
                 continue
             if (entry / "AppData" / "Local").is_dir():
@@ -116,13 +169,15 @@ def _run_wslpath(flag: str, value: str) -> str | None:
 
 
 def wsl_to_windows_path(path: str | Path, *, use_wslpath: bool = True) -> str:
-    """Convert a WSL POSIX path to a Windows path.
+    """Convert a local (Windows or WSL POSIX) path to a canonical Windows path for Origin.
 
     Handles:
-    - Already-Windows paths (`C:\\...`, `\\\\server\\share\\...`) returned normalized.
+    - Native Windows (`win-to-win`): resolves drive/UNC/relative paths directly without ever
+      calling ``wslpath`` or matching ``/mnt/<drive>``.
+    - Already-Windows paths (`C:\\...`, `C:/...`, `\\\\server\\share\\...`) returned normalized.
     - Relative POSIX paths resolved via ``os.path.abspath`` before matching `/mnt/<drive>/...`.
     - `/mnt/<drive>/...` pure-Python conversion (reliable offline & fast).
-    - `wslpath -w` when available for distro-internal paths (`\\\\wsl.localhost\\...`).
+    - `wslpath -w` on WSL when available for distro-internal paths (`\\\\wsl.localhost\\...`).
     """
     raw = str(path)
     if not raw:
@@ -131,11 +186,17 @@ def wsl_to_windows_path(path: str | Path, *, use_wslpath: bool = True) -> str:
             "Cannot convert an empty path to a Windows path.",
         )
 
-    if is_windows_path(raw):
-        return str(PureWindowsPath(raw))
+    if is_windows():
+        if is_windows_path(raw) or raw.startswith("//"):
+            return ntpath.normpath(raw)
+        candidate = raw.replace("\\", "/") if os.sep == "/" else raw
+        resolved = os.path.abspath(candidate)
+        if is_windows_path(resolved) or resolved.startswith("//"):
+            return ntpath.normpath(resolved)
+        return resolved
 
-    if os.name == "nt":
-        return str(Path(raw).resolve())
+    if is_windows_path(raw):
+        return ntpath.normpath(raw)
 
     # Resolve relative POSIX paths so relative paths inside /mnt/<drive> match _WSL_MNT_RE.
     normalized = os.path.abspath(raw)
@@ -158,17 +219,22 @@ def wsl_to_windows_path(path: str | Path, *, use_wslpath: bool = True) -> str:
     )
 
 
-def windows_to_wsl_path(path: str, *, use_wslpath: bool = True) -> Path:
-    """Convert a Windows drive path (`C:\\...`) to a WSL `/mnt/<drive>/...` Path."""
-    raw = path.strip()
+def windows_to_wsl_path(path: str | Path, *, use_wslpath: bool = True) -> Path:
+    """Convert a Windows path (`C:\\...`) to a local filesystem ``Path`` (native on Windows,
+    ``/mnt/<drive>/...`` on WSL).
+    """
+    raw = str(path).strip()
     if not raw:
         raise OriginMCPError(
             ErrorCode.PATH_STAGING_ERROR,
-            "Cannot convert an empty Windows path to a WSL path.",
+            "Cannot convert an empty Windows path to a local path.",
         )
 
-    if os.name == "nt":
-        return Path(raw)
+    if is_windows():
+        if is_windows_path(raw) or raw.startswith("//"):
+            return Path(ntpath.normpath(raw))
+        candidate = raw.replace("\\", "/") if os.sep == "/" else raw
+        return Path(os.path.abspath(candidate))
 
     match = _WIN_DRIVE_RE.match(raw)
     if match is not None:
@@ -191,13 +257,27 @@ def windows_to_wsl_path(path: str, *, use_wslpath: bool = True) -> Path:
     )
 
 
+def to_origin_windows_path(path: str | Path, *, use_wslpath: bool = True) -> str:
+    """Translate a local path (Windows or WSL) into a canonical Windows path for Origin."""
+    return wsl_to_windows_path(path, use_wslpath=use_wslpath)
+
+
+def to_local_path(path: str | Path, *, use_wslpath: bool = True) -> Path:
+    """Translate an Origin/Windows path into a local filesystem ``Path`` for this host."""
+    return windows_to_wsl_path(path, use_wslpath=use_wslpath)
+
+
 def default_windows_temp_dir() -> Path:
     """Return a Windows-accessible Temp directory path (as seen from the current OS)."""
     override = os.environ.get(ENV_TEMP_DIR)
     if override:
-        return windows_to_wsl_path(override) if is_windows_path(override) else Path(override)
+        return _path_from_env_value(override)
 
-    if os.name == "nt":
+    if is_windows():
+        for var in ("TEMP", "TMP"):
+            val = os.environ.get(var)
+            if val:
+                return _path_from_env_value(val)
         return Path(tempfile.gettempdir())
 
     if is_wsl():
@@ -217,7 +297,7 @@ def default_handshake_path() -> Path:
     """Return the default handshake JSON path (`bridge.json`)."""
     override = os.environ.get(ENV_HANDSHAKE)
     if override:
-        return windows_to_wsl_path(override) if is_windows_path(override) else Path(override)
+        return _path_from_env_value(override)
     return default_windows_temp_dir() / "origin-mcp" / "bridge.json"
 
 
@@ -225,12 +305,15 @@ def default_apps_dir() -> Path:
     """Return the default OriginLab Apps directory."""
     override = os.environ.get(ENV_APPS_DIR)
     if override:
-        return windows_to_wsl_path(override) if is_windows_path(override) else Path(override)
+        return _path_from_env_value(override)
 
-    if os.name == "nt":
+    if is_windows():
         local_appdata = os.environ.get("LOCALAPPDATA")
         if local_appdata:
-            return Path(local_appdata) / "OriginLab" / "Apps"
+            return _path_from_env_value(local_appdata) / "OriginLab" / "Apps"
+        userprofile = os.environ.get("USERPROFILE")
+        if userprofile:
+            return _path_from_env_value(userprofile) / "AppData" / "Local" / "OriginLab" / "Apps"
         return Path.home() / "AppData" / "Local" / "OriginLab" / "Apps"
 
     win_user = detect_windows_user()
@@ -238,6 +321,22 @@ def default_apps_dir() -> Path:
         return Path(f"/mnt/c/Users/{win_user}/AppData/Local/OriginLab/Apps")
 
     return Path.home() / ".origin-mcp" / "Apps"
+
+
+def default_preview_dir() -> Path:
+    """Return the cross-platform default directory for rendered preview PNGs."""
+    override = os.environ.get(ENV_PREVIEW_DIR)
+    if override:
+        return _path_from_env_value(override)
+
+    if is_windows():
+        for var in ("TEMP", "TMP"):
+            val = os.environ.get(var)
+            if val:
+                return _path_from_env_value(val) / "origin-mcp-previews"
+        return Path(tempfile.gettempdir()) / "origin-mcp-previews"
+
+    return Path(tempfile.gettempdir()) / "origin-mcp-previews"
 
 
 def _safe_filename(name: str, *, default_ext: str = "dat") -> str:
@@ -258,6 +357,52 @@ def _safe_filename(name: str, *, default_ext: str = "dat") -> str:
     return f"{stem}.{default_ext}" if default_ext else stem
 
 
+def _cleanup_staging_dir(
+    path: Path,
+    *,
+    retries: int = 5,
+    retry_delay_s: float = 0.05,
+) -> None:
+    """Remove a staging directory, retrying brief Windows file-lock PermissionErrors.
+
+    Never raises out of ``finally`` so transient antivirus or Origin file-handle release
+    delays cannot mask the actual MCP tool result.
+    """
+    if not path.exists():
+        return
+
+    attempts = max(1, retries)
+    last_exc: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            last_exc = exc
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror in _WINDOWS_TRANSIENT_WINERRORS:
+                last_exc = exc
+            else:
+                logger.warning("Failed to remove staging directory '%s': %s", path, exc)
+                shutil.rmtree(path, ignore_errors=True)
+                return
+
+        if attempt < attempts - 1:
+            time.sleep(retry_delay_s * (attempt + 1))
+
+    if last_exc is not None:
+        logger.warning(
+            "Staging directory '%s' remained locked after %d cleanup attempts: %s",
+            path,
+            attempts,
+            last_exc,
+        )
+        shutil.rmtree(path, ignore_errors=True)
+
+
 @contextmanager
 def stage_file_for_origin(
     source_path: str | Path,
@@ -268,11 +413,11 @@ def stage_file_for_origin(
 ) -> Iterator[StagedFile]:
     """Copy *source_path* into an isolated Windows-accessible staging dir and always clean up.
 
-    Accepts either a POSIX path or a Windows path (converted automatically on WSL).
-    Cleanup runs unconditionally in ``finally``, even if the caller raises an error.
+    Accepts either a POSIX path or a Windows path (converted automatically on WSL, resolved
+    natively on Windows). Cleanup runs unconditionally in ``finally``, even if the caller raises.
     """
     raw = str(source_path)
-    resolved_source = windows_to_wsl_path(raw) if is_windows_path(raw) else Path(raw)
+    resolved_source = to_local_path(raw) if (is_windows() or is_windows_path(raw)) else Path(raw)
     if not resolved_source.is_file():
         raise OriginMCPError(
             ErrorCode.PATH_STAGING_ERROR,
@@ -299,7 +444,7 @@ def stage_file_for_origin(
             else:
                 raise
     except Exception as exc:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        _cleanup_staging_dir(staging_dir)
         if isinstance(exc, OriginMCPError):
             raise
         raise OriginMCPError(
@@ -317,7 +462,7 @@ def stage_file_for_origin(
     try:
         yield staged
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        _cleanup_staging_dir(staging_dir)
 
 
 @contextmanager
@@ -343,7 +488,7 @@ def stage_output_dir(
             else:
                 raise
     except Exception as exc:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        _cleanup_staging_dir(staging_dir)
         if isinstance(exc, OriginMCPError):
             raise
         raise OriginMCPError(
@@ -356,7 +501,7 @@ def stage_output_dir(
     try:
         yield StagedDirectory(wsl_path=staging_dir, windows_path=win_path_clean)
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        _cleanup_staging_dir(staging_dir)
 
 
 def read_png_dimensions(path: Path) -> tuple[int, int]:

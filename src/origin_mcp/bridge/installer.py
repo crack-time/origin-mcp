@@ -17,7 +17,7 @@ from typing import Literal
 
 from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
 from origin_mcp.protocol import ErrorCode, OriginMCPError
-from origin_mcp.wsl_path import is_windows_path, wsl_to_windows_path
+from origin_mcp.wsl_path import to_origin_windows_path
 
 APP_NAME = "Origin MCP Bridge"
 APP_PKG_ID = 98700
@@ -302,12 +302,10 @@ def _render_toggle_ogs() -> str:
 
 
 def _normalize_windows_handshake(handshake_path: str | None) -> str | None:
-    """Normalize a user-provided handshake path to Windows format for embedded Windows scripts."""
+    """Normalize a user-provided handshake path to canonical Windows format for embedded scripts."""
     if not handshake_path:
         return None
-    if is_windows_path(handshake_path):
-        return handshake_path
-    return wsl_to_windows_path(handshake_path)
+    return to_origin_windows_path(handshake_path)
 
 
 def _render_toggle_script(*, port: int, windows_handshake_path: str | None) -> str:

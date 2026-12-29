@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import platform
 import sys
@@ -20,21 +21,45 @@ from origin_mcp.tools.implementations import origin_status
 from origin_mcp.wsl_path import (
     default_apps_dir,
     default_handshake_path,
+    default_preview_dir,
     default_windows_temp_dir,
+    detect_runtime_mode,
     detect_windows_user,
+    is_windows,
+    is_windows_path,
     is_wsl,
+    to_local_path,
 )
 
 
+def _configure_stdio_utf8() -> None:
+    """Ensure UTF-8 text streams on native Windows (avoids GBK/CP1252 console encoding issues)."""
+    if not is_windows():
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
+def _resolve_cli_path(raw: str) -> Path:
+    """Resolve a CLI path argument into a local ``Path`` for both Win-to-Win and WSL-to-Win."""
+    if is_windows() or is_windows_path(raw):
+        return to_local_path(raw)
+    return Path(raw)
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
-    hs = Path(args.handshake) if args.handshake else None
+    _configure_stdio_utf8()
+    hs = _resolve_cli_path(args.handshake) if args.handshake else None
     server = create_server(handshake_path=hs)
     server.run(transport="stdio")
     return 0
 
 
 def _cmd_install_bridge(args: argparse.Namespace) -> int:
-    apps_dir = Path(args.apps_dir) if args.apps_dir else default_apps_dir()
+    apps_dir = _resolve_cli_path(args.apps_dir) if args.apps_dir else default_apps_dir()
     try:
         result = install_bridge_apps(
             apps_dir,
@@ -48,6 +73,7 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
 
     payload = {
         "ok": True,
+        "runtime_mode": detect_runtime_mode(),
         "apps_dir": str(result.apps_dir),
         "app_dir": str(result.app_dir),
         "opx_list_path": str(result.opx_list_path),
@@ -59,7 +85,7 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    hs = Path(args.handshake) if args.handshake else None
+    hs = _resolve_cli_path(args.handshake) if args.handshake else None
     client = OriginBridgeClient(handshake_path=hs)
     try:
         st = origin_status(client, stop_bridge=bool(args.stop), timeout_s=float(args.timeout))
@@ -72,18 +98,23 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    hs_path = Path(args.handshake) if args.handshake else default_handshake_path()
+    hs_path = _resolve_cli_path(args.handshake) if args.handshake else default_handshake_path()
     temp_dir = default_windows_temp_dir()
+    preview_dir = default_preview_dir()
     apps_dir = default_apps_dir()
+    runtime_mode = detect_runtime_mode()
 
     report: dict[str, Any] = {
         "version": __version__,
         "python": platform.python_version(),
         "platform": platform.platform(),
+        "runtime_mode": runtime_mode,
+        "is_windows": is_windows(),
         "is_wsl": is_wsl(),
         "windows_user": detect_windows_user(),
         "windows_temp_dir": str(temp_dir),
         "windows_temp_exists": temp_dir.is_dir(),
+        "preview_dir": str(preview_dir),
         "apps_dir": str(apps_dir),
         "apps_dir_exists": apps_dir.is_dir(),
         "handshake_path": str(hs_path),
@@ -137,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--replace",
         action="store_true",
-        help="Remove any existing Origin MCP Bridge Start/Stop folders and .opx files first.",
+        help="Remove any existing Origin MCP Bridge folders and legacy .opx files first.",
     )
     p_install.add_argument(
         "--port",
@@ -166,6 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command is None:

@@ -6,7 +6,6 @@ import contextlib
 import itertools
 import math
 import shutil
-import tempfile
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -73,11 +72,13 @@ from origin_mcp.tools.models import (
 )
 from origin_mcp.wsl_path import (
     _safe_filename,
+    default_preview_dir,
+    is_windows,
     is_windows_path,
     read_png_dimensions,
     stage_file_for_origin,
     stage_output_dir,
-    windows_to_wsl_path,
+    to_local_path,
 )
 
 # OriginLab `wks.col.type` integer codes (verified against Origin 2027).
@@ -1432,21 +1433,19 @@ def origin_render_preview(
     staging_root: Path | None = None,
     preview_cache_dir: Path | None = None,
 ) -> RenderPreviewResult:
-    """Activate graph, export PNG preview to a WSL-accessible path, and return dimensions."""
+    """Activate graph, export PNG preview to a local path, and return dimensions."""
     if max_width_px <= 0:
         raise OriginMCPError(ErrorCode.INVALID_REQUEST, "max_width_px must be > 0.")
 
     using_default_cache = output_path is None
     if output_path is not None:
         dest_path = (
-            windows_to_wsl_path(output_path) if is_windows_path(output_path) else Path(output_path)
+            to_local_path(output_path)
+            if (is_windows() or is_windows_path(output_path))
+            else Path(output_path)
         )
     else:
-        preview_dir = (
-            preview_cache_dir
-            if preview_cache_dir is not None
-            else Path(tempfile.gettempdir()) / "origin-mcp-previews"
-        )
+        preview_dir = preview_cache_dir if preview_cache_dir is not None else default_preview_dir()
         preview_dir.mkdir(parents=True, exist_ok=True)
         safe_name = _safe_filename(f"{graph_name}_{uuid.uuid4().hex[:8]}.png", default_ext="png")
         dest_path = preview_dir / safe_name
@@ -1515,7 +1514,9 @@ def origin_export_figure(
         raise OriginMCPError(ErrorCode.INVALID_REQUEST, "dpi must be positive for PNG export.")
 
     dest_path = (
-        windows_to_wsl_path(output_path) if is_windows_path(output_path) else Path(output_path)
+        to_local_path(output_path)
+        if (is_windows() or is_windows_path(output_path))
+        else Path(output_path)
     )
     if dest_path.suffix and dest_path.suffix.lower() != f".{fmt}":
         raise OriginMCPError(

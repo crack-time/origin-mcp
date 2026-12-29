@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import os
 import sys
 import tempfile
 from datetime import UTC, datetime
@@ -67,7 +68,9 @@ class _NOTIFYICONDATAW(ctypes.Structure):
 
 def default_bridge_log_path() -> Path:
     """Return the default ``bridge.log`` path next to ``bridge.json``."""
-    return Path(tempfile.gettempdir()) / "origin-mcp" / "bridge.log"
+    temp_override = os.environ.get("ORIGIN_MCP_TEMP_DIR")
+    base = Path(temp_override) if temp_override else Path(tempfile.gettempdir())
+    return base / "origin-mcp" / "bridge.log"
 
 
 def append_bridge_log(message: str, *, log_path: Path | None = None) -> None:

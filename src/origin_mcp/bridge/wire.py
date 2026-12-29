@@ -125,6 +125,9 @@ def default_bridge_handshake_path() -> Path:
     override = os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE")
     if override:
         return Path(override)
+    temp_override = os.environ.get("ORIGIN_MCP_TEMP_DIR")
+    if temp_override:
+        return Path(temp_override) / "origin-mcp" / "bridge.json"
     return Path(tempfile.gettempdir()) / "origin-mcp" / "bridge.json"
 
 
