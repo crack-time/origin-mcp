@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -60,6 +60,7 @@ _MERGE_GRAPH_SPACE_GRAPHS_RE = re.compile(
     re.IGNORECASE,
 )
 _ASSIGNMENT_OPERATOR = r"[+*/^\-]?=(?!=)"
+_PAGE_HEIGHT_NAME_RE = re.compile(r"\bpage\.height\b", re.IGNORECASE)
 _PAGE_HEIGHT_SET_RE = re.compile(rf"\bpage\.height\s*{_ASSIGNMENT_OPERATOR}", re.IGNORECASE)
 _PAGE_SIZE_SET_RE = re.compile(
     rf"page\.(?:width|height)\s*{_ASSIGNMENT_OPERATOR}\s*(.*)", re.IGNORECASE | re.DOTALL
@@ -363,76 +364,88 @@ def validate_corner_minor_tick(
 # ---------------------------------------------------------------------------
 
 
-def _scan_labtalk_lines(raw_lines: Sequence[str], *, debug_enabled: bool) -> list[tuple[str, str]]:
-    """Produce comment-free source and masked code with matching physical line numbers."""
-    lines: list[tuple[str, str]] = []
-    in_block = False
-    quote_end = ""
-    for line in raw_lines:
-        source: list[str] = []
-        masked: list[str] = []
-        i = 0
-        while i < len(line):
-            if in_block:
-                end = line.find("*/", i)
-                if end < 0:
-                    break
-                in_block = False
-                i = end + 2
-                continue
+class _LexState(NamedTuple):
+    in_block: bool = False
+    quote_end: str = ""
 
-            ch = line[i]
-            pair = line[i : i + 2]
-            if quote_end:
-                # A doubled quote stays inside the string. A backslash can end a quoted path.
-                if quote_end == '"' and pair == '""':
-                    source.append(pair)
-                    i += 2
-                elif line.startswith(quote_end, i):
-                    source.append(quote_end)
-                    masked.append('"')
-                    i += len(quote_end)
-                    quote_end = ""
-                else:
-                    source.append(ch)
-                    i += 1
-                continue
 
-            if pair == "//":
+class _LabTalkLine(NamedTuple):
+    source: str
+    masked: str
+    state: _LexState
+    debug: bool
+
+
+def _scan_labtalk_line(line: str, state: _LexState) -> _LabTalkLine:
+    """Produce source and masked code for the path that executes this line."""
+    in_block, quote_end = state
+    debug = False
+    source: list[str] = []
+    masked: list[str] = []
+    i = 0
+    while i < len(line):
+        if in_block:
+            end = line.find("*/", i)
+            if end < 0:
                 break
-            if pair == "/*":
-                source.append(" ")
-                masked.append(" ")
-                in_block = True
-                i += 2
-                continue
-            if ch == "#" and not any(part.strip() for part in source):
-                if pair != "#!" or not debug_enabled:
-                    break
+            in_block = False
+            i = end + 2
+            continue
+
+        ch = line[i]
+        pair = line[i : i + 2]
+        if quote_end:
+            # A doubled quote stays inside the string. A backslash can end a quoted path.
+            if quote_end == '"' and pair == '""':
                 source.append(pair)
                 i += 2
-                continue
-            if line.startswith("<[<", i):
-                source.append("<[<")
+            elif line.startswith(quote_end, i):
+                source.append(quote_end)
                 masked.append('"')
-                quote_end = ">]>"
-                i += 3
+                i += len(quote_end)
+                quote_end = ""
+            else:
+                source.append(ch)
+                i += 1
+            continue
+
+        if pair == "//":
+            break
+        if pair == "/*":
+            source.append(" ")
+            masked.append(" ")
+            in_block = True
+            i += 2
+            continue
+        if ch == "#" and not any(part.strip() for part in source):
+            if pair != "#!":
+                break
+            debug = True
+            source.append(pair)
+            i += 2
+            continue
+        if line.startswith("<[<", i):
+            source.append("<[<")
+            masked.append('"')
+            quote_end = ">]>"
+            i += 3
+            continue
+        if ch == "'" and "".join(masked).rstrip().endswith(("(", ",", "=")):
+            # String function arguments can use single quotes, as in str.Find('"').
+            end = line.find("'", i + 1)
+            if end >= 0:
+                source.append(line[i : end + 1])
+                masked.append('""')
+                i = end + 1
                 continue
-            if ch == "'" and "".join(masked).rstrip().endswith(("(", ",", "=")):
-                # String function arguments can use single quotes, as in str.Find('"').
-                end = line.find("'", i + 1)
-                if end >= 0:
-                    source.append(line[i : end + 1])
-                    masked.append('""')
-                    i = end + 1
-                    continue
-            if ch == '"':
-                quote_end = '"'
-            masked.append(ch)
-            source.append(ch)
-            i += 1
-        lines.append(("".join(source).strip(), "".join(masked).strip()))
-    return lines
+        if ch == '"':
+            quote_end = '"'
+        masked.append(ch)
+        source.append(ch)
+        i += 1
+    return _LabTalkLine(
+        "".join(source).strip(), "".join(masked).strip(), _LexState(in_block, quote_end), debug
+    )
 
 
 def _is_dimension_expression(expression: str) -> bool:
@@ -464,15 +477,31 @@ def _is_dimension_expression(expression: str) -> bool:
     return depth == 0 and not needs_operand
 
 
-def _unsafe_page_height_lines(lines: Sequence[tuple[str, str]]) -> set[int]:
-    """Find height assignments without a proven unlock of the active page."""
-    page_unlocked = False
-    brace_depth = paren_depth = 0
-    unsafe_lines: set[int] = set()
-    lineno = 1
+class _PageContext(NamedTuple):
+    lex_state: _LexState = _LexState()
+    brace_depth: int = 0
+    paren_depth: int = 0
+    pending: str = ""
+    pending_line: int = 0
 
-    # A statement can span lines, including over a stripped block comment.
-    for fragment in "\n".join(masked for _, masked in lines).split(";"):
+
+def _advance_page_context(
+    context: _PageContext,
+    page_unlocked: bool,
+    line: _LabTalkLine,
+    lineno: int,
+    unsafe_lines: set[int],
+) -> tuple[_PageContext, bool]:
+    """Validate complete statements and carry any unfinished text to the next line."""
+    _, brace_depth, paren_depth, pending, pending_line = context
+    if pending:
+        fragments = (pending + "\n" + line.masked).split(";")
+        lineno = pending_line
+    else:
+        fragments = line.masked.split(";")
+    pending = fragments.pop()
+
+    for fragment in fragments:
         statement = fragment.strip()
         if statement:
             if brace_depth == paren_depth == 0 and _PAGE_UNLOCK_RE.fullmatch(statement):
@@ -489,20 +518,66 @@ def _unsafe_page_height_lines(lines: Sequence[tuple[str, str]]) -> set[int]:
         brace_depth = max(0, brace_depth + statement.count("{") - statement.count("}"))
         paren_depth = max(0, paren_depth + statement.count("(") - statement.count(")"))
         lineno += fragment.count("\n")
-    return unsafe_lines
+    if not pending.strip():
+        pending = ""
+        lineno = 0
+    return _PageContext(line.state, brace_depth, paren_depth, pending, lineno), page_unlocked
+
+
+def _unsafe_page_height_lines(
+    raw_lines: Sequence[str], lines: Sequence[_LabTalkLine]
+) -> tuple[set[int], bool]:
+    """Require a proven unlock on every debug path that reaches a height write."""
+    height_lines = {
+        lineno for lineno, raw in enumerate(raw_lines, 1) if _PAGE_HEIGHT_NAME_RE.search(raw)
+    }
+    if not height_lines:
+        return set(), False
+
+    unsafe_lines: set[int] = set()
+    contexts = {_PageContext(): False}
+    omitted = _LabTalkLine("", "", _LexState(), False)
+    main_state = _LexState()
+    for lineno, (raw, main_line) in enumerate(zip(raw_lines, lines, strict=True), 1):
+        scanned = {main_state: main_line}
+        main_state = main_line.state
+        next_contexts: dict[_PageContext, bool] = {}
+        for context, page_unlocked in contexts.items():
+            line = scanned.get(context.lex_state)
+            if line is None:
+                line = scanned[context.lex_state] = _scan_labtalk_line(raw, context.lex_state)
+            # Debug mode can change at runtime, including through calls or substitutions.
+            for branch in (line, omitted) if line.debug else (line,):
+                after, unlocked = _advance_page_context(
+                    context, page_unlocked, branch, lineno, unsafe_lines
+                )
+                # Paths with the same parser context can share only their guaranteed unlock.
+                next_contexts[after] = next_contexts.get(after, True) and unlocked
+
+        # Unfinished statements can otherwise grow exponentially with optional fragments.
+        # If they do, conservatively flag every possible height site in the source.
+        if len(next_contexts) > 64:
+            return height_lines, True
+        contexts = next_contexts
+
+    for context, page_unlocked in contexts.items():
+        if context.pending:
+            end = _LabTalkLine("", ";", context.lex_state, False)
+            _advance_page_context(context, page_unlocked, end, len(lines) + 1, unsafe_lines)
+    return unsafe_lines, False
 
 
 def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     """Inspect a LabTalk script for known Origin 2027 syntax traps and silent-failure pitfalls."""
     issues: list[LabTalkLintIssue] = []
     raw_lines = script.splitlines()
-    lines = _scan_labtalk_lines(raw_lines, debug_enabled=True)
-    unsafe_height_lines = {line: lines[line - 1][0] for line in _unsafe_page_height_lines(lines)}
-    if any(code.startswith("#!") for code, _ in lines):
-        # Skipping a debug line can change statement boundaries and lexical state.
-        without_debug = _scan_labtalk_lines(raw_lines, debug_enabled=False)
-        for line in _unsafe_page_height_lines(without_debug):
-            unsafe_height_lines.setdefault(line, without_debug[line - 1][0])
+    lines: list[_LabTalkLine] = []
+    state = _LexState()
+    for raw_line in raw_lines:
+        line = _scan_labtalk_line(raw_line, state)
+        lines.append(line)
+        state = line.state
+    unsafe_height_lines, too_many_paths = _unsafe_page_height_lines(raw_lines, lines)
 
     brace_depth = 0
     loop_depths: list[int] = []
@@ -516,7 +591,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     label_pos_lines: list[int] = []
     layer_size_lines: list[int] = []
 
-    for lineno, (code, masked) in enumerate(lines, start=1):
+    for lineno, (code, masked, _, _) in enumerate(lines, start=1):
         if not code and lineno not in unsafe_height_lines:
             continue
 
@@ -669,12 +744,18 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     rule_id="LT012",
                     line=lineno,
                     message=(
-                        "Setting `page.height` with the aspect ratio locked "
+                        "Unable to verify the page unlock across debug lines."
+                        if too_many_paths
+                        else "Setting `page.height` with the aspect ratio locked "
                         "silently alters `page.width`."
                     ),
-                    snippet=unsafe_height_lines[lineno],
+                    snippet=code
+                    if _PAGE_HEIGHT_NAME_RE.search(code)
+                    else raw_lines[lineno - 1].strip(),
                     fix_hint=(
-                        "Run `page.kar=0;` before setting width and height, or "
+                        "Keep debug statements complete on each line."
+                        if too_many_paths
+                        else "Run `page.kar=0;` before setting width and height, or "
                         "run `pfit2l margin:=tight;`."
                     ),
                 )

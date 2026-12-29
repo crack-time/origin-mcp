@@ -1313,12 +1313,30 @@ def test_labtalk_mcp_dispatch(
     asyncio.run(dispatch())
 
 
-def test_labtalk_mcp_dispatch_guards_height_after_multiline_label(
-    mock_bridge_env: Any, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("unsafe_script", "clean_script", "height_line"),
+    [
+        (
+            'page.kar=1;\nlabel "Wildcard examples\nUse /* for a directory";\npage.height=756;',
+            'page.kar=1;\nlabel "Wildcard examples\nUse /* for a directory";',
+            4,
+        ),
+        (
+            "@B=1;\npage.kar=0;\n#!page.kar=1;\n#!@B=0;\n#!page.kar=0;\npage.height=756;",
+            "page.kar=1;\n#!page.kar=0; page.width=756; page.height=756;",
+            6,
+        ),
+    ],
+    ids=["multiline-label", "debug-mode-change"],
+)
+def test_labtalk_mcp_dispatch_guards_height(
+    mock_bridge_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    unsafe_script: str,
+    clean_script: str,
+    height_line: int,
 ) -> None:
     client, runtime, *_ = mock_bridge_env
-    clean_script = 'page.kar=1;\nlabel "Wildcard examples\nUse /* for a directory";'
-    unsafe_script = clean_script + "\npage.height=756;"
     executed: list[str] = []
 
     def execute(script: str, **kwargs: Any) -> dict[str, Any]:
@@ -1339,7 +1357,7 @@ def test_labtalk_mcp_dispatch_guards_height_after_multiline_label(
             error = body["error"]
             assert error["code"] == "LABTALK_SYNTAX_ERROR"
             assert [(issue["rule_id"], issue["line"]) for issue in error["details"]["issues"]] == [
-                ("LT012", 4)
+                ("LT012", height_line)
             ]
             assert executed == []
 

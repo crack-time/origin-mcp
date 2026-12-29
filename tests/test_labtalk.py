@@ -431,12 +431,15 @@ def test_page_unlock_with_comments_and_quoted_delimiters() -> None:
         ("page.kar=0;\n#!page.kar=1;\npage.height=756;", [3]),
         ("page.kar=0;\n#!win -a Graph2; page.height=756;\npage.height=756;", [2, 3]),
         ('if (flag)\n#!type "test";\npage.kar=0;\npage.height=756;', [4]),
+        ('#!if (flag)\n#!type "test";\npage.kar=0;\npage.height=756;', [4]),
         ('page.height\n#!type "test";\n=756;', [1]),
         ("page.height\n#! =756;", [1]),
         ("# ignored; page.kar=0; /*\npage.height=756;", [2]),
         ("page.kar=1;\n#!page.kar=0; page.width=756; page.height=page.width;", []),
         ("#!page.kar=0; page.height=page.width;\npage.height=756;", [2]),
         ("#!/*\npage.height=756; // */", [2]),
+        ("page.kar=0;\r\n#!/*\r\n#!page.kar=1;\r\n#!*/ page.kar=0;\r\npage.height\r\n=756;", [5]),
+        ("page.kar=0;\n#!page.kar=0;\n#!page.height=page.width;\npage.height=756;", []),
         ("page.kar=0;\n#!page.width=756; page.height=756;\npage.height=756;", []),
         ("# ignored; page.height=756;\npage.kar=0;\npage.height=756;", []),
     ],
@@ -445,6 +448,14 @@ def test_debug_line_page_lock_tracking(script: str, issue_lines: list[int]) -> N
     assert [(issue.rule_id, issue.line) for issue in check_labtalk_safety(script)] == [
         ("LT012", line) for line in issue_lines
     ]
+
+
+def test_debug_path_limit_keeps_physical_height_location() -> None:
+    script = "page.width=756\n" + "".join(f"#!+{i}\n" for i in range(8))
+    script += ";\npage.height /* split\n*/ =756;"
+    issues = check_labtalk_safety(script)
+    assert [(issue.rule_id, issue.line) for issue in issues] == [("LT012", 11)]
+    assert "across debug lines" in issues[0].message
 
 
 def test_multiline_page_height_reports_the_property_line() -> None:
