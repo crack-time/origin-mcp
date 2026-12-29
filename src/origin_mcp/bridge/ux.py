@@ -4,9 +4,8 @@ Provides:
 - File logging (``bridge.log``) so Launch.ogs never triggers Origin's Script Window via ``print()``.
 - Native Windows ``MessageBoxW`` confirmation/error dialogs.
 - Live connected-state indicator:
-  1. Origin main window title suffix ``" [MCP Bridge: ON]"`` (restored cleanly on stop).
-  2. Windows System Tray icon (``Shell_NotifyIconW``) with hover tooltip
-     ``"Origin MCP Bridge: Running (port N)"`` (removed cleanly on stop).
+  - Windows System Tray icon (``Shell_NotifyIconW``) with hover tooltip
+    ``"Origin MCP Bridge: Running (port N)"`` (removed cleanly on stop).
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from typing import Any
 
 from origin_mcp.bridge.wire import default_bridge_temp_dir
 
-TITLE_SUFFIX = " [MCP Bridge: ON]"
 _TRAY_ICON_ID = 0x4F4D  # 'OM'
 _NIM_ADD = 0x00000000
 _NIM_DELETE = 0x00000002
@@ -84,10 +82,6 @@ def append_bridge_log(message: str, *, log_path: Path | None = None) -> None:
 def _bind_ux_win32_api(user32: Any, shell32: Any | None = None) -> None:
     """Bind x64-safe ``argtypes`` / ``restype`` for native Windows UX APIs."""
     hwnd_t = ctypes.c_void_p
-    user32.GetWindowTextW.argtypes = [hwnd_t, ctypes.c_wchar_p, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
-    user32.SetWindowTextW.argtypes = [hwnd_t, ctypes.c_wchar_p]
-    user32.SetWindowTextW.restype = ctypes.c_int
     user32.MessageBoxW.argtypes = [hwnd_t, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
     user32.MessageBoxW.restype = ctypes.c_int
     user32.LoadImageW.argtypes = [
@@ -136,7 +130,7 @@ def show_message_box(
 
 
 class BridgeStatusIndicator:
-    """Manages live Origin window title suffix and Windows system tray icon."""
+    """Manages the live Windows system tray icon while the bridge is running."""
 
     def __init__(
         self,
@@ -153,11 +147,9 @@ class BridgeStatusIndicator:
 
         self._user32: Any = None
         self._shell32: Any = None
-        self._main_hwnd: int | None = None
         self._tray_hwnd: int | None = None
         self._hicon: int | None = None
         self._owns_hicon = False
-        self._title_modified = False
         self._tray_added = False
 
     def _ensure_apis(self) -> bool:
@@ -181,27 +173,14 @@ class BridgeStatusIndicator:
         self,
         *,
         port: int,
-        main_hwnd: int | None,
         tray_hwnd: int | None,
     ) -> None:
-        """Append ``[MCP Bridge: ON]`` to Origin's window title and add the system tray icon."""
+        """Add the Windows system tray icon anchored to the hidden message-only HWND."""
         if not self._ensure_apis():
             return
         user32 = self._user32
         shell32 = self._shell32
 
-        # 1. Append live connected suffix to Origin's main window title.
-        if main_hwnd:
-            self._main_hwnd = main_hwnd
-            with contextlib.suppress(Exception):
-                buf = ctypes.create_unicode_buffer(512)
-                nchars = int(user32.GetWindowTextW(ctypes.c_void_p(main_hwnd), buf, 512))
-                current = buf.value if nchars > 0 else ""
-                if current and not current.endswith(TITLE_SUFFIX):
-                    user32.SetWindowTextW(ctypes.c_void_p(main_hwnd), current + TITLE_SUFFIX)
-                    self._title_modified = True
-
-        # 2. Add Windows system tray icon anchored to the hidden message-only HWND.
         if tray_hwnd:
             self._tray_hwnd = tray_hwnd
             with contextlib.suppress(Exception):
@@ -238,24 +217,12 @@ class BridgeStatusIndicator:
                     user32.DestroyIcon(ctypes.c_void_p(int(hicon)))
 
     def deactivate(self) -> None:
-        """Restore Origin's main window title and remove the system tray icon cleanly."""
+        """Remove the Windows system tray icon and release its ``HICON`` cleanly."""
         if not self._ensure_apis():
             return
         user32 = self._user32
         shell32 = self._shell32
 
-        # 1. Strip connected suffix from current title (preserving any .opju rename).
-        if self._title_modified and self._main_hwnd:
-            with contextlib.suppress(Exception):
-                buf = ctypes.create_unicode_buffer(512)
-                nchars = int(user32.GetWindowTextW(ctypes.c_void_p(self._main_hwnd), buf, 512))
-                current = buf.value if nchars > 0 else ""
-                if current.endswith(TITLE_SUFFIX):
-                    restored = current[: -len(TITLE_SUFFIX)]
-                    user32.SetWindowTextW(ctypes.c_void_p(self._main_hwnd), restored)
-            self._title_modified = False
-
-        # 2. Remove tray icon and release HICON handle.
         if self._tray_added and self._tray_hwnd:
             with contextlib.suppress(Exception):
                 nid = _NOTIFYICONDATAW()

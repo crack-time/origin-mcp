@@ -35,7 +35,7 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 +-------------------------------------------------------------------+
 |  Windows Origin 2026/2027 Embedded Python (stdlib + originpro)    |
 |   Single-toggle Origin App: "Origin MCP Bridge"                   |
-|   - UX Indicator     : `[MCP Bridge: ON]` title + system tray icon|
+|   - UX Indicator     : Windows system tray icon (port tooltip)    |
 |   - IO Thread        : framing, constant-time auth, instant       |
 |                        `heartbeat` (never blocked by Origin UI)   |
 |   - UI Thread Pump   : Win32 HWND_MESSAGE + 50 ms SetTimer        |
@@ -48,7 +48,7 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 ### Key Reliability Guarantees
 
 - **Zero third-party dependencies in the Windows bridge**: `src/origin_mcp/bridge/` runs entirely on Origin's embedded Python stdlib + bundled `originpro` module, with zero `pip install` inside Origin.
-- **Single-toggle Origin App UX**: One `Origin MCP Bridge` icon in Origin's Apps Gallery toggles the bridge ON/OFF, displays `[MCP Bridge: ON]` in Origin's main window title, shows a Windows system tray icon, avoids popping up the Script Window (`print()`-free launch), and automatically falls back to an ephemeral loopback port if `47631` is reserved by Hyper-V/WinNAT (`WinError 10013`).
+- **Single-toggle Origin App UX**: One `Origin MCP Bridge` icon in Origin's Apps Gallery toggles the bridge ON/OFF, shows a Windows system tray icon with the active port, avoids popping up the Script Window (`print()`-free launch), and automatically falls back to an ephemeral loopback port if `47631` is reserved by Hyper-V/WinNAT (`WinError 10013`).
 - **Instant modal-dialog detection (`ORIGIN_UI_BLOCKED`)**: The IO thread responds to `heartbeat` immediately while the UI pump monitors `IsWindowEnabled(main_hwnd)` and `GetWindow(main_hwnd, GW_ENABLEDPOPUP)`. If a UI RPC times out, the client probes `heartbeat` and reports `ORIGIN_UI_BLOCKED` (with modal dialog title and recovery guidance) instead of an opaque timeout.
 - **Zero-drift multi-layer labels**: `origin_place_labels` isolates `pfit2l margin:=tight` in its own dedicated bridge round-trip, creates labels in a subsequent round-trip using 2-step `label -s -n <name> <text>;` (avoiding `-a`/`-n` collisions), converts uniform physical `dy_mm` offsets across panels with different Y spans, and reads back every label's `.x`/`.y` to raise `LABEL_DRIFT_DETECTED` on drift.
 - **Mandatory data-binding readback**: `origin_compose_figure` locks `layer.unit = 4` (mm) and `layer.fixed = 1`, plots by exact `<BookShortName>_<Col>`, and reads back `xof(%C)` and `%C` (first/mid/last samples) to raise `DATA_BINDING_MISMATCH` if a stale dataset was bound.
@@ -116,7 +116,7 @@ origin-mcp install-bridge --replace
 
 1. Restart Origin (or refresh the Apps Gallery) so **Origin MCP Bridge** appears.
 2. Click **Origin MCP Bridge** in the Apps Gallery to toggle **ON**:
-   - Origin's main window title appends `[MCP Bridge: ON]`.
+   - A native confirmation dialog reports the active loopback port.
    - A Windows system tray icon appears showing the active loopback port.
 3. Click **Origin MCP Bridge** again (or run `origin-mcp status --stop`) to toggle **OFF** cleanly before closing Origin.
 

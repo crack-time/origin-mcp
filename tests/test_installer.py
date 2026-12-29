@@ -12,13 +12,14 @@ from typing import Any
 
 import pytest
 
+from origin_mcp.bridge import ux as bridge_ux
 from origin_mcp.bridge.installer import (
     APP_NAME,
     START_APP_NAME,
     STOP_APP_NAME,
     install_bridge_apps,
 )
-from origin_mcp.bridge.ux import TITLE_SUFFIX, BridgeStatusIndicator, append_bridge_log
+from origin_mcp.bridge.ux import BridgeStatusIndicator, append_bridge_log
 from origin_mcp.cli import build_parser
 from origin_mcp.cli import main as cli_main
 from origin_mcp.paths import read_png_dimensions
@@ -68,6 +69,8 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     assert print_calls == []
     assert "show_message_box(" in toggle_py
     assert "append_bridge_log(" in toggle_py
+    assert "[MCP Bridge: ON]" not in toggle_py
+    assert "窗口标题" not in toggle_py
 
     # 64x64 RGBA PNG icon + valid ICO tray icon
     icon_path = res.app_dir / "AppIcon.png"
@@ -152,10 +155,13 @@ def test_deployed_bridge_package_has_zero_third_party_dependencies(tmp_path: Pat
                 assert top in stdlib_names, f"Non-stdlib import {top!r} in {py_file.name}"
 
 
-def test_status_indicator_updates_title_tray_and_restores_cleanly(tmp_path: Path) -> None:
-    """Verify BridgeStatusIndicator sets/restores [MCP Bridge: ON] and adds/removes tray icon."""
+def test_status_indicator_manages_tray_icon_without_modifying_window_title(
+    tmp_path: Path,
+) -> None:
+    """Verify BridgeStatusIndicator adds/removes tray icon and never touches Origin's title."""
+    assert not hasattr(bridge_ux, "TITLE_SUFFIX")
+
     state: dict[str, Any] = {
-        "title": "OriginPro 2027 - sample.opju",
         "tray_ops": [],
         "destroyed_icons": [],
     }
@@ -170,22 +176,13 @@ def test_status_indicator_updates_title_tray_and_restores_cleanly(tmp_path: Path
             assert self.argtypes is not None and self.restype is not None
             return self._impl(*args)
 
-    def _get_text(_hwnd: Any, buf: Any, _n: int) -> int:
-        buf.value = state["title"]
-        return len(state["title"])
-
-    def _set_text(_hwnd: Any, text: str) -> int:
-        state["title"] = text
-        return 1
-
     def _notify(msg: int, nid_ptr: Any) -> int:
         nid = nid_ptr._obj
         state["tray_ops"].append((msg, str(nid.szTip)))
         return 1
 
+    # Intentionally omit GetWindowTextW/SetWindowTextW so any window-title access fails fast.
     class _User32:
-        GetWindowTextW = _Fn(_get_text)
-        SetWindowTextW = _Fn(_set_text)
         MessageBoxW = _Fn(lambda *_a: 1)
         LoadImageW = _Fn(lambda *_a: 0x12345678)
         LoadIconW = _Fn(lambda *_a: 0x1111)
@@ -203,14 +200,10 @@ def test_status_indicator_updates_title_tray_and_restores_cleanly(tmp_path: Path
         shell32=_Shell32(),
         require_win32=False,
     )
-    ind.activate(port=53519, main_hwnd=0x10001, tray_hwnd=0x10002)
-    assert state["title"] == f"OriginPro 2027 - sample.opju{TITLE_SUFFIX}"
+    ind.activate(port=53519, tray_hwnd=0x10002)
     assert state["tray_ops"] == [(0, "Origin MCP Bridge: Running (port 53519)")]
 
-    # Simulate user saving project under new name while bridge is ON, then deactivating!
-    state["title"] = f"OriginPro 2027 - renamed.opju{TITLE_SUFFIX}"
     ind.deactivate()
-    assert state["title"] == "OriginPro 2027 - renamed.opju"
     assert state["tray_ops"][-1][0] == 2  # NIM_DELETE
     assert len(state["destroyed_icons"]) == 1
 

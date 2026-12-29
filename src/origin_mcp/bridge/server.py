@@ -140,11 +140,10 @@ class OriginBridgeServer:
             payload = self.handshake_payload()
             write_handshake_atomic(self._handshake_path, payload)
 
-            # Activate live UX indicators (window title suffix + system tray icon).
+            # Activate live UX indicator (Windows system tray icon).
             with contextlib.suppress(Exception):
                 self._indicator.activate(
                     port=self._bound_port,
-                    main_hwnd=getattr(self._dispatcher, "main_hwnd", None),
                     tray_hwnd=getattr(self._dispatcher, "hwnd", None),
                 )
 

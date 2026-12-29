@@ -315,7 +315,7 @@ def _render_toggle_script(*, port: int, windows_handshake_path: str | None) -> s
 
 ZERO print() calls so Origin's Script Window never pops open.
 All diagnostics are written to ``bridge.log``, and user feedback uses native
-Windows ``MessageBoxW`` + window title ``[MCP Bridge: ON]`` + system tray icon.
+Windows ``MessageBoxW`` + system tray icon.
 """
 
 from __future__ import annotations
@@ -425,7 +425,7 @@ def main() -> None:
         show_message_box(
             "{APP_NAME}",
             f"Origin MCP Bridge 已启动（端口 {{bound_port}}）\\n\\n"
-            "• 当前处于在线监听状态（窗口标题显示 [MCP Bridge: ON]）\\n"
+            "• 当前处于在线监听状态（状态可在 Windows 系统托盘图标查看）\\n"
             "• 再次点击 Origin MCP Bridge 图标即可停止并安全关闭 Origin",
         )
     except Exception as exc:
