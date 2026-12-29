@@ -1289,16 +1289,19 @@ def test_labtalk_mcp_dispatch(
 
     monkeypatch.setattr(runtime, "run_labtalk", execute)
 
+    mcp = create_server(client=client)
+    direct = _call_mcp_tool(mcp, "origin_run_labtalk", {"script": script})
+    assert direct["ok"] is ok
+
     async def dispatch() -> None:
-        async with create_connected_server_and_client_session(
-            create_server(client=client)
-        ) as session:
+        async with create_connected_server_and_client_session(mcp._mcp_server) as session:
             result = await session.call_tool("origin_run_labtalk", {"script": script})
         assert result.isError is (not ok)
-        body = result.structuredContent
-        assert body and body["ok"] is ok
         assert isinstance(result.content[0], TextContent)
-        assert json.loads(result.content[0].text) == body
+        body = json.loads(result.content[0].text)
+        assert body == direct
+        if "structuredContent" in type(result).model_fields:
+            assert result.structuredContent == body
         if ok:
             assert body["data"] == {**response, "static_guard_bypassed": False}
         else:

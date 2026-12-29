@@ -396,6 +396,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     lines = script.splitlines()
 
     page_unlocked = False
+    statement_start = True
     brace_depth = 0
     loop_depths: list[int] = []
     pending_loop_body = False
@@ -563,12 +564,17 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
             statement = statement.strip()
             if not statement:
                 continue
+            if not re.match(r"page\.(width|height)\s*=", statement, re.I):
+                page_unlocked = (
+                    statement_start
+                    and brace_depth == 0
+                    and bool(re.fullmatch(r"page\.kar\s*=\s*0", statement, re.I))
+                )
             if _PAGE_HEIGHT_SET_RE.search(statement) and not page_unlocked:
                 unsafe_height = True
-            if not re.match(r"page\.(width|height)\s*=", statement, re.I):
-                page_unlocked = brace_depth == 0 and bool(
-                    re.fullmatch(r"page\.kar\s*=\s*0", statement, re.I)
-                )
+            statement_start = True
+        # A preceding unterminated line may be a conditional such as if(flag).
+        statement_start = masked.rstrip().endswith(";")
         if unsafe_height:
             issues.append(
                 LabTalkLintIssue(

@@ -358,3 +358,14 @@ def test_unlocked_page_size_and_polar_axis() -> None:
 def test_height_requires_explicit_unlock(prefix: str) -> None:
     issues = check_labtalk_safety(prefix + "\npage.height=756; page.kar=0;")
     assert [(i.rule_id, i.line) for i in issues] == [("LT012", 2)]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "page.kar=0; win -o Graph2 { page.height=756; };",
+        "if(flag)\npage.kar=0;\npage.height=756;",
+    ],
+)
+def test_height_unlock_must_be_unconditional_and_in_same_context(script: str) -> None:
+    assert [issue.rule_id for issue in check_labtalk_safety(script)] == ["LT012"]

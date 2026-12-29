@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Any, TypeVar
+from typing import Any, TypeVar
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolRequest, CallToolResult, ServerResult, TextContent
 from pydantic import BaseModel
 
 from origin_mcp.bridge_client import OriginBridgeClient
@@ -267,9 +267,9 @@ def create_server(
         capture_log: bool = True,
         allow_unsafe: bool = False,
         timeout_s: float = 30.0,
-    ) -> Annotated[CallToolResult, dict[str, Any]]:
+    ) -> dict[str, Any]:
         """Run LabTalk with type-log capture, static syntax guard, and UI-block detection."""
-        result = _execute_tool(
+        return _execute_tool(
             lambda: impl.origin_run_labtalk(
                 bridge_client,
                 script=script,
@@ -279,12 +279,25 @@ def create_server(
             )
         )
 
-        return CallToolResult(
-            content=[
-                TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))
-            ],
-            structuredContent=result,
-            isError=not result["ok"],
-        )
+    # Older FastMCP versions serialize a returned CallToolResult as ordinary data.
+    # Set the flag on the SDK's final wire result, leaving direct calls unchanged.
+    handlers = mcp._mcp_server.request_handlers
+    dispatch = handlers[CallToolRequest]
 
+    async def call_tool(request: CallToolRequest) -> ServerResult:
+        response = await dispatch(request)
+        result = response.root
+        if (
+            request.params.name == "origin_run_labtalk"
+            and isinstance(result, CallToolResult)
+            and not result.isError
+        ):
+            envelope = getattr(result, "structuredContent", None)
+            if envelope is None and result.content and isinstance(result.content[0], TextContent):
+                envelope = json.loads(result.content[0].text)
+            if isinstance(envelope, dict) and envelope.get("ok") is False:
+                result.isError = True
+        return response
+
+    handlers[CallToolRequest] = call_tool
     return mcp
