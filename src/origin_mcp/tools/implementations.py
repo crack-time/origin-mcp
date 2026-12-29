@@ -5,11 +5,12 @@ from __future__ import annotations
 import contextlib
 import itertools
 import math
+import re
 import shutil
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from origin_mcp.bridge_client import (
     DiscoveredInstance,
@@ -71,12 +72,14 @@ from origin_mcp.tools.models import (
     LayerComposeSpec,
     LayerInfo,
     LayerStyleSpec,
+    MatrixSample,
     MergeDirection,
     MergeGraphsResult,
     OriginInstanceSummary,
     PfitMargin,
     PlacedLabelVerification,
     PlaceLabelsResult,
+    PlotKind,
     PlottedDatasetInfo,
     ProjectListing,
     RenderPreviewResult,
@@ -99,8 +102,36 @@ _DESIGNATION_CODE: dict[ColumnDesignation, int] = {
     "Z": 6,
     "XErr": 7,
 }
+_CODE_DESIGNATION = {v: k for k, v in _DESIGNATION_CODE.items()}
 
 _PREVIEW_MAX_FILES = 50
+
+# Native XY types only; special shapes are intentionally not accepted as XY.
+_PLOT_TYPE_IDS: dict[PlotKind, int] = {
+    "line": 200,
+    "scatter": 201,
+    "line_symbol": 202,
+    "column": 203,
+    "area": 204,
+    "bar": 215,
+}
+_TEMPLATE_PLOT_KINDS: dict[str, PlotKind] = {
+    "origin": "line",
+    "line": "line",
+    "scatter": "scatter",
+    "linesymb": "line_symbol",
+    "column": "column",
+    "bar": "bar",
+    "area": "area",
+}
+_KIND_TEMPLATES: dict[PlotKind, str] = {
+    "line": "line",
+    "scatter": "scatter",
+    "line_symbol": "linesymb",
+    "column": "column",
+    "bar": "bar",
+    "area": "area",
+}
 
 
 def _parse_sentinel_records(log_text: str) -> list[list[str]]:
@@ -174,6 +205,15 @@ def _safe_float(value: str, default: float = 0.0) -> float:
         return default
 
 
+def _optional_float(value: str) -> float | None:
+    """No synthetic zero for missing/invalid Origin samples."""
+    try:
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    except (ValueError, TypeError):
+        return None
+
+
 def _safe_int(value: str, default: int = 0) -> int:
     try:
         return round(float(value))
@@ -182,12 +222,66 @@ def _safe_int(value: str, default: int = 0) -> int:
 
 
 def _split_dataset_ref(dataset_name: str) -> tuple[str, str]:
-    """Split ``BookShortName_Col`` (or ``[Book]Sheet!Col``) into ``(book, col)``."""
+    """Read a dataset identifier or an indexed Origin worksheet range.
+
+    Origin returns e.g. [Book]Sheet!A"Long Name" for a range -wx query.
+    Preserve the raw range separately; keep the existing Book_Col API stable.
+    """
     cleaned = dataset_name.strip()
+    match = re.match(r'^\[([^\]]+)\][^!]*!([A-Za-z]+)(?=["\[\s]|$)', cleaned)
+    if match:
+        return match.group(1), match.group(2).upper()
+    if cleaned.startswith("["):
+        return cleaned, ""
     if "_" in cleaned:
         book, col = cleaned.rsplit("_", 1)
         return book, col
     return cleaned, ""
+
+
+def _canonical_dataset_ref(raw: str) -> str:
+    book, col = _split_dataset_ref(raw)
+    return f"{book}_{col}" if col else raw
+
+
+def _parse_xy_plot_record(rec: list[str]) -> PlottedDatasetInfo:
+    x_raw, y_raw = rec[3:5]
+    x_ds, y_ds = _canonical_dataset_ref(x_raw), _canonical_dataset_ref(y_raw)
+    n_pts = _safe_int(rec[5], 0)
+    book, y_col = _split_dataset_ref(y_raw)
+    _, x_col = _split_dataset_ref(x_raw)
+    return PlottedDatasetInfo(
+        layer_index=_safe_int(rec[1], 1),
+        plot_index=_safe_int(rec[2], 1),
+        x_dataset=x_ds,
+        y_dataset=y_ds,
+        book_short_name=book,
+        x_col=x_col,
+        y_col=y_col,
+        n_points=n_pts,
+        x_range=x_raw,
+        y_range=y_raw,
+        native_plot_type=_safe_int(rec[12]) if len(rec) > 12 else None,
+        samples=[
+            SampledPoint(
+                position="first", row=1, x=_optional_float(rec[6]), y=_optional_float(rec[7])
+            ),
+            SampledPoint(
+                position="mid",
+                row=max(1, (n_pts + 1) // 2),
+                x=_optional_float(rec[8]),
+                y=_optional_float(rec[9]),
+            ),
+            SampledPoint(
+                position="last",
+                row=max(1, n_pts),
+                x=_optional_float(rec[10]),
+                y=_optional_float(rec[11]),
+            ),
+        ]
+        if n_pts > 0
+        else [],
+    )
 
 
 def _resolve_col_letter(col_spec: int | str) -> tuple[int, str]:
@@ -708,11 +802,54 @@ def origin_list_project(
 ) -> ProjectListing:
     """List all graphs and workbooks in the active Origin project with exact PE folder paths."""
     bound = client.for_target(target)
-    script = build_list_project_script()
-    res = _run_and_check(
-        bound, script, capture_log=True, read_only=True, operation="origin_list_project"
-    )
-    records = _parse_sentinel_records(str(res.get("log") or ""))
+    # Read both page collections separately in bounded pages. A capped capture
+    # used to silently omit the tail of large projects; require the end marker
+    # and exact row count for every page, retry smaller pages if needed.
+    records: list[list[str]] = []
+    totals: dict[str, int] = {}
+    for kind in ("GRAPH", "BOOK"):
+        offset, limit = 0, 12
+        names: set[str] = set()
+        while True:
+            script = build_list_project_script(kind, offset=offset, limit=limit)
+            res = _run_and_check(
+                bound, script, capture_log=True, read_only=True, operation="origin_list_project"
+            )
+            page = _parse_sentinel_records(str(res.get("log") or ""))
+            end = next((r for r in page if len(r) >= 3 and r[:2] == ["LIST_END", kind]), None)
+            total = _safe_int(end[2], -1) if end else -1
+            entries = [
+                r for r in page if r and r[0] == kind and len(r) >= (8 if kind == "GRAPH" else 6)
+            ]
+            expected = min(limit, max(0, total - offset))
+            if end is None or total < 0 or len(entries) != expected:
+                if limit > 1:
+                    limit = max(1, limit // 2)
+                    continue
+                raise OriginMCPError(
+                    ErrorCode.LABTALK_RUNTIME_ERROR,
+                    "Project listing capture incomplete; refusing to return a "
+                    "partial list as complete.",
+                    details={
+                        "kind": kind,
+                        "offset": offset,
+                        "received": len(entries),
+                        "total": total,
+                    },
+                    hint="Try again when project contents and Origin's output capture are stable.",
+                )
+            if (kind in totals and totals[kind] != total) or any(r[1] in names for r in entries):
+                raise OriginMCPError(
+                    ErrorCode.LABTALK_RUNTIME_ERROR,
+                    "Project changed during paged listing; retry.",
+                    details={"kind": kind, "offset": offset},
+                )
+            totals[kind] = total
+            names.update(r[1] for r in entries)
+            records.extend(entries)
+            offset += len(entries)
+            if offset >= total:
+                break
 
     graphs: list[GraphSummary] = []
     workbooks: list[WorkbookSummary] = []
@@ -744,7 +881,13 @@ def origin_list_project(
                 )
             )
 
-    return ProjectListing(graphs=graphs, workbooks=workbooks)
+    return ProjectListing(
+        graphs=graphs,
+        workbooks=workbooks,
+        graph_count=len(graphs),
+        workbook_count=len(workbooks),
+        complete=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -770,6 +913,8 @@ def origin_inspect_graph(
     layers: list[LayerInfo] = []
     datasets: list[PlottedDatasetInfo] = []
     labels: list[GraphLabelInfo] = []
+    plot_refs: list[list[str]] = []
+    warnings: list[str] = []
 
     for rec in records:
         kind = rec[0] if rec else ""
@@ -813,38 +958,49 @@ def origin_inspect_graph(
                     y_label_pt=_safe_float(rec[24]) if len(rec) > 24 else _safe_float(rec[23]),
                 )
             )
-        elif kind == "PLOT" and len(rec) >= 12:
-            x_ds = rec[3]
-            y_ds = rec[4]
-            n_pts = _safe_int(rec[5], 0)
-            mid_row = max(1, (n_pts + 1) // 2)
-            book, y_col = _split_dataset_ref(y_ds)
-            _, x_col = _split_dataset_ref(x_ds)
-            samples = [
-                SampledPoint(position="first", row=1, x=_safe_float(rec[6]), y=_safe_float(rec[7])),
-                SampledPoint(
-                    position="mid", row=mid_row, x=_safe_float(rec[8]), y=_safe_float(rec[9])
-                ),
-                SampledPoint(
-                    position="last",
-                    row=max(1, n_pts),
-                    x=_safe_float(rec[10]),
-                    y=_safe_float(rec[11]),
-                ),
-            ]
-            datasets.append(
-                PlottedDatasetInfo(
-                    layer_index=_safe_int(rec[1], 1),
-                    plot_index=_safe_int(rec[2], 1),
-                    x_dataset=x_ds,
-                    y_dataset=y_ds,
-                    book_short_name=book,
-                    x_col=x_col,
-                    y_col=y_col,
-                    n_points=n_pts,
-                    samples=samples,
+        elif kind == "LAYER3D" and len(rec) >= 21:
+            layers.append(
+                LayerInfo(
+                    layer_index=_safe_int(rec[1]),
+                    left_mm=_safe_float(rec[2]),
+                    top_mm=_safe_float(rec[3]),
+                    width_mm=_safe_float(rec[4]),
+                    height_mm=_safe_float(rec[5]),
+                    fixed=_safe_int(rec[6]),
+                    x_from=_safe_float(rec[7]),
+                    x_to=_safe_float(rec[8]),
+                    y_from=_safe_float(rec[9]),
+                    y_to=_safe_float(rec[10]),
+                    x_inc=_safe_float(rec[11]),
+                    y_inc=_safe_float(rec[12]),
+                    x_minor_ticks=_safe_int(rec[13]),
+                    y_minor_ticks=_safe_int(rec[14]),
+                    x_ticks=_safe_int(rec[15]),
+                    y_ticks=_safe_int(rec[16]),
+                    x_tick_length_pt=None,
+                    x_mtick_length_pt=None,
+                    y_tick_length_pt=None,
+                    y_mtick_length_pt=None,
+                    x_show_labels=None,
+                    y_show_labels=None,
+                    x_label_pt=None,
+                    y_label_pt=None,
+                    is_3d=True,
+                    is_3d_gl=bool(_safe_int(rec[20])),
+                    z_from=_safe_float(rec[17]),
+                    z_to=_safe_float(rec[18]),
+                    z_inc=_safe_float(rec[19]),
                 )
             )
+            warnings.append(
+                f"Layer {rec[1]}: 3D tick lengths and labels are not available "
+                "through the 2D readback."
+            )
+        elif kind == "PLOTREF" and len(rec) >= 5:
+            plot_refs.append(rec)
+        elif kind == "PLOT" and len(rec) >= 12:
+            # Older records remain readable, though indexed ranges are preferred.
+            datasets.append(_parse_xy_plot_record(rec))
         elif kind == "LABEL" and len(rec) >= 8:
             labels.append(
                 GraphLabelInfo(
@@ -866,6 +1022,218 @@ def origin_inspect_graph(
         )
 
     _assert_active_window_matches(str(page_info["short_name"]), graph_name, kind="graph")
+    if not any(r and r[0] == "INSPECT_END" for r in records):
+        raise OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            "Graph inspection output was incomplete (missing end marker).",
+            details={"graph_name": graph_name},
+        )
+
+    # Shape-aware indexed range reads. A failed optional sample read never
+    # erases already verified geometry, plot type or source identity.
+    for ref in plot_refs:
+        li, pi, native = map(_safe_int, ref[1:4])
+        source = ref[4]
+        book, column = _split_dataset_ref(source)
+        is_matrix = (
+            source.startswith("[??]!VM")
+            or bool(re.match(r"^\[[^\]]+\][^!]*!\d+", source))
+            or (native in (105, 220, 226) and not column)
+        )
+        if is_matrix:
+            matrix = PlottedDatasetInfo(
+                layer_index=li,
+                plot_index=pi,
+                x_dataset="",
+                y_dataset="",
+                book_short_name="",
+                x_col="",
+                y_col="",
+                n_points=0,
+                native_plot_type=native,
+                source_range=source,
+                z_range=source,
+                data_kind="matrix",
+                sample_readback_complete=False,
+            )
+            try:
+                ml = [*build_activate_window_lines(graph_name), f"layer -s {li};"]
+                vm_name = source.split("!", 1)[1] if source.startswith("[??]!") else None
+                fs = FIELD_SEP
+                if vm_name is not None:
+                    sanitize_labtalk_identifier(vm_name, field_name="virtual_matrix_name")
+                    ml += [
+                        f"vmatrix __vm = {vm_name};",
+                        "int __nr=__vm.nrows; int __nc=__vm.ncols; int __n=__nr*__nc;",
+                        "int __mid=max(1,int((__n+1)/2));",
+                        f'type "{SENTINEL}{fs}MATRIXVM{fs}$(__nr){fs}$(__nc){fs}'
+                        f'$(__vm[1]){fs}$(__vm[__mid]){fs}$(__vm[__n])";',
+                    ]
+                else:
+                    ml += [
+                        f"range -w __rm = {pi};",
+                        "int __nr=__rm.nrows; int __nc=__rm.ncols;",
+                        "int __mr=max(1,int((__nr+1)/2)); int __mc=max(1,int((__nc+1)/2));",
+                        f'type "{SENTINEL}{fs}MATRIXCELL{fs}$(__nr){fs}$(__nc){fs}'
+                        f'$(__rm[1,1]){fs}$(__rm[__mr,__mc]){fs}$(__rm[__nr,__nc])";',
+                    ]
+                mr = _run_and_check(
+                    bound,
+                    "\n".join(ml) + "\n",
+                    capture_log=True,
+                    read_only=True,
+                    operation="origin_inspect_graph(matrix samples)",
+                )
+                mrec = next(
+                    (
+                        r
+                        for r in _parse_sentinel_records(str(mr.get("log") or ""))
+                        if len(r) >= 6 and r[0] in ("MATRIXVM", "MATRIXCELL")
+                    ),
+                    None,
+                )
+                if mrec is None:
+                    raise OriginMCPError(ErrorCode.LABTALK_RUNTIME_ERROR, "No matrix sample record")
+                nr, nc = _safe_int(mrec[1]), _safe_int(mrec[2])
+                if nr <= 0 or nc <= 0:
+                    raise OriginMCPError(
+                        ErrorCode.LABTALK_RUNTIME_ERROR, "Invalid matrix dimensions"
+                    )
+                matrix.matrix_rows, matrix.matrix_columns, matrix.n_points = nr, nc, nr * nc
+                positions: tuple[Literal["first", "mid", "last"], ...] = (
+                    "first",
+                    "mid",
+                    "last",
+                )
+                if mrec[0] == "MATRIXVM":
+                    matrix.matrix_samples = [
+                        MatrixSample(position=pos, index=idx, value=_optional_float(val))
+                        for pos, idx, val in zip(
+                            positions, (1, (nr * nc + 1) // 2, nr * nc), mrec[3:6], strict=True
+                        )
+                    ]
+                else:
+                    matrix.matrix_samples = [
+                        MatrixSample(position=pos, row=rr, column=cc, value=_optional_float(val))
+                        for pos, (rr, cc), val in zip(
+                            positions,
+                            ((1, 1), ((nr + 1) // 2, (nc + 1) // 2), (nr, nc)),
+                            mrec[3:6],
+                            strict=True,
+                        )
+                    ]
+                matrix.sample_readback_complete = True
+            except (OriginMCPError, ValueError) as exc:
+                warnings.append(
+                    f"Layer {li} plot {pi}: matrix source verified, samples unavailable ({exc})."
+                )
+            datasets.append(matrix)
+            continue
+        y_only = native in (206, 219)  # raw Y-only box/violin/histogram
+        xyz = native in (103, 183, 184, 185, 240, 242, 243, 245)
+        lines = build_activate_window_lines(graph_name)
+        lines += [f"layer -s {li};", f"range __dp = {pi};", "int __pt; get __dp -pt __pt;"]
+        if y_only:
+            lines += [
+                f"range -w __ry = {pi};",
+                "int __npts = __ry.GetSize();",
+                "int __mid = max(1,int((__npts+1)/2));",
+                f'type "{SENTINEL}{FIELD_SEP}PLOTY{FIELD_SEP}{li}{FIELD_SEP}{pi}{FIELD_SEP}'
+                f"%(__ry){FIELD_SEP}$(__npts){FIELD_SEP}$(__ry[1]){FIELD_SEP}"
+                f'$(__ry[__mid]){FIELD_SEP}$(__ry[__npts]){FIELD_SEP}$(__pt)";',
+            ]
+        else:
+            lines += [
+                f"range -wx __rx = {pi};",
+                f"range -wy __ry = {pi};",
+                "int __npts = __ry.GetSize();",
+                "int __mid = max(1,int((__npts+1)/2));",
+            ]
+            if xyz:
+                lines.append(f"range -wz __rz = {pi};")
+            fs = FIELD_SEP
+            prefix = (
+                f"{SENTINEL}{fs}PLOT{fs}{li}{fs}{pi}{fs}%(__rx){fs}%(__ry){fs}$(__npts){fs}"
+                f"$(__rx[1]){fs}$(__ry[1]){fs}$(__rx[__mid]){fs}$(__ry[__mid]){fs}"
+                f"$(__rx[__npts]){fs}$(__ry[__npts]){fs}$(__pt)"
+            )
+            if xyz:
+                prefix += f"{fs}%(__rz){fs}$(__rz[1]){fs}$(__rz[__mid]){fs}$(__rz[__npts])"
+            lines.append(f'type "{prefix}";')
+        try:
+            sampled = _run_and_check(
+                bound,
+                "\n".join(lines) + "\n",
+                capture_log=True,
+                read_only=True,
+                operation="origin_inspect_graph(plot samples)",
+            )
+            readback = _parse_sentinel_records(str(sampled.get("log") or ""))
+            r = next((r for r in readback if r and r[0] in ("PLOT", "PLOTY")), None)
+            if r is None:
+                raise OriginMCPError(
+                    ErrorCode.LABTALK_RUNTIME_ERROR, "No indexed plot sample readback"
+                )
+            if r[0] == "PLOTY" and len(r) >= 9:
+                y_raw, count = r[3], _safe_int(r[4])
+                ybook, ycol = _split_dataset_ref(y_raw)
+                dataset = PlottedDatasetInfo(
+                    layer_index=li,
+                    plot_index=pi,
+                    x_dataset="",
+                    y_dataset=_canonical_dataset_ref(y_raw),
+                    book_short_name=ybook,
+                    x_col="",
+                    y_col=ycol,
+                    n_points=count,
+                    native_plot_type=_safe_int(r[8]),
+                    y_range=y_raw,
+                    source_range=source,
+                    data_kind="y",
+                    samples=[
+                        SampledPoint(position="first", row=1, x=None, y=_optional_float(r[5])),
+                        SampledPoint(
+                            position="mid",
+                            row=max(1, (count + 1) // 2),
+                            x=None,
+                            y=_optional_float(r[6]),
+                        ),
+                        SampledPoint(
+                            position="last", row=max(1, count), x=None, y=_optional_float(r[7])
+                        ),
+                    ]
+                    if count
+                    else [],
+                )
+            else:
+                dataset = _parse_xy_plot_record(r)
+                dataset.source_range = source
+                if xyz and len(r) >= 17:
+                    dataset.data_kind = "xyz"
+                    dataset.z_range = r[13]
+                    for point, val in zip(dataset.samples, r[14:17], strict=False):
+                        point.z = _optional_float(val)
+            datasets.append(dataset)
+        except (OriginMCPError, IndexError, ValueError) as exc:
+            datasets.append(
+                PlottedDatasetInfo(
+                    layer_index=li,
+                    plot_index=pi,
+                    x_dataset="",
+                    y_dataset="",
+                    book_short_name=book,
+                    x_col="",
+                    y_col=column,
+                    n_points=0,
+                    native_plot_type=native,
+                    source_range=source,
+                    data_kind="unknown",
+                    sample_readback_complete=False,
+                )
+            )
+            warnings.append(
+                f"Layer {li} plot {pi}: source/type verified, samples unavailable ({exc})."
+            )
 
     return GraphInspection(
         short_name=page_info["short_name"],
@@ -878,6 +1246,8 @@ def origin_inspect_graph(
         layers=layers,
         datasets=datasets,
         labels=labels,
+        complete=not warnings,
+        warnings=warnings,
     )
 
 
@@ -927,6 +1297,7 @@ def origin_import_table(
                     long_name=rec[2],
                     units=rec[3],
                     comments=rec[4],
+                    designation=_CODE_DESIGNATION.get(_safe_int(rec[5])) if len(rec) > 5 else None,
                 )
             )
         elif kind == "SAMPLE" and len(rec) >= 5:
@@ -1057,7 +1428,8 @@ def origin_edit_worksheet(
             "    string __cl$ = wks.col.lname$;",
             "    string __cu$ = wks.col.unit$;",
             "    string __cc$ = wks.col.comment$;",
-            f'    type "{SENTINEL}{fs}COL{fs}$(__ci){fs}%(__cl$){fs}%(__cu$){fs}%(__cc$)";',
+            f'    type "{SENTINEL}{fs}COL{fs}$(__ci){fs}%(__cl$){fs}%(__cu$){fs}'
+            f'%(__cc$){fs}$(wks.col.type)";',
             "}",
         ]
     )
@@ -1082,6 +1454,7 @@ def origin_edit_worksheet(
                     long_name=rec[2],
                     units=rec[3],
                     comments=rec[4],
+                    designation=_CODE_DESIGNATION.get(_safe_int(rec[5])) if len(rec) > 5 else None,
                 )
             )
 
@@ -1144,6 +1517,56 @@ def origin_compose_figure(
             sanitize_labtalk_identifier(plot.book_short_name, field_name="book_short_name")
 
     safe_template = sanitize_template_name(template)
+    template_key = safe_template.lower().removesuffix(".otp")
+    if template_key in {
+        "hist",
+        "box",
+        "violin",
+        "pie",
+        "heatmap",
+        "image",
+        "contour",
+        "ternary",
+        "polar",
+        "polarthetarbar",
+        "polarxrytheta",
+        "radar",
+        "candlestick",
+        "hclose",
+        "fillarea",
+        "wirefrm",
+        "cmap",
+        "gl3d",
+        "glcmap",
+        "glmesh",
+        "glwirefrm",
+        "glwireface",
+        "glxconst",
+        "glyconst",
+        "glwater3d",
+        "gl3dbars",
+        "gl3dscattermat",
+        "gl3dvector",
+        "gl3derror",
+        "gltraject",
+    }:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            f"Template '{safe_template}' requires specialized plot data, "
+            "not the structured XY composer.",
+            hint=(
+                "Use origin_run_labtalk with the appropriate native plotting function; "
+                "no graph was created."
+            ),
+        )
+    template_kind = _TEMPLATE_PLOT_KINDS.get(template_key, "line")
+    # A non-default explicit kind selects its matching template when all requests
+    # agree. Mixed XY plots retain the supplied template and use indexed additions.
+    requested_kinds = {p.plot_kind or template_kind for layer in layers for p in layer.plots}
+    if safe_template.lower() == "origin" and len(requested_kinds) == 1:
+        only_kind = next(iter(requested_kinds))
+        if only_kind != "line":
+            safe_template = _KIND_TEMPLATES[only_kind]
     bound = client.for_target(target)
     ordered = sorted(layers, key=lambda spec: spec.layer_index)
     max_layer = max(spec.layer_index for spec in ordered)
@@ -1154,6 +1577,7 @@ def origin_compose_figure(
         lines.extend(build_ensure_folder_lines(folder))
     lines.append(f"win -t p {safe_template};")
     lines.append("string __gn$ = page.name$;")
+    lines.append(f'type "{SENTINEL}{fs}CREATED{fs}%(__gn$)";')
     if long_name:
         lines.append(f'page.longname$ = "{escape_labtalk_string(long_name)}";')
 
@@ -1173,14 +1597,14 @@ def origin_compose_figure(
         for plot in spec.plots:
             _, y_letter = _resolve_col_letter(plot.y_col)
             _, x_letter = _resolve_col_letter(plot.x_col)
-            if x_letter == "A":
-                dataset_ref = f"{plot.book_short_name}_{y_letter}"
-                lines.append(f"layer -i200 {dataset_ref};")
-            else:
-                lines.append(
-                    f"plotxy iy:=[{plot.book_short_name}]1!({x_letter},{y_letter}) "
-                    f"plot:=200 ogl:=[%(__gn$)]{spec.layer_index}! legend:=0;"
-                )
+            requested_kind = plot.plot_kind or template_kind
+            native_type = _PLOT_TYPE_IDS[requested_kind]
+            # Always bind X explicitly, even A: Origin's implicit associated-X
+            # selection is not guaranteed to be the caller's requested column.
+            lines.append(
+                f"plotxy iy:=[{plot.book_short_name}]1!({x_letter},{y_letter}) "
+                f"plot:={native_type} ogl:=[%(__gn$)]{spec.layer_index}! legend:=0;"
+            )
 
     if fit_page:
         lines.append("pfit2l margin:=tight;")
@@ -1195,24 +1619,35 @@ def origin_compose_figure(
     for spec in ordered:
         lines.append(f"layer -s {spec.layer_index};")
         for p_idx in range(1, len(spec.plots) + 1):
-            lines.append(f"layer.plot = {p_idx};")
-            lines.append('string __yn$ = "%C";')
-            lines.append("%A = xof(%C);")
-            lines.append('string __xn$ = "%A";')
-            lines.append("range __ry = %C;")
+            # Indexed Graph data ranges distinguish two plots sharing a Y dataset.
+            lines.append(f"range __dp = {p_idx};")
+            lines.append(f"range -wx __rx = {p_idx};")
+            lines.append(f"range -wy __ry = {p_idx};")
+            lines.append("int __pt; get __dp -pt __pt;")
             lines.append("int __npts = __ry.GetSize();")
-            lines.append("int __mid = int((__npts + 1) / 2);")
-            lines.append("if (__mid < 1) __mid = 1;")
+            lines.append("int __mid = max(1, int((__npts + 1) / 2));")
             lines.append(
-                f'type "{SENTINEL}{fs}BIND{fs}{spec.layer_index}{fs}{p_idx}{fs}%(__xn$){fs}'
-                f"%(__yn$){fs}$(__npts){fs}$(xof(%C)[1]){fs}$(%C[1]){fs}"
-                f'$(xof(%C)[__mid]){fs}$(%C[__mid]){fs}$(xof(%C)[__npts]){fs}$(%C[__npts])";'
+                f'type "{SENTINEL}{fs}BIND{fs}{spec.layer_index}{fs}{p_idx}{fs}%(__rx){fs}'
+                f"%(__ry){fs}$(__npts){fs}$(__rx[1]){fs}$(__ry[1]){fs}"
+                f'$(__rx[__mid]){fs}$(__ry[__mid]){fs}$(__rx[__npts]){fs}$(__ry[__npts]){fs}$(__pt)";'
             )
 
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)
 
-    res = _run_and_check(bound, script, capture_log=True, operation="origin_compose_figure")
+    try:
+        res = _run_and_check(bound, script, capture_log=True, operation="origin_compose_figure")
+    except OriginMCPError as exc:
+        partial = _parse_sentinel_records(str(exc.details.get("log") or ""))
+        created = next((r for r in partial if len(r) > 1 and r[0] in ("CREATED", "COMPOSED")), None)
+        if created is not None:
+            exc.details["graph_name"] = created[1]
+            exc.details["completed_bindings"] = sum(bool(r) and r[0] == "BIND" for r in partial)
+        exc.hint = (
+            "The new graph may exist with partial changes; inspect the returned "
+            "graph_name or active_window before retrying."
+        )
+        raise
     records = _parse_sentinel_records(str(res.get("log") or ""))
 
     composed_rec: list[str] | None = None
@@ -1223,38 +1658,8 @@ def origin_compose_figure(
         if kind == "COMPOSED" and len(rec) >= 8:
             composed_rec = rec
         elif kind == "BIND" and len(rec) >= 12:
-            li = _safe_int(rec[1], 1)
-            pi = _safe_int(rec[2], 1)
-            x_ds = rec[3]
-            y_ds = rec[4]
-            n_pts = _safe_int(rec[5], 0)
-            mid_row = max(1, (n_pts + 1) // 2)
-            book, y_col = _split_dataset_ref(y_ds)
-            _, x_col = _split_dataset_ref(x_ds)
-            bindings_by_key[(li, pi)] = PlottedDatasetInfo(
-                layer_index=li,
-                plot_index=pi,
-                x_dataset=x_ds,
-                y_dataset=y_ds,
-                book_short_name=book,
-                x_col=x_col,
-                y_col=y_col,
-                n_points=n_pts,
-                samples=[
-                    SampledPoint(
-                        position="first", row=1, x=_safe_float(rec[6]), y=_safe_float(rec[7])
-                    ),
-                    SampledPoint(
-                        position="mid", row=mid_row, x=_safe_float(rec[8]), y=_safe_float(rec[9])
-                    ),
-                    SampledPoint(
-                        position="last",
-                        row=max(1, n_pts),
-                        x=_safe_float(rec[10]),
-                        y=_safe_float(rec[11]),
-                    ),
-                ],
-            )
+            binding = _parse_xy_plot_record(rec)
+            bindings_by_key[(binding.layer_index, binding.plot_index)] = binding
 
     if composed_rec is None:
         raise OriginMCPError(
@@ -1282,6 +1687,20 @@ def origin_compose_figure(
                 continue
 
             expected_y_ref = f"{plot.book_short_name}_{expected_y_col}"
+            expected_x_ref = f"{plot.book_short_name}_{expected_x_col}"
+            requested_kind = plot.plot_kind or template_kind
+            actual.requested_plot_kind = requested_kind
+            if actual.native_plot_type != _PLOT_TYPE_IDS[requested_kind]:
+                mismatches.append(
+                    {
+                        "layer": spec.layer_index,
+                        "plot": p_idx,
+                        "reason": "plot_type_mismatch",
+                        "requested_kind": requested_kind,
+                        "expected": _PLOT_TYPE_IDS[requested_kind],
+                        "actual": actual.native_plot_type,
+                    }
+                )
             if actual.y_dataset.lower() != expected_y_ref.lower():
                 mismatches.append(
                     {
@@ -1292,7 +1711,7 @@ def origin_compose_figure(
                         "actual": actual.y_dataset,
                     }
                 )
-            elif actual.x_col and actual.x_col.lower() != expected_x_col.lower():
+            elif actual.x_dataset.lower() != expected_x_ref.lower():
                 mismatches.append(
                     {
                         "layer": spec.layer_index,
@@ -1320,7 +1739,9 @@ def origin_compose_figure(
                     ("x_last", plot.expected_x_last, sample_map["last"].x),
                 ]
                 for field_label, expected_val, actual_val in checks:
-                    if expected_val is not None and abs(actual_val - expected_val) > plot.tolerance:
+                    if expected_val is not None and (
+                        actual_val is None or abs(actual_val - expected_val) > plot.tolerance
+                    ):
                         mismatches.append(
                             {
                                 "layer": spec.layer_index,

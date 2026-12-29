@@ -13,6 +13,7 @@ AxisSide = Literal["bottom", "top"]
 MergeDirection = Literal["horz", "vert"]
 PfitMargin = Literal["tight", "border"]
 ExportFormat = Literal["png", "pdf"]
+PlotKind = Literal["line", "scatter", "line_symbol", "column", "bar", "area"]
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +116,9 @@ class ProjectListing(BaseModel):
 
     graphs: list[GraphSummary] = Field(default_factory=list)
     workbooks: list[WorkbookSummary] = Field(default_factory=list)
+    graph_count: int = 0
+    workbook_count: int = 0
+    complete: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -127,8 +131,19 @@ class SampledPoint(BaseModel):
 
     position: Literal["first", "mid", "last"]
     row: int
-    x: float
-    y: float
+    x: float | None
+    y: float | None
+    z: float | None = None
+
+
+class MatrixSample(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    position: Literal["first", "mid", "last"]
+    value: float | None
+    index: int | None = None
+    row: int | None = None
+    column: int | None = None
 
 
 class PlottedDatasetInfo(BaseModel):
@@ -143,6 +158,17 @@ class PlottedDatasetInfo(BaseModel):
     y_col: str
     n_points: int
     samples: list[SampledPoint] = Field(default_factory=list)
+    native_plot_type: int | None = None
+    requested_plot_kind: PlotKind | None = None
+    x_range: str | None = None
+    y_range: str | None = None
+    z_range: str | None = None
+    source_range: str | None = None
+    data_kind: Literal["xy", "y", "xyz", "matrix", "unknown"] = "xy"
+    sample_readback_complete: bool = True
+    matrix_rows: int | None = None
+    matrix_columns: int | None = None
+    matrix_samples: list[MatrixSample] = Field(default_factory=list)
 
 
 class GraphLabelInfo(BaseModel):
@@ -176,14 +202,19 @@ class LayerInfo(BaseModel):
     y_minor_ticks: int
     x_ticks: int
     y_ticks: int
-    x_tick_length_pt: float
-    x_mtick_length_pt: float
-    y_tick_length_pt: float
-    y_mtick_length_pt: float
-    x_show_labels: int
-    y_show_labels: int
-    x_label_pt: float
-    y_label_pt: float
+    x_tick_length_pt: float | None
+    x_mtick_length_pt: float | None
+    y_tick_length_pt: float | None
+    y_mtick_length_pt: float | None
+    x_show_labels: int | None
+    y_show_labels: int | None
+    x_label_pt: float | None
+    y_label_pt: float | None
+    is_3d: bool = False
+    is_3d_gl: bool = False
+    z_from: float | None = None
+    z_to: float | None = None
+    z_inc: float | None = None
 
 
 class GraphInspection(BaseModel):
@@ -199,6 +230,8 @@ class GraphInspection(BaseModel):
     layers: list[LayerInfo] = Field(default_factory=list)
     datasets: list[PlottedDatasetInfo] = Field(default_factory=list)
     labels: list[GraphLabelInfo] = Field(default_factory=list)
+    complete: bool = True
+    warnings: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -214,6 +247,7 @@ class ColumnSummary(BaseModel):
     long_name: str = ""
     units: str = ""
     comments: str = ""
+    designation: ColumnDesignation | None = None
 
 
 class ImportTableResult(BaseModel):
@@ -298,6 +332,11 @@ class PlotBindingSpec(BaseModel):
     book_short_name: str = Field(min_length=1)
     y_col: str = Field(min_length=1, description="Column letter (e.g. 'B') or 1-based index")
     x_col: str = Field(default="A", min_length=1)
+    plot_kind: PlotKind | None = Field(
+        default=None,
+        description="Native XY plot kind. Omit to infer a known template or use line. "
+        "Specialized error, XYZ, matrix, and polar plots require dedicated LabTalk.",
+    )
     expected_x_first: float | None = None
     expected_x_mid: float | None = None
     expected_y_mid: float | None = None

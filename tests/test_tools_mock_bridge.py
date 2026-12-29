@@ -249,40 +249,29 @@ class StrictMockOriginRuntime:
                 self.active_window = target
             # If target does not exist in Origin, active_window stays unchanged.
 
-        # 1. Project listing
-        if f"{SENTINEL}{_FS}GRAPH" in script:
-            for gname, g in self.graphs.items():
-                wu = mm_to_page_units(g["width_mm"], 3)
-                hu = mm_to_page_units(g["height_mm"], 3)
+        # 1. Bounded project listing (simulate Origin's finite log capture).
+        if f"{SENTINEL}{_FS}LIST_END" in script:
+            kind = "GRAPH" if f"{SENTINEL}{_FS}GRAPH" in script else "BOOK"
+            offset_m = re.search(r"int __omcp_offset = (\d+)", script)
+            limit_m = re.search(r"int __omcp_limit = (\d+)", script)
+            offset = int(offset_m.group(1)) if offset_m else 0
+            limit = int(limit_m.group(1)) if limit_m else 12
+            collection = self.graphs if kind == "GRAPH" else self.workbooks
+            for name, item in list(collection.items())[offset : offset + limit]:
+                if kind == "GRAPH":
+                    info = [
+                        f"{mm_to_page_units(item['width_mm'], 3):.2f}",
+                        f"{mm_to_page_units(item['height_mm'], 3):.2f}",
+                        "3",
+                        str(len(item["layers"])),
+                    ]
+                else:
+                    info = [str(item["rows"]), str(len(item["cols"]))]
                 logs.append(
-                    _FS.join(
-                        [
-                            SENTINEL,
-                            "GRAPH",
-                            gname,
-                            g["long_name"],
-                            g["folder"],
-                            f"{wu:.2f}",
-                            f"{hu:.2f}",
-                            "3",
-                            str(len(g["layers"])),
-                        ]
-                    )
+                    _FS.join([SENTINEL, kind, name, item["long_name"], item["folder"], *info])
                 )
-            for bname, b in self.workbooks.items():
-                logs.append(
-                    _FS.join(
-                        [
-                            SENTINEL,
-                            "BOOK",
-                            bname,
-                            b["long_name"],
-                            b["folder"],
-                            str(b["rows"]),
-                            str(len(b["cols"])),
-                        ]
-                    )
-                )
+            if not getattr(self, "truncate_large_listing", False) or limit <= 4:
+                logs.append(_FS.join([SENTINEL, "LIST_END", kind, str(len(collection))]))
 
         # 2. Import table (impASC)
         imp_match = re.search(r'impASC\s+fname:="([^"]+)"', script)
@@ -344,7 +333,17 @@ class StrictMockOriginRuntime:
             )
             for ci, c in enumerate(cols_data, start=1):
                 logs.append(
-                    _FS.join([SENTINEL, "COL", str(ci), c["long_name"], c["units"], c["comments"]])
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "COL",
+                            str(ci),
+                            c["long_name"],
+                            c["units"],
+                            c["comments"],
+                            str(c["type"]),
+                        ]
+                    )
                 )
             if nrows >= 1 and ncols >= 2:
                 logs.append(
@@ -436,7 +435,17 @@ class StrictMockOriginRuntime:
             )
             for ci, c in enumerate(book["cols"], start=1):
                 logs.append(
-                    _FS.join([SENTINEL, "COL", str(ci), c["long_name"], c["units"], c["comments"]])
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "COL",
+                            str(ci),
+                            c["long_name"],
+                            c["units"],
+                            c["comments"],
+                            str(c["type"]),
+                        ]
+                    )
                 )
 
         # 4. Compose figure
@@ -479,6 +488,7 @@ class StrictMockOriginRuntime:
                             "x_pt": 7.5,
                             "y_pt": 7.5,
                             "plots": [],
+                            "plot_types": [],
                             "labels": {},
                         },
                     )
@@ -498,13 +508,14 @@ class StrictMockOriginRuntime:
                     book_part = actual_ds.rsplit("_", 1)[0]
                     layers[curr_layer]["plots"].append((f"{book_part}_A", actual_ds))
                 pxy = re.search(
-                    r"plotxy\s+iy:=\[([A-Za-z0-9_]+)\]1!\(([A-Z]+),([A-Z]+)\)\s+plot:=200",
+                    r"plotxy\s+iy:=\[([A-Za-z0-9_]+)\]1!\(([A-Z]+),([A-Z]+)\)\s+plot:=(\d+)",
                     line,
                 )
                 if pxy:
                     bk, xc, yc = pxy.group(1), pxy.group(2), pxy.group(3)
                     actual_y = self.inject_stale_dataset or f"{bk}_{yc}"
                     layers[curr_layer]["plots"].append((f"{bk}_{xc}", actual_y))
+                    layers[curr_layer]["plot_types"].append(int(pxy.group(4)))
 
             self.graphs[gname] = {
                 "long_name": long_name,
@@ -532,6 +543,9 @@ class StrictMockOriginRuntime:
             )
             for li, ldata in sorted(layers.items()):
                 for pi, (x_ds, y_ds) in enumerate(ldata["plots"], start=1):
+                    native_type = (
+                        getattr(self, "inject_plot_type", None) or ldata["plot_types"][pi - 1]
+                    )
                     book_ref, y_col = y_ds.rsplit("_", 1)
                     _, x_col = x_ds.rsplit("_", 1)
                     book_obj = self.workbooks.get(book_ref)
@@ -549,8 +563,8 @@ class StrictMockOriginRuntime:
                                     "BIND",
                                     str(li),
                                     str(pi),
-                                    x_ds,
-                                    y_ds,
+                                    f'[{x_ds.rsplit(chr(95), 1)[0]}]Sheet1!{x_col}"X data"',
+                                    f'[{book_ref}]Sheet1!{y_col}"Y data"',
                                     str(npts),
                                     str(xs[0]),
                                     str(ys[0]),
@@ -558,6 +572,7 @@ class StrictMockOriginRuntime:
                                     str(ys[mid]),
                                     str(xs[-1]),
                                     str(ys[-1]),
+                                    str(native_type),
                                 ]
                             )
                         )
@@ -578,6 +593,7 @@ class StrictMockOriginRuntime:
                                     "99.0",
                                     "2.0",
                                     "0.0",
+                                    str(native_type),
                                 ]
                             )
                         )
@@ -635,25 +651,10 @@ class StrictMockOriginRuntime:
                         ]
                     )
                 )
-                for pi, (x_ds, y_ds) in enumerate(ldata["plots"], start=1):
+                for pi, (_x_ds, y_ds) in enumerate(ldata["plots"], start=1):
+                    native_type = ldata.get("plot_types", [200] * len(ldata["plots"]))[pi - 1]
                     logs.append(
-                        _FS.join(
-                            [
-                                SENTINEL,
-                                "PLOT",
-                                str(li),
-                                str(pi),
-                                x_ds,
-                                y_ds,
-                                "5",
-                                "-5.0",
-                                "0.1",
-                                "0.0",
-                                "3.2",
-                                "5.0",
-                                "0.2",
-                            ]
-                        )
+                        _FS.join([SENTINEL, "PLOTREF", str(li), str(pi), str(native_type), y_ds])
                     )
                 allow_legend = "%B.type == 0" in script or "%B.type == 3" in script
                 for lname, lobj in ldata["labels"].items():
@@ -675,6 +676,43 @@ class StrictMockOriginRuntime:
                             ]
                         )
                     )
+
+            logs.append(_FS.join([SENTINEL, "INSPECT_END"]))
+
+        if f"{SENTINEL}{_FS}PLOT{_FS}" in script and f"{SENTINEL}{_FS}PAGE" not in script:
+            li_match = re.search(r"layer -s (\d+);", script)
+            pi_match = re.search(r"range __dp = (\d+);", script)
+            assert li_match and pi_match
+            li, pi = int(li_match.group(1)), int(pi_match.group(1))
+            layer = self.graphs[self.active_window]["layers"][li]
+            x_ds, y_ds = layer["plots"][pi - 1]
+            book_ref, y_col = y_ds.rsplit("_", 1)
+            _, x_col = x_ds.rsplit("_", 1)
+            book = self.workbooks[book_ref]
+            xs = book["cols"][ord(x_col) - ord("A")]["values"]
+            ys = book["cols"][ord(y_col) - ord("A")]["values"]
+            mid = (len(xs) - 1) // 2
+            typ = layer.get("plot_types", [200] * len(layer["plots"]))[pi - 1]
+            logs.append(
+                _FS.join(
+                    [
+                        SENTINEL,
+                        "PLOT",
+                        str(li),
+                        str(pi),
+                        x_ds,
+                        y_ds,
+                        str(len(xs)),
+                        str(xs[0]),
+                        str(ys[0]),
+                        str(xs[mid]),
+                        str(ys[mid]),
+                        str(xs[-1]),
+                        str(ys[-1]),
+                        str(typ),
+                    ]
+                )
+            )
 
         # 6. Style layers completion sentinel
         if f"{SENTINEL}{_FS}STYLED" in script:
@@ -1045,6 +1083,8 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     assert edited.cols == 4
     assert edited.rows == 1
     assert edited.rows_deleted == 2
+    assert edited.columns[2].designation == "Disregard"
+    assert edited.columns[3].designation == "Label"
     # H1: Disregard == 2, Label == 5
     assert runtime.workbooks["NiDOS1"]["cols"][2]["type"] == 2
     assert runtime.workbooks["NiDOS1"]["cols"][3]["type"] == 5
@@ -1330,5 +1370,109 @@ def test_labtalk_mcp_dispatch_is_error_and_syntax_guard(
             f_body = json.loads(failed.content[0].text)
             assert f_body["error"]["code"] == "LABTALK_RUNTIME_ERROR"
             assert f_body["error"]["details"]["failed_line"] == 2
+
+    asyncio.run(dispatch())
+
+
+def test_native_plot_kind_and_same_y_different_x(mock_bridge_env: Any) -> None:
+    client, runtime, *_ = mock_bridge_env
+    result = impl.origin_compose_figure(
+        client,
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=10,
+                top_mm=10,
+                width_mm=30,
+                height_mm=30,
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name="FeDOS1",
+                        x_col="A",
+                        y_col="B",
+                        plot_kind="line",
+                        expected_x_first=-5,
+                    ),
+                    PlotBindingSpec(
+                        book_short_name="FeDOS1",
+                        x_col="D",
+                        y_col="B",
+                        plot_kind="scatter",
+                        expected_x_first=-10,
+                    ),
+                ],
+            )
+        ],
+    )
+    assert [(x.x_col, x.y_col, x.native_plot_type) for x in result.verified_bindings] == [
+        ("A", "B", 200),
+        ("D", "B", 201),
+    ]
+    assert "range -wx __rx = 2" in runtime.executed_scripts[-1]
+    assert "range -wy __ry = 2" in runtime.executed_scripts[-1]
+    inspected = impl.origin_inspect_graph(client, graph_name=result.short_name)
+    assert [(x.x_col, x.y_col, x.native_plot_type) for x in inspected.datasets] == [
+        ("A", "B", 200),
+        ("D", "B", 201),
+    ]
+    inferred = impl.origin_compose_figure(
+        client,
+        template="scatter",
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=10,
+                top_mm=10,
+                width_mm=30,
+                height_mm=30,
+                plots=[PlotBindingSpec(book_short_name="FeDOS1", y_col="B")],
+            )
+        ],
+    )
+    assert inferred.verified_bindings[0].native_plot_type == 201
+    runtime.inject_plot_type = 200
+    with pytest.raises(OriginMCPError) as exc:
+        impl.origin_compose_figure(
+            client,
+            template="scatter",
+            layers=[
+                LayerComposeSpec(
+                    layer_index=1,
+                    left_mm=10,
+                    top_mm=10,
+                    width_mm=30,
+                    height_mm=30,
+                    plots=[PlotBindingSpec(book_short_name="FeDOS1", y_col="B")],
+                )
+            ],
+        )
+    assert exc.value.code == ErrorCode.DATA_BINDING_MISMATCH
+    assert exc.value.details["mismatches"][0]["reason"] == "plot_type_mismatch"
+
+
+def test_paged_project_listing_recovers_truncated_capture(mock_bridge_env: Any) -> None:
+    import copy
+
+    client, runtime, *_ = mock_bridge_env
+    for i in range(35):
+        runtime.workbooks[f"ExtraBook{i}"] = copy.deepcopy(runtime.workbooks["FeDOS1"])
+        runtime.graphs[f"ExtraGraph{i}"] = copy.deepcopy(runtime.graphs["Graph1"])
+    runtime.truncate_large_listing = True
+    result = impl.origin_list_project(client)
+    assert result.complete and result.graph_count == len(runtime.graphs) == 36
+    assert result.workbook_count == len(runtime.workbooks) == 36
+    assert {x.short_name for x in result.workbooks} == set(runtime.workbooks)
+
+
+def test_all_tool_errors_use_mcp_is_error(mock_bridge_env: Any) -> None:
+    client, *_ = mock_bridge_env
+    mcp = create_server(client=client)
+
+    async def dispatch() -> None:
+        async with create_connected_server_and_client_session(mcp._mcp_server) as session:
+            result = await session.call_tool("origin_compose_figure", {"layers": []})
+            assert result.isError is True
+            assert result.structuredContent is not None
+            assert result.structuredContent["error"]["code"] == "INVALID_REQUEST"
 
     asyncio.run(dispatch())

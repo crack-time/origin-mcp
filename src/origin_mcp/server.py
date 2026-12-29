@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -162,7 +163,7 @@ def create_server(
         fit_page: bool = False,
         target: str | None = None,
     ) -> dict[str, Any]:
-        """Build a multi-layer physical-size (mm) figure and verify datasets via readback."""
+        """Compose native XY plots; verify indexed X/Y bindings and plot types."""
         return _execute_tool(
             lambda: impl.origin_compose_figure(
                 bridge_client,
@@ -321,14 +322,11 @@ def create_server(
     async def call_tool(request: CallToolRequest) -> ServerResult:
         response = await dispatch(request)
         result = response.root
-        if (
-            request.params.name == "origin_run_labtalk"
-            and isinstance(result, CallToolResult)
-            and not result.isError
-        ):
+        if isinstance(result, CallToolResult) and not result.isError:
             envelope = getattr(result, "structuredContent", None)
             if envelope is None and result.content and isinstance(result.content[0], TextContent):
-                envelope = json.loads(result.content[0].text)
+                with contextlib.suppress(json.JSONDecodeError):
+                    envelope = json.loads(result.content[0].text)
             if isinstance(envelope, dict) and envelope.get("ok") is False:
                 result.isError = True
         return response

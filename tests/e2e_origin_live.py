@@ -7,6 +7,7 @@ Skipped by default in offline runs. Execute during Phase 3 live verification wit
 from __future__ import annotations
 
 import math
+import uuid
 from pathlib import Path
 
 import pytest
@@ -211,3 +212,135 @@ def test_live_origin_full_publication_workflow(tmp_path: Path) -> None:
     assert preview_file.is_file()
     assert preview.pixel_width > 0
     assert preview.width_mm > 0
+
+
+def test_live_origin_indexed_native_types_and_paging(tmp_path: Path) -> None:
+    """Real regression for same Y/different X, native plot kind and paged inventory."""
+    client = OriginBridgeClient()
+    status = impl.origin_status(client)
+    assert status.connected and status.instance_count == 1 and status.ui_healthy
+    target = status.instance_id
+    folder = f"/OriginMCP_E2E_Indexed_{uuid.uuid4().hex[:8]}"
+    requested_name = f"Idx{uuid.uuid4().hex[:6]}"
+    source = tmp_path / "different_from_requested_name.csv"
+    source.write_text("X1,Y,X2\n1,2,101\n2,5,102\n3,3,103\n", encoding="utf-8")
+    book = impl.origin_import_table(
+        client, source_path=str(source), folder=folder, book_name=requested_name, target=target
+    )
+    assert book.short_name == requested_name
+    assert book.long_name == requested_name
+    duplicate = impl.origin_import_table(
+        client, source_path=str(source), folder=folder, book_name=requested_name, target=target
+    )
+    assert duplicate.short_name != book.short_name  # no accidental re-use or overwrite
+    edited = impl.origin_edit_worksheet(
+        client,
+        book_name=book.short_name,
+        target=target,
+        column_metadata=[ColumnMetadataSpec(column="C", designation="X")],
+    )
+    assert edited.columns[2].designation == "X"
+    result = impl.origin_compose_figure(
+        client,
+        folder=folder,
+        long_name="Indexed mixed plot regression",
+        target=target,
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=10,
+                top_mm=10,
+                width_mm=80,
+                height_mm=45,
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name=book.short_name,
+                        x_col="A",
+                        y_col="B",
+                        plot_kind="line",
+                        expected_x_first=1,
+                        expected_x_last=3,
+                    ),
+                    PlotBindingSpec(
+                        book_short_name=book.short_name,
+                        x_col="C",
+                        y_col="B",
+                        plot_kind="scatter",
+                        expected_x_first=101,
+                        expected_x_last=103,
+                    ),
+                ],
+            )
+        ],
+    )
+    assert [(d.x_col, d.native_plot_type) for d in result.verified_bindings] == [
+        ("A", 200),
+        ("C", 201),
+    ]
+    inspection = impl.origin_inspect_graph(client, graph_name=result.short_name, target=target)
+    assert inspection.complete and [(d.x_col, d.native_plot_type) for d in inspection.datasets] == [
+        ("A", 200),
+        ("C", 201),
+    ]
+    assert [point.x for point in inspection.datasets[1].samples] == [101, 102, 103]
+    listing = impl.origin_list_project(client, target=target)
+    assert (
+        listing.complete
+        and listing.graph_count == len(listing.graphs)
+        and listing.workbook_count == len(listing.workbooks)
+    )
+    assert any(g.short_name == result.short_name for g in listing.graphs)
+    assert any(w.short_name == book.short_name for w in listing.workbooks)
+    preview = impl.origin_render_preview(
+        client,
+        graph_name=result.short_name,
+        target=target,
+        output_path=str(tmp_path / "indexed_type_regression.png"),
+        max_width_px=1000,
+    )
+    assert Path(preview.image_path).is_file() and preview.pixel_width > 0
+
+
+def test_live_origin_virtual_and_real_matrix_inspection(tmp_path: Path) -> None:
+    """Native 3D wireframe and real matrix readbacks must not abort on 2D axis properties."""
+    client = OriginBridgeClient()
+    status = impl.origin_status(client)
+    assert status.connected and status.instance_count == 1 and status.ui_healthy
+    target = status.instance_id
+    suffix = uuid.uuid4().hex[:6]
+    folder = f"/OriginMCP_E2E_Matrix_{suffix}"
+    source = tmp_path / "matrix_values.csv"
+    source.write_text("A,B,C\n1,2,3\n4,5,6\n7,8,9\n", encoding="utf-8")
+    b = impl.origin_import_table(
+        client, source_path=str(source), book_name="MatrixQA", folder=folder, target=target
+    )
+    g = f"Wire{suffix}"
+    plot = impl.origin_run_labtalk(
+        client,
+        target=target,
+        script=(
+            f"win -a {b.short_name}; "
+            "plotvm irng:=1! rowpos:=0 colpos:=0 type:=242 "
+            f"ogl:=[<new template:=wirefrm name:={g}>];"
+        ),
+    )
+    assert plot.ok and plot.active_window == g
+    info = impl.origin_inspect_graph(client, graph_name=g, target=target)
+    assert info.layers[0].is_3d and info.layers[0].z_from is not None
+    d = info.datasets[0]
+    assert d.native_plot_type == 242 and d.data_kind == "matrix"
+    assert (d.matrix_rows, d.matrix_columns, d.n_points) == (3, 3, 9)
+    assert d.sample_readback_complete and [s.value for s in d.matrix_samples] == [1, 5, 9]
+    assert not info.complete and info.warnings  # 3D tick/label fields explicitly unavailable
+    # Create a true matrix and image from the same synthetic worksheet.
+    result = impl.origin_run_labtalk(
+        client,
+        target=target,
+        script=f"win -a {b.short_name}; w2m iw:=[{b.short_name}]1!; worksheet -p 220 image;",
+    )
+    assert result.ok and result.active_window
+    real = impl.origin_inspect_graph(client, graph_name=result.active_window, target=target)
+    mat = real.datasets[0]
+    assert mat.native_plot_type == 220 and mat.data_kind == "matrix"
+    assert (mat.matrix_rows, mat.matrix_columns, mat.n_points) == (3, 3, 9)
+    assert mat.sample_readback_complete and [s.value for s in mat.matrix_samples] == [1, 5, 9]
