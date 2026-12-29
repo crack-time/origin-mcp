@@ -25,7 +25,7 @@ Driving OriginPro from an AI agent via raw LabTalk scripts or hundreds of thin o
 |  Windows or WSL / Linux AI Agent (Claude / Codex / Antigravity)   |
 |   FastMCP stdio server (`origin-mcp`, 12 typed tools)             |
 |   - protocol.py      : v1 4-byte length-prefixed JSON + auth      |
-|   - wsl_path.py      : Win-to-Win & WSL<->Win paths + staging     |
+|   - paths.py         : Win-to-Win & WSL<->Win paths + staging     |
 |   - labtalk.py       : unit/color converters + 15-rule guard      |
 |   - bridge_client.py : TCP client + heartbeat UI-block detection  |
 +---------------------------------+---------------------------------+

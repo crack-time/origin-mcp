@@ -37,6 +37,16 @@ from origin_mcp.labtalk import (
     tick_mode_to_bitmask,
     validate_corner_minor_tick,
 )
+from origin_mcp.paths import (
+    _safe_filename,
+    default_preview_dir,
+    is_windows,
+    is_windows_path,
+    read_png_dimensions,
+    stage_file_for_origin,
+    stage_output_dir,
+    to_local_path,
+)
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.tools.models import (
     ColumnDesignation,
@@ -69,16 +79,6 @@ from origin_mcp.tools.models import (
     StatusResult,
     StyleLayersResult,
     WorkbookSummary,
-)
-from origin_mcp.wsl_path import (
-    _safe_filename,
-    default_preview_dir,
-    is_windows,
-    is_windows_path,
-    read_png_dimensions,
-    stage_file_for_origin,
-    stage_output_dir,
-    to_local_path,
 )
 
 # OriginLab `wks.col.type` integer codes (verified against Origin 2027).

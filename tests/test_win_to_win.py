@@ -19,8 +19,8 @@ from typing import Any
 import pytest
 
 from origin_mcp import bridge_client as bridge_client_mod
+from origin_mcp import paths as paths_mod
 from origin_mcp import protocol as protocol_mod
-from origin_mcp import wsl_path
 from origin_mcp.bridge import ux as bridge_ux
 from origin_mcp.bridge import wire as bridge_wire
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
@@ -31,25 +31,7 @@ from origin_mcp.bridge.wire import default_bridge_handshake_path, write_handshak
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.cli import _configure_stdio_utf8
 from origin_mcp.cli import main as cli_main
-from origin_mcp.protocol import (
-    ErrorCode,
-    HandshakeInfo,
-    OriginMCPError,
-)
-from origin_mcp.protocol import write_handshake_atomic as write_protocol_handshake_atomic
-from origin_mcp.server import TOOL_NAMES, create_server
-from origin_mcp.tools import implementations as impl
-from origin_mcp.tools.models import (
-    ColumnMetadataSpec,
-    CurveStyleSpec,
-    DerivedColumnSpec,
-    LabelSpec,
-    LayerComposeSpec,
-    LayerStyleSpec,
-    PlotBindingSpec,
-    RowRangeSpec,
-)
-from origin_mcp.wsl_path import (
+from origin_mcp.paths import (
     _cleanup_staging_dir,
     _safe_filename,
     _to_windows_short_path,
@@ -68,6 +50,24 @@ from origin_mcp.wsl_path import (
     windows_to_wsl_path,
     wsl_to_windows_path,
 )
+from origin_mcp.protocol import (
+    ErrorCode,
+    HandshakeInfo,
+    OriginMCPError,
+)
+from origin_mcp.protocol import write_handshake_atomic as write_protocol_handshake_atomic
+from origin_mcp.server import TOOL_NAMES, create_server
+from origin_mcp.tools import implementations as impl
+from origin_mcp.tools.models import (
+    ColumnMetadataSpec,
+    CurveStyleSpec,
+    DerivedColumnSpec,
+    LabelSpec,
+    LayerComposeSpec,
+    LayerStyleSpec,
+    PlotBindingSpec,
+    RowRangeSpec,
+)
 from test_tools_mock_bridge import StrictMockOriginRuntime
 
 
@@ -77,7 +77,7 @@ def _forbid_wslpath(monkeypatch: pytest.MonkeyPatch) -> None:
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError(f"wslpath/subprocess must NEVER be called on Windows: {args} {kwargs}")
 
-    monkeypatch.setattr(wsl_path, "_run_wslpath", _boom)
+    monkeypatch.setattr(paths_mod, "_run_wslpath", _boom)
     monkeypatch.setattr(subprocess, "run", _boom)
 
 
@@ -152,7 +152,7 @@ def test_windows_default_paths_use_windows_env_vars_never_mnt_or_tmp(
 
     # On a Linux host, pathlib.WindowsPath cannot be constructed directly when os.name == "nt";
     # substituting a PureWindowsPath subclass exercises genuine Windows path & is_dir() semantics.
-    monkeypatch.setattr(wsl_path, "Path", _MockWindowsPath)
+    monkeypatch.setattr(paths_mod, "Path", _MockWindowsPath)
     monkeypatch.setattr(bridge_wire, "Path", _MockWindowsPath)
     monkeypatch.setattr(bridge_ux, "Path", _MockWindowsPath)
     monkeypatch.setenv("USERNAME", "alice")
@@ -220,7 +220,7 @@ def test_windows_path_translation_never_calls_wslpath_and_handles_all_forms(
     _forbid_wslpath(monkeypatch)
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(os, "name", "nt")
-    monkeypatch.setattr(wsl_path, "Path", PureWindowsPath)
+    monkeypatch.setattr(paths_mod, "Path", PureWindowsPath)
 
     # Simulate Windows os.path.abspath rooted at C:\Work
     monkeypatch.setattr(
@@ -505,7 +505,7 @@ def test_all_12_tools_end_to_end_simulated_win_to_win(
     # (proving wslpath is never invoked) and maps tmp_path onto virtual drive C:\WinRoot\...
     # so assert_labtalk_safe (LT014) runs unmodified on authentic Windows paths.
     virtual_prefix = r"C:\WinRoot"
-    real_wsl_to_win = wsl_path.wsl_to_windows_path
+    real_wsl_to_win = paths_mod.wsl_to_windows_path
 
     def _virtual_drive_wsl_to_win(path: str | Path, *, use_wslpath: bool = True) -> str:
         out = real_wsl_to_win(path, use_wslpath=use_wslpath)
@@ -516,8 +516,8 @@ def test_all_12_tools_end_to_end_simulated_win_to_win(
         except ValueError:
             return out
 
-    monkeypatch.setattr(wsl_path, "wsl_to_windows_path", _virtual_drive_wsl_to_win)
-    assert wsl_path.wsl_to_windows_path(win_temp) == r"C:\WinRoot\Temp"
+    monkeypatch.setattr(paths_mod, "wsl_to_windows_path", _virtual_drive_wsl_to_win)
+    assert paths_mod.wsl_to_windows_path(win_temp) == r"C:\WinRoot\Temp"
 
     hs_path = win_temp / "origin-mcp" / "bridge.json"
     runtime = _WindowsVirtualDriveMockRuntime(virtual_prefix, tmp_path)
@@ -971,7 +971,7 @@ def test_l1_windows_path_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
         def home(cls) -> _MockWinPath:
             return cls(r"C:\Users\fallback")
 
-    monkeypatch.setattr(wsl_path, "Path", _MockWinPath)
+    monkeypatch.setattr(paths_mod, "Path", _MockWinPath)
 
     # 1. Whitespace-only path rejected; surrounding whitespace stripped
     with pytest.raises(OriginMCPError) as exc_info:

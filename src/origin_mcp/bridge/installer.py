@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Literal
 
 from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT, replace_file_with_retry
+from origin_mcp.paths import _clear_readonly_tree, to_origin_windows_path
 from origin_mcp.protocol import ErrorCode, OriginMCPError
-from origin_mcp.wsl_path import _clear_readonly_tree, to_origin_windows_path
 
 APP_NAME = "Origin MCP Bridge"
 APP_PKG_ID = 98700

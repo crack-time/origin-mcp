@@ -15,10 +15,7 @@ from origin_mcp import __version__
 from origin_mcp.bridge.installer import install_bridge_apps
 from origin_mcp.bridge.wire import DEFAULT_BRIDGE_PORT
 from origin_mcp.bridge_client import OriginBridgeClient
-from origin_mcp.protocol import OriginMCPError
-from origin_mcp.server import create_server
-from origin_mcp.tools.implementations import origin_status
-from origin_mcp.wsl_path import (
+from origin_mcp.paths import (
     default_apps_dir,
     default_handshake_path,
     default_preview_dir,
@@ -30,6 +27,9 @@ from origin_mcp.wsl_path import (
     is_wsl,
     to_local_path,
 )
+from origin_mcp.protocol import OriginMCPError
+from origin_mcp.server import create_server
+from origin_mcp.tools.implementations import origin_status
 
 
 def _configure_stdio_utf8() -> None:

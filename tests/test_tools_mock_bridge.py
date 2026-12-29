@@ -16,6 +16,7 @@ from origin_mcp.bridge.installer import _make_minimal_png
 from origin_mcp.bridge.server import OriginBridgeServer
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.labtalk import FIELD_SEP, SENTINEL, mm_to_page_units
+from origin_mcp.paths import windows_to_wsl_path
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.server import TOOL_NAMES, create_server
 from origin_mcp.tools import implementations as impl
@@ -29,7 +30,6 @@ from origin_mcp.tools.models import (
     PlotBindingSpec,
     RowRangeSpec,
 )
-from origin_mcp.wsl_path import windows_to_wsl_path
 
 _FS = FIELD_SEP
 

@@ -7,8 +7,7 @@ from pathlib import Path
 import pytest
 
 from origin_mcp.bridge.installer import _make_minimal_png
-from origin_mcp.protocol import ErrorCode, OriginMCPError
-from origin_mcp.wsl_path import (
+from origin_mcp.paths import (
     _safe_filename,
     default_windows_temp_dir,
     detect_windows_user,
@@ -19,6 +18,7 @@ from origin_mcp.wsl_path import (
     windows_to_wsl_path,
     wsl_to_windows_path,
 )
+from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 
 def test_wsl_to_windows_and_back_pure_python() -> None:

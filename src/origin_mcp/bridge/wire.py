@@ -131,7 +131,7 @@ def _normalize_drive_only(value: str) -> str:
 
 
 def default_bridge_temp_dir() -> Path:
-    """Resolve the bridge temp directory identically to ``wsl_path.default_windows_temp_dir``."""
+    """Resolve the bridge temp directory identically to ``paths.default_windows_temp_dir``."""
     temp_override = (os.environ.get("ORIGIN_MCP_TEMP_DIR") or "").strip()
     if temp_override:
         return Path(_normalize_drive_only(temp_override))

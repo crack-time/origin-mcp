@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from origin_mcp.paths import default_handshake_path
 from origin_mcp.protocol import (
     PROTOCOL_VERSION,
     BridgeRequest,
@@ -20,7 +21,6 @@ from origin_mcp.protocol import (
     recv_frame,
     send_frame,
 )
-from origin_mcp.wsl_path import default_handshake_path
 
 
 class HeartbeatResult(BaseModel):

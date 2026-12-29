@@ -21,8 +21,8 @@ from origin_mcp.bridge.installer import (
 from origin_mcp.bridge.ux import TITLE_SUFFIX, BridgeStatusIndicator, append_bridge_log
 from origin_mcp.cli import build_parser
 from origin_mcp.cli import main as cli_main
+from origin_mcp.paths import read_png_dimensions
 from origin_mcp.protocol import ErrorCode, OriginMCPError
-from origin_mcp.wsl_path import read_png_dimensions
 
 
 def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
