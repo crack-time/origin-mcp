@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from origin_mcp import __version__
-from origin_mcp.bridge.installer import install_bridge_apps
+from origin_mcp.bridge.installer import MIN_ORIGIN_VERSION, install_bridge_apps
 from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.paths import (
@@ -68,6 +68,7 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
             replace=bool(args.replace),
             port=int(args.port),
             handshake_path=args.handshake,
+            min_origin_version=str(args.min_origin_version),
         )
     except OriginMCPError as exc:
         print(json.dumps({"ok": False, "error": exc.to_dict()}, indent=2), file=sys.stderr)
@@ -79,6 +80,7 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
         "apps_dir": str(result.apps_dir),
         "app_dir": str(result.app_dir),
         "opx_list_path": str(result.opx_list_path),
+        "min_origin_version": result.min_origin_version,
         "removed_paths": [str(p) for p in result.removed_paths],
         "created_files_count": len(result.created_files),
     }
@@ -179,22 +181,28 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     client = OriginBridgeClient()
     disc = client.discover_instances(include_status=True, prune_stale=True, status_timeout_s=4.0)
+    if disc.fallback_instances_dir is not None:
+        report["fallback_instances_dir"] = str(disc.fallback_instances_dir)
+        report["used_fallback_instances_dir"] = disc.used_fallback_dir
     report["pruned_stale_files"] = [str(p) for p in disc.pruned_files]
     report["pruned_stale_count"] = len(disc.pruned_files)
     report["instance_count"] = len(disc.instances)
     report["instances"] = [inst.to_brief_dict() for inst in disc.instances]
 
     if not disc.instances:
+        err_details: dict[str, Any] = {
+            "instances_dir": str(instances_dir),
+            "handshake_path": str(hs_path),
+            "pruned_stale_count": len(disc.pruned_files),
+        }
+        if disc.fallback_instances_dir is not None:
+            err_details["fallback_instances_dir"] = str(disc.fallback_instances_dir)
         err = OriginMCPError(
             ErrorCode.BRIDGE_UNREACHABLE,
             "No live Origin bridge instances found.",
-            details={
-                "instances_dir": str(instances_dir),
-                "handshake_path": str(hs_path),
-                "pruned_stale_count": len(disc.pruned_files),
-            },
+            details=err_details,
             hint=(
-                "Start the bridge inside Windows Origin 2026/2027 via the "
+                "Start the bridge inside Windows Origin via the "
                 "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
             ),
         )
@@ -237,7 +245,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="origin-mcp",
-        description="Clean-room Origin / OriginPro (2026/2027) MCP server and Windows bridge CLI.",
+        description="Clean-room Origin / OriginPro (2024+) MCP server and Windows bridge CLI.",
     )
     parser.add_argument("--version", action="version", version=f"origin-mcp {__version__}")
     parser.add_argument(
@@ -271,6 +279,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_BRIDGE_PORT,
         help=f"Loopback TCP port for the Origin bridge (default: {DEFAULT_BRIDGE_PORT}).",
+    )
+    p_install.add_argument(
+        "--min-origin-version",
+        default=MIN_ORIGIN_VERSION,
+        help=(
+            "Minimum Origin version written to package.ini and OPXList.xml "
+            f"(default: {MIN_ORIGIN_VERSION}, Origin 2024+)."
+        ),
     )
     p_install.add_argument(
         "--handshake",

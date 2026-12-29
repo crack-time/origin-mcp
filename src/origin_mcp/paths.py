@@ -367,6 +367,38 @@ def default_windows_temp_dir() -> Path:
     return Path(tempfile.gettempdir())
 
 
+def fallback_windows_temp_dir(*, primary_temp_dir: Path | None = None) -> Path | None:
+    """Return ``%LOCALAPPDATA%\\Temp`` when distinct from *primary_temp_dir* on native Windows.
+
+    Agent wrappers such as Orca can override process-level ``TEMP`` per session while Origin
+    still writes handshakes to the user's standard ``%LOCALAPPDATA%\\Temp`` directory.
+    Disabled when ``ORIGIN_MCP_TEMP_DIR`` is explicitly set or when running off native Windows.
+    """
+    if not is_windows():
+        return None
+    if (os.environ.get(ENV_TEMP_DIR) or "").strip():
+        return None
+
+    local_appdata = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if not local_appdata:
+        return None
+    candidate = _path_from_env_value(local_appdata) / "Temp"
+    try:
+        if not candidate.is_dir():
+            return None
+    except OSError:
+        return None
+
+    primary = primary_temp_dir if primary_temp_dir is not None else default_windows_temp_dir()
+    try:
+        if str(candidate.resolve()).lower() == str(primary.resolve()).lower():
+            return None
+    except OSError:
+        if str(candidate).lower() == str(primary).lower():
+            return None
+    return candidate
+
+
 def explicit_handshake_path() -> Path | None:
     """Return the explicitly pinned handshake path from ``ORIGIN_MCP_BRIDGE_HANDSHAKE``, if set."""
     override = (os.environ.get(ENV_HANDSHAKE) or "").strip()

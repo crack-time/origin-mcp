@@ -22,6 +22,7 @@ from origin_mcp.paths import (
     default_handshake_path,
     default_instances_dir,
     explicit_handshake_path,
+    fallback_windows_temp_dir,
 )
 from origin_mcp.protocol import (
     PROTOCOL_VERSION,
@@ -252,6 +253,8 @@ class DiscoveryReport:
     instances: list[DiscoveredInstance] = field(default_factory=list)
     pruned_files: list[Path] = field(default_factory=list)
     unreachable_files: list[Path] = field(default_factory=list)
+    fallback_instances_dir: Path | None = None
+    used_fallback_dir: bool = False
 
 
 def match_target(
@@ -403,7 +406,7 @@ def match_target(
 
 
 class OriginBridgeClient:
-    """Loopback TCP client for single- or multi-instance Windows Origin 2026/2027 bridges.
+    """Loopback TCP client for single- or multi-instance Windows Origin bridges.
 
     Supports:
     - Per-PID multi-instance discovery (``instances/bridge-*.json`` + legacy ``bridge.json``)
@@ -579,8 +582,7 @@ class OriginBridgeClient:
                     "connection_refused": _is_connection_refused(exc),
                 },
                 hint=(
-                    "Ensure Origin 2026/2027 is open and click 'Origin MCP Bridge' "
-                    "in Origin's Apps Gallery."
+                    "Ensure Origin is open and click 'Origin MCP Bridge' in Origin's Apps Gallery."
                 ),
             ) from exc
 
@@ -752,9 +754,53 @@ class OriginBridgeClient:
             )
 
         # Multi-instance registry mode: scan instances/bridge-*.json + legacy bridge.json
-        inst_dir = self.instances_dir
-        legacy_path = self.legacy_handshake_path
+        primary_report = self._discover_in_registry(
+            inst_dir=self.instances_dir,
+            legacy_path=self.legacy_handshake_path,
+            include_status=include_status,
+            prune_stale=prune_stale,
+            status_timeout_s=status_timeout_s,
+        )
+        if primary_report.instances:
+            return primary_report
 
+        # Secondary fallback on native Windows when process-level TEMP was overridden
+        # (e.g. by Orca/agent session wrappers) while Origin wrote to %LOCALAPPDATA%\Temp.
+        if self._instances_dir is None and self._legacy_handshake_path is None:
+            fb_temp = fallback_windows_temp_dir()
+            if fb_temp is not None:
+                fb_inst_dir = fb_temp / "origin-mcp" / "instances"
+                fb_legacy_path = fb_temp / "origin-mcp" / "bridge.json"
+                fb_report = self._discover_in_registry(
+                    inst_dir=fb_inst_dir,
+                    legacy_path=fb_legacy_path,
+                    include_status=include_status,
+                    prune_stale=prune_stale,
+                    status_timeout_s=status_timeout_s,
+                )
+                return DiscoveryReport(
+                    instances=fb_report.instances,
+                    pruned_files=[*primary_report.pruned_files, *fb_report.pruned_files],
+                    unreachable_files=[
+                        *primary_report.unreachable_files,
+                        *fb_report.unreachable_files,
+                    ],
+                    fallback_instances_dir=fb_inst_dir,
+                    used_fallback_dir=bool(fb_report.instances),
+                )
+
+        return primary_report
+
+    def _discover_in_registry(
+        self,
+        *,
+        inst_dir: Path,
+        legacy_path: Path,
+        include_status: bool,
+        prune_stale: bool,
+        status_timeout_s: float,
+    ) -> DiscoveryReport:
+        """Scan one ``instances/`` directory and sibling legacy ``bridge.json``."""
         if prune_stale:
             _prune_stale_tmp_files(inst_dir)
             _prune_stale_tmp_files(legacy_path.parent)
@@ -878,7 +924,7 @@ class OriginBridgeClient:
                     f"Origin bridge at pinned handshake '{hs_path}' is not reachable.",
                     details={"handshake_path": str(hs_path)},
                     hint=(
-                        "Ensure Origin 2026/2027 is open and click 'Origin MCP Bridge' "
+                        "Ensure Origin is open and click 'Origin MCP Bridge' "
                         "in Origin's Apps Gallery."
                     ),
                 )
@@ -888,16 +934,19 @@ class OriginBridgeClient:
         # Multi-instance registry mode
         report = self.discover_instances(include_status=True, prune_stale=True)
         if not report.instances:
+            err_details: dict[str, Any] = {
+                "instances_dir": str(self.instances_dir),
+                "legacy_handshake_path": str(self.legacy_handshake_path),
+                "pruned_stale_files": [str(p) for p in report.pruned_files],
+            }
+            if report.fallback_instances_dir is not None:
+                err_details["fallback_instances_dir"] = str(report.fallback_instances_dir)
             raise OriginMCPError(
                 ErrorCode.BRIDGE_UNREACHABLE,
                 "No live Origin bridge instances found.",
-                details={
-                    "instances_dir": str(self.instances_dir),
-                    "legacy_handshake_path": str(self.legacy_handshake_path),
-                    "pruned_stale_files": [str(p) for p in report.pruned_files],
-                },
+                details=err_details,
                 hint=(
-                    "Start the bridge inside Windows Origin 2026/2027 via the "
+                    "Start the bridge inside Windows Origin via the "
                     "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
                 ),
             )
@@ -1065,7 +1114,7 @@ class OriginBridgeClient:
                         "also failed."
                     ),
                     details={"method": method, "timeout_s": rpc_timeout},
-                    hint="Verify Origin 2027 is still running and restart the Origin MCP Bridge.",
+                    hint="Verify Origin is still running and restart the Origin MCP Bridge.",
                 ) from exc
 
             if hb.ui_busy and not hb.ui_blocked:

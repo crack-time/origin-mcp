@@ -1,4 +1,4 @@
-"""Clean-room installer for the single-toggle Windows Origin 2027 App ("Origin MCP Bridge")."""
+"""Clean-room installer for the single-toggle Windows Origin App ("Origin MCP Bridge")."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import base64
 import contextlib
 import math
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -21,11 +22,14 @@ from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 APP_NAME = "Origin MCP Bridge"
 APP_PKG_ID = 98700
+# Origin 2024 SR1 (10.10) embeds Python 3.11, originpro, and type.redirection=2048.
+MIN_ORIGIN_VERSION = "10.10"
 # Legacy two-app names cleaned up automatically on `--replace`
 START_APP_NAME = "Origin MCP Bridge Start"
 STOP_APP_NAME = "Origin MCP Bridge Stop"
 _BRIDGE_MODULES = ("__init__.py", "wire.py", "runtime.py", "dispatcher.py", "ux.py", "server.py")
 _DT_NS = "urn:schemas-microsoft-com:datatypes"
+_ORIGIN_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,22 @@ class InstallResult:
     opx_list_path: Path
     removed_paths: list[Path] = field(default_factory=list)
     created_files: list[Path] = field(default_factory=list)
+    min_origin_version: str = MIN_ORIGIN_VERSION
+
+
+def _validate_min_origin_version(version: str) -> str:
+    """Validate and normalize an Origin minimum version string such as ``'10.10'``."""
+    cleaned = version.strip()
+    if not _ORIGIN_VERSION_RE.match(cleaned):
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            (
+                f"Invalid --min-origin-version value {version!r}; "
+                "expected numeric version like '10.10'."
+            ),
+            details={"min_origin_version": version},
+        )
+    return cleaned
 
 
 def _make_minimal_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -242,8 +262,14 @@ def _make_bridge_icon_png(*, size: int = 64) -> bytes:
     return _encode_rgba_png(size, size, rows)
 
 
-def _render_package_ini(*, pkg_id: int, name: str, description: str) -> bytes:
-    """Render an Origin 2027-compatible UTF-16LE (with explicit BOM) ``package.ini`` manifest."""
+def _render_package_ini(
+    *,
+    pkg_id: int,
+    name: str,
+    description: str,
+    min_origin_version: str = MIN_ORIGIN_VERSION,
+) -> bytes:
+    """Render an Origin-compatible UTF-16LE (with explicit BOM) ``package.ini`` manifest."""
     content = (
         "[Package]\r\n"
         f"ID={pkg_id}\r\n"
@@ -256,7 +282,7 @@ def _render_package_ini(*, pkg_id: int, name: str, description: str) -> bytes:
         "License=MIT\r\n"
         "\r\n"
         "[Origin]\r\n"
-        "Version=10.30\r\n"
+        f"Version={min_origin_version}\r\n"
         "Pro=0\r\n"
         "\r\n"
         "[App]\r\n"
@@ -496,8 +522,9 @@ def _build_opx_package_element(
     name: str,
     description: str,
     relative_files: list[str],
+    min_origin_version: str = MIN_ORIGIN_VERSION,
 ) -> ET.Element:
-    """Build an Origin 2027 ``OPXList.xml`` ``<Package>`` element matching OriginLab's schema."""
+    """Build an Origin ``OPXList.xml`` ``<Package>`` element matching OriginLab's schema."""
     outer = ET.Element(
         "Package",
         {
@@ -526,7 +553,7 @@ def _build_opx_package_element(
         " ", "_"
     )
 
-    ET.SubElement(outer, "OriginVerReq", {"NodeID": "11", "DataID": "1"}).text = "10.30"
+    ET.SubElement(outer, "OriginVerReq", {"NodeID": "11", "DataID": "1"}).text = min_origin_version
     ET.SubElement(outer, "OriginProReq", {"NodeID": "10", "DataID": "36"}).text = "0"
     ET.SubElement(outer, "Category", {"NodeID": "11", "DataID": "43"}).text = "Automation"
 
@@ -571,7 +598,12 @@ def _build_opx_package_element(
     return outer
 
 
-def _upsert_opx_list_xml(apps_dir: Path, *, app_files: list[Path]) -> Path:
+def _upsert_opx_list_xml(
+    apps_dir: Path,
+    *,
+    app_files: list[Path],
+    min_origin_version: str = MIN_ORIGIN_VERSION,
+) -> Path:
     """Atomically upsert the single ``Origin MCP Bridge`` entry and remove legacy Start/Stop."""
     ET.register_namespace("dt", _DT_NS)
     opx_path = apps_dir / "OPXList.xml"
@@ -604,6 +636,7 @@ def _upsert_opx_list_xml(apps_dir: Path, *, app_files: list[Path]) -> Path:
                 "Toggle the clean-room Origin MCP TCP bridge ON/OFF on Origin's UI thread."
             ),
             relative_files=rel_files,
+            min_origin_version=min_origin_version,
         )
     )
 
@@ -693,12 +726,14 @@ def install_bridge_apps(
     replace: bool = False,
     port: int = DEFAULT_BRIDGE_PORT,
     handshake_path: str | None = None,
+    min_origin_version: str = MIN_ORIGIN_VERSION,
 ) -> InstallResult:
     """Install the single-toggle ``Origin MCP Bridge`` App and update ``OPXList.xml``.
 
     When ``replace=True``, cleans up any existing ``Origin MCP Bridge`` folder as well as
     legacy ``Origin MCP Bridge Start`` / ``Origin MCP Bridge Stop`` folders and ``.opx`` files.
     """
+    validated_min_ver = _validate_min_origin_version(min_origin_version)
     apps_dir.mkdir(parents=True, exist_ok=True)
     app_dir = apps_dir / APP_NAME
     candidates = [
@@ -775,6 +810,7 @@ def install_bridge_apps(
             description=(
                 "Toggle the clean-room Origin MCP TCP bridge ON/OFF on Origin's UI thread."
             ),
+            min_origin_version=validated_min_ver,
         ),
     )
     _write_text(app_dir / "Launch.ogs", _render_toggle_ogs())
@@ -791,7 +827,11 @@ def install_bridge_apps(
         rewritten = _rewrite_bridge_imports(src_file.read_text(encoding="utf-8"))
         _write_text(pkg_dir / mod_name, rewritten)
 
-    opx_list_path = _upsert_opx_list_xml(apps_dir, app_files=created)
+    opx_list_path = _upsert_opx_list_xml(
+        apps_dir,
+        app_files=created,
+        min_origin_version=validated_min_ver,
+    )
 
     return InstallResult(
         apps_dir=apps_dir,
@@ -799,4 +839,5 @@ def install_bridge_apps(
         opx_list_path=opx_list_path,
         removed_paths=removed,
         created_files=[*created, opx_list_path],
+        min_origin_version=validated_min_ver,
     )

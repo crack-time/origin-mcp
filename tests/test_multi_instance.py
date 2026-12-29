@@ -31,6 +31,7 @@ from origin_mcp.bridge_client import (
 )
 from origin_mcp.cli import build_parser
 from origin_mcp.cli import main as cli_main
+from origin_mcp.paths import fallback_windows_temp_dir
 from origin_mcp.protocol import ErrorCode, HandshakeInfo, OriginMCPError
 from origin_mcp.tools import implementations as impl
 from origin_mcp.tools.models import LabelSpec
@@ -1114,3 +1115,60 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
     finally:
         s1.stop()
         s2.stop()
+
+
+def test_windows_localappdata_temp_fallback_discovery_and_doctor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When process TEMP is overridden on Windows, discovery falls back to %LOCALAPPDATA%\\Temp."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_TEMP_DIR", raising=False)
+
+    session_temp = tmp_path / "acp-temp" / "run-001"
+    session_temp.mkdir(parents=True)
+    local_appdata = tmp_path / "AppData" / "Local"
+    std_temp = local_appdata / "Temp"
+    fb_inst_dir = std_temp / "origin-mcp" / "instances"
+    fb_inst_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("TEMP", str(session_temp))
+    monkeypatch.setenv("TMP", str(session_temp))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
+
+    assert fallback_windows_temp_dir() == std_temp
+
+    srv, _, _ = _start_mock_instance(fb_inst_dir, pid=9601, project_path=r"D:\exp\origin2024.opju")
+    try:
+        # 1. Default client discovers the Origin instance via %LOCALAPPDATA%\Temp fallback
+        client = OriginBridgeClient()
+        disc = client.discover_instances(include_status=True, prune_stale=True)
+        assert disc.used_fallback_dir is True
+        assert disc.fallback_instances_dir == fb_inst_dir
+        assert [inst.pid for inst in disc.instances] == [9601]
+
+        # 2. doctor reports fallback directory usage and healthy status
+        rc_doc = cli_main(["doctor"])
+        assert rc_doc == 0
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["healthy"] is True
+        assert doc["instance_count"] == 1
+        assert doc["fallback_instances_dir"] == str(fb_inst_dir)
+        assert doc["used_fallback_instances_dir"] is True
+
+        # 3. Explicit ORIGIN_MCP_TEMP_DIR strictly disables fallback
+        monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(session_temp))
+        assert fallback_windows_temp_dir() is None
+        disc_pinned = OriginBridgeClient().discover_instances(include_status=True, prune_stale=True)
+        assert disc_pinned.instances == []
+        assert disc_pinned.fallback_instances_dir is None
+        assert disc_pinned.used_fallback_dir is False
+
+        # 4. When TEMP already equals %LOCALAPPDATA%\Temp, fallback returns None
+        monkeypatch.delenv("ORIGIN_MCP_TEMP_DIR", raising=False)
+        monkeypatch.setenv("TEMP", str(std_temp))
+        assert fallback_windows_temp_dir() is None
+    finally:
+        srv.stop()

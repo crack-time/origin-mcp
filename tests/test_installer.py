@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import json
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -12,10 +13,12 @@ import pytest
 
 from origin_mcp.bridge.installer import (
     APP_NAME,
+    MIN_ORIGIN_VERSION,
     START_APP_NAME,
     STOP_APP_NAME,
     install_bridge_apps,
 )
+from origin_mcp.cli import main as cli_main
 from origin_mcp.paths import read_png_dimensions
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
@@ -35,12 +38,14 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     assert res.opx_list_path == apps_dir / "OPXList.xml"
     assert res.opx_list_path.is_file()
     assert res.removed_paths == []
+    assert res.min_origin_version == MIN_ORIGIN_VERSION == "10.10"
 
-    # Explicit UTF-16LE BOM + ShowApp=1 in package.ini
+    # Explicit UTF-16LE BOM + ShowApp=1 + default Origin 2024 (10.10) in package.ini
     raw_ini = (res.app_dir / "package.ini").read_bytes()
     assert raw_ini.startswith(b"\xff\xfe")
     ini_text = raw_ini[2:].decode("utf-16-le")
     assert f"Name={APP_NAME}" in ini_text
+    assert f"Version={MIN_ORIGIN_VERSION}\r\n" in ini_text
     assert "LaunchScript=Launch.ogs" in ini_text
     assert "ShowApp=1" in ini_text
     assert "Always=1" in ini_text
@@ -78,6 +83,7 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     tree = ET.parse(res.opx_list_path)
     pkgs = {p.attrib["Label"]: p for p in tree.getroot().findall("Package")}
     assert set(pkgs) == {APP_NAME}
+    assert pkgs[APP_NAME].findtext("OriginVerReq") == MIN_ORIGIN_VERSION
     app_el = pkgs[APP_NAME].find("App")
     assert app_el is not None
     assert app_el.findtext("LaunchScript") == "Launch.ogs"
@@ -119,6 +125,43 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     tree2 = ET.parse(res2.opx_list_path)
     pkgs2 = {p.attrib["Label"]: p for p in tree2.getroot().findall("Package")}
     assert set(pkgs2) == {"Stats Advisor", APP_NAME}
+
+
+def test_install_bridge_min_origin_version_cli_override_and_validation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --min-origin-version custom values and non-destructive validation."""
+    apps_dir = tmp_path / "Apps"
+    rc = cli_main(["install-bridge", "--apps-dir", str(apps_dir), "--min-origin-version", "9.85"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["min_origin_version"] == "9.85"
+
+    ini_text = (apps_dir / APP_NAME / "package.ini").read_bytes()[2:].decode("utf-16-le")
+    assert "[Origin]\r\nVersion=9.85\r\n" in ini_text
+    tree = ET.parse(apps_dir / "OPXList.xml")
+    pkg = tree.getroot().find(f"Package[@Label='{APP_NAME}']")
+    assert pkg is not None
+    assert pkg.findtext("OriginVerReq") == "9.85"
+
+    # Invalid version fails BEFORE deleting an existing install even when --replace is passed.
+    rc_bad = cli_main(
+        [
+            "install-bridge",
+            "--apps-dir",
+            str(apps_dir),
+            "--replace",
+            "--min-origin-version",
+            "10.10\r\nPro=1",
+        ]
+    )
+    assert rc_bad == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["ok"] is False
+    assert err["error"]["code"] == ErrorCode.INVALID_REQUEST.value
+    assert (apps_dir / APP_NAME / "package.ini").is_file()
 
 
 def test_deployed_bridge_package_has_zero_third_party_dependencies(tmp_path: Path) -> None:

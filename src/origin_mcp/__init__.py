@@ -1,4 +1,4 @@
-"""Clean-room Origin / OriginPro (2026/2027) MCP server and Windows bridge."""
+"""Clean-room Origin / OriginPro (2024+) MCP server and Windows bridge."""
 
 from __future__ import annotations
 

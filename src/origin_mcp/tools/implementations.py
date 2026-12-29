@@ -425,16 +425,19 @@ def origin_status(
         status_timeout_s=min(timeout_s, 2.0),
     )
     if not report.instances:
+        err_details: dict[str, Any] = {
+            "instances_dir": str(client.instances_dir),
+            "legacy_handshake_path": str(client.legacy_handshake_path),
+            "pruned_stale_files": [str(p) for p in report.pruned_files],
+        }
+        if report.fallback_instances_dir is not None:
+            err_details["fallback_instances_dir"] = str(report.fallback_instances_dir)
         raise OriginMCPError(
             ErrorCode.BRIDGE_UNREACHABLE,
             "No live Origin bridge instances found.",
-            details={
-                "instances_dir": str(client.instances_dir),
-                "legacy_handshake_path": str(client.legacy_handshake_path),
-                "pruned_stale_files": [str(p) for p in report.pruned_files],
-            },
+            details=err_details,
             hint=(
-                "Start the bridge inside Windows Origin 2026/2027 via the "
+                "Start the bridge inside Windows Origin via the "
                 "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
             ),
         )

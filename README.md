@@ -8,7 +8,7 @@
   <img src="assets/readme-cover.jpg" alt="" width="600">
 </p>
 
-Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and **Windows embedded single-toggle bridge App (`Origin MCP Bridge`)**, engineered for deterministic scientific plotting in both **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** setups.
+Clean-room, publication-grade **Origin / OriginPro (2024+) MCP server** and **Windows embedded single-toggle bridge App (`Origin MCP Bridge`)**, engineered for deterministic scientific plotting in both **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** setups.
 
 ## First install (recommended)
 

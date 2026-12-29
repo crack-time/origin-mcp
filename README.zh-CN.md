@@ -8,7 +8,7 @@
   <img src="assets/readme-cover.jpg" alt="" width="600">
 </p>
 
-从零设计、面向论文发表级的 **Origin / OriginPro (2026/2027) MCP 服务器**与 **Windows 内置单开关桥接应用（`Origin MCP Bridge`）**，专为 **原生 Windows（Win-to-Win）** 与 **WSL-to-Windows（WSL-to-Win）** 环境下的确定性科研绘图打造。
+从零设计、面向论文发表级的 **Origin / OriginPro (2024+) MCP 服务器**与 **Windows 内置单开关桥接应用（`Origin MCP Bridge`）**，专为 **原生 Windows（Win-to-Win）** 与 **WSL-to-Windows（WSL-to-Win）** 环境下的确定性科研绘图打造。
 
 ## 首次安装（推荐）
 
