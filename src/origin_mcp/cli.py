@@ -81,6 +81,8 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
                 json.dumps(
                     {
                         "ok": True,
+                        "mcp_version": __version__,
+                        "bridge_version": None,  # revocation does not inspect or refresh the App
                         "runtime_mode": detect_runtime_mode(),
                         "auto_start": False,
                         "app_refreshed": False,
@@ -118,6 +120,8 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
 
     payload = {
         "ok": True,
+        "mcp_version": __version__,
+        "bridge_version": BRIDGE_VERSION,
         "runtime_mode": detect_runtime_mode(),
         "apps_dir": str(result.apps_dir) if result.app_refreshed else None,
         "app_dir": str(result.app_dir) if result.app_refreshed else None,
@@ -178,6 +182,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         warnings.append(_PINNED_HANDSHAKE_WARNING)
     report: dict[str, Any] = {
         "version": __version__,
+        "expected_bridge_version": BRIDGE_VERSION,
         "python": platform.python_version(),
         "platform": platform.platform(),
         "runtime_mode": runtime_mode,

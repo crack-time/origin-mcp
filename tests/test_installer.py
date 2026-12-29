@@ -6,13 +6,16 @@ import ast
 import base64
 import codecs
 import json
+import runpy
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from origin_mcp import __version__
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
 from origin_mcp.bridge.installer import (
@@ -21,6 +24,7 @@ from origin_mcp.bridge.installer import (
     STOP_APP_NAME,
     install_bridge_apps,
 )
+from origin_mcp.bridge.wire import BRIDGE_VERSION, PROTOCOL_VERSION
 from origin_mcp.cli import main as cli_main
 from origin_mcp.paths import read_png_dimensions
 from origin_mcp.protocol import ErrorCode, OriginMCPError
@@ -47,6 +51,11 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     assert raw_ini.startswith(b"\xff\xfe")
     ini_text = raw_ini[2:].decode("utf-16-le")
     assert f"Name={APP_NAME}" in ini_text
+    assert f"Version={BRIDGE_VERSION}\r\n" in ini_text
+    assert BRIDGE_VERSION == __version__ == "0.4.0"
+    deployed_wire = runpy.run_path(str(res.app_dir / "origin_mcp_bridge" / "wire.py"))
+    assert deployed_wire["BRIDGE_VERSION"] == BRIDGE_VERSION
+    assert deployed_wire["PROTOCOL_VERSION"] == PROTOCOL_VERSION
     assert "LaunchScript=Launch.ogs" in ini_text
     assert "ShowApp=1" in ini_text
     assert "Always=1" in ini_text
@@ -84,6 +93,7 @@ def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
     tree = ET.parse(res.opx_list_path)
     pkgs = {p.attrib["Label"]: p for p in tree.getroot().findall("Package")}
     assert set(pkgs) == {APP_NAME}
+    assert pkgs[APP_NAME].findtext("Package/Version") == BRIDGE_VERSION
     app_el = pkgs[APP_NAME].find("App")
     assert app_el is not None
     assert app_el.findtext("LaunchScript") == "Launch.ogs"
@@ -234,6 +244,7 @@ def test_cli_auto_start_opt_in_and_opt_out(
     assert cli_main([*base, "--auto-start", "--origin-user-files", str(uff)]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["auto_start"] is True
+    assert payload["mcp_version"] == payload["bridge_version"] == "0.4.0"
     assert payload["activation"] == "next_origin_launch"
     assert payload["origin_user_files"] == str(uff)
     assert Path(payload["startup_event_path"]) == uff / EVENT_FILE
@@ -247,6 +258,7 @@ def test_cli_auto_start_opt_in_and_opt_out(
     assert cli_main(["install-bridge", "--no-auto-start", "--origin-user-files", str(uff)]) == 0
     revoked = json.loads(capsys.readouterr().out)
     assert revoked["auto_start"] is False and revoked["app_refreshed"] is False
+    assert revoked["mcp_version"] == "0.4.0" and revoked["bridge_version"] is None
     assert revoked["activation"] == "next_origin_launch"
     assert revoked["startup_event_retained"] is False
     assert opx.read_bytes() == b"not xml"
@@ -315,3 +327,19 @@ def test_revoke_keeps_locked_managed_script_but_removes_registration(
     assert result.auto_start is False and result.startup_event_retained is True
     assert not result.app_refreshed and event.exists()
     assert ini.read_bytes() == b"[Config]\r\nOgs1=UserEvent\r\n"
+
+
+def test_release_metadata_and_cli_versions_match(capsys: pytest.CaptureFixture[str]) -> None:
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    locked = next(pkg for pkg in lock["package"] if pkg["name"] == "origin-mcp")
+    assert project["project"]["version"] == locked["version"] == __version__ == BRIDGE_VERSION
+    for name in ("README.md", "README.zh-CN.md"):
+        readme = (root / name).read_text(encoding="utf-8")
+        assert f"git+https://github.com/crack-time/origin-mcp@v{__version__}" in readme
+        assert "install-bridge --replace --auto-start" in readme
+    with pytest.raises(SystemExit) as version_exit:
+        cli_main(["--version"])
+    assert version_exit.value.code == 0
+    assert capsys.readouterr().out.strip() == f"origin-mcp {__version__}"

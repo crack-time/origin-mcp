@@ -123,7 +123,7 @@ def test_per_pid_registry_isolation_and_pinned_env_override(
         assert hs1.is_file()
         assert hs2.is_file()
         assert not legacy.exists()
-        assert info1["bridge_version"] == BRIDGE_VERSION == "0.2.0"
+        assert info1["bridge_version"] == BRIDGE_VERSION == "0.4.0"
         assert info1["instance_id"] == "pid:10101"
         assert info1["initial_project_path"] == r"D:\exp\A.opju"
         assert info2["port"] != info1["port"]
@@ -211,7 +211,7 @@ def test_windows_socket_uses_exclusive_addr_use_never_reuseaddr(
 
 
 # ---------------------------------------------------------------------------
-# 2. Per-PID toggle isolation, 0.1.0->0.2.0 hot-reload (H1) & teardown (M1/L2)
+# 2. Per-PID toggle isolation, legacy-to-current hot-reload (H1) & teardown (M1/L2)
 # ---------------------------------------------------------------------------
 
 
@@ -219,7 +219,7 @@ def test_toggle_bridge_per_pid_isolation_never_kills_other_origin(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Per-PID isolation, re-toggle after pill stop, and real v0.1.1 -> v0.2.0 hot-reload (H1)."""
+    """Per-PID isolation, re-toggle after pill stop, and real v0.1.1 -> current hot-reload (H1)."""
     apps_dir = tmp_path / "Apps"
     res = install_bridge_apps(apps_dir, port=0)
     toggle_path = res.app_dir / "toggle_bridge.py"
@@ -306,7 +306,7 @@ def test_toggle_bridge_per_pid_isolation_never_kills_other_origin(
         mod.main()
         assert legacy_active_holder["active"] is None
 
-        # Clicking again when stopped triggers REAL importlib.reload() into v0.2.0 modules!
+        # Clicking again when stopped triggers REAL importlib.reload() into current modules!
         monkeypatch.setattr(os, "getpid", lambda: 2002)
         orig_reload = mod.importlib.reload
         reloaded_names: list[str] = []
@@ -483,7 +483,7 @@ def test_owner_close_and_wm_endsession_teardown_remove_own_handshake_only(
 
 
 # ---------------------------------------------------------------------------
-# 3. Stale pruning, mixed 0.1.0 + 0.2.0 discovery, live File->Open, UI block
+# 3. Stale pruning, mixed legacy/current discovery, live File->Open, UI block
 # ---------------------------------------------------------------------------
 
 
@@ -646,7 +646,7 @@ def test_race_safe_stale_pruning_and_timeout_preservation(
 def test_mixed_version_discovery_live_open_and_modal_isolation(
     tmp_path: Path,
 ) -> None:
-    """Mixed 0.1.0/0.2.0 discovery, dedup, live File->Open, and modal-blocked isolation."""
+    """Mixed legacy/current discovery, dedup, live File->Open, and modal-blocked isolation."""
     inst_dir = tmp_path / "instances"
     inst_dir.mkdir()
     legacy_hs = tmp_path / "bridge.json"
@@ -1077,6 +1077,7 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert disc_calls == 1
         doc = json.loads(capsys.readouterr().out)
         assert doc["healthy"] is True
+        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.4.0"
         assert doc["instance_count"] == 2
         assert doc["pruned_stale_count"] == 1
         assert not stale_hs.exists()
