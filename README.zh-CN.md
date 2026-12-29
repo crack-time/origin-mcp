@@ -12,7 +12,7 @@
 
 让 AI 智能体直接编写原始 LabTalk 脚本，或调用上百个薄封装的一对一接口来驱动 OriginPro，通常会频繁遇到静默的科研绘图故障：
 
-- **跨平台路径与非 ASCII 文件名**：将 WSL POSIX 路径（`/home/<user>/...`）或中文文件名（`E:\数据\电输运.csv`）直接传给 `impASC` / `expGraph` 会导致静默失败或路径乱码。
+- **跨平台路径与非 ASCII 文件名**：将 WSL POSIX 路径（`/home/<user>/...`）或中文文件名（`E:\数据\示例.csv`）直接传给 `impASC` / `expGraph` 会导致静默失败或路径乱码。
 - **静默数据损坏**：`impCSV` 会把表头文本写入第 1 行数据；单列执行 `wdelrows` 会导致 X 列与 Y 列错位；绘图后不进行数据绑定回读校验，可能会静默绘制过期数据集。
 - **多图层缩放与标签漂移**：在同一轮脚本往返中同时执行 `pfit2l` 与 `label` 定位，或混用 `-a` 与 `-n` 选项，会导致标签在 Y 轴量程不同的子图间发生漂移。
 - **无法区分的界面卡死**：Origin 内部的模态弹窗会无限期阻塞 COM/UI 线程，使等待交互的弹窗从外部看起来像连接假死。
@@ -193,7 +193,7 @@ origin-mcp doctor
 
 # 列出全部在线 Origin 实例（或通过 --target 检查指定实例）
 origin-mcp status
-origin-mcp status --target "电输运.opju"
+origin-mcp status --target "示例.opju"
 
 # 远程优雅停止指定 Origin 桥接器（或全部已连接实例）
 origin-mcp status --stop --target "pid:12345"
