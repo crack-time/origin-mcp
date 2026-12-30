@@ -10,23 +10,23 @@
 
 Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and **Windows embedded automatic Bridge (`Origin MCP Bridge`)**, engineered for deterministic scientific plotting in both **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** setups.
 
-## Install v0.4.0 (recommended)
+## Install v0.5.0 (recommended)
 
 Paste the following into an AI assistant that can install tools locally. The AI
 installs and configures both components once. Afterward, opening Origin
 automatically starts its Bridge, without an Apps Gallery click.
 
-> The tag-based command is for the published v0.4.0 release. Before the tag is
+> The tag-based command is for the published v0.5.0 release. Before the tag is
 > created, test from the reviewed local checkout using
 > `uv tool install --force "<checkout path>"` in the client's launch environment.
 > Install the MCP and Bridge from the same version.
 
 ```text
-Install origin-mcp v0.4.0 on this machine and enable automatic Bridge startup.
+Install origin-mcp v0.5.0 on this machine and enable automatic Bridge startup.
 Identify my MCP client and where it launches stdio servers (Windows or WSL).
 Install missing Git, uv and Python 3.11+ where possible, ensure PATH resolves
 the installed executable, and run in that environment:
-uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.4.0
+uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.5.0
 origin-mcp --version
 
 Identify the intended Windows Origin User Files Folder (%Y) and Apps directory (%@A).
@@ -41,10 +41,10 @@ Configure origin-mcp serve with per-PID discovery; read back and verify its path
 
 Using the same installed version, run this as ONE command with the verified path:
 origin-mcp install-bridge --replace --auto-start --origin-user-files "<verified User Files Folder>"
-Check ok=true, mcp_version=0.4.0, bridge_version=0.4.0, auto_start=true,
+Check ok=true, mcp_version=0.5.0, bridge_version=0.5.0, auto_start=true,
 activation=next_origin_launch, the event file and bridge.ini. Verify no old
 origin-mcp Gallery registration or manual launch files remain.
-Run origin-mcp doctor; verify the expected Bridge version is 0.4.0.
+Run origin-mcp doctor; verify the expected Bridge version is 0.5.0.
 BRIDGE_UNREACHABLE (or an old already-running Bridge) is expected until the next launch.
 Do not close/restart Origin, save or alter an open project, or manually activate
 its current Bridge. If files are locked, report the blocker instead of forcing a restart.
@@ -57,7 +57,7 @@ If an explicit target is unavailable, report the error rather than falling back.
 ## How it works
 
 The recommended installation opts in with `--auto-start`; MCP and the embedded
-Windows Bridge must both be v0.4.0. Origin starts a Bridge in each new window
+Windows Bridge must both be v0.5.0. Origin starts a Bridge in each new window
 using the registered User Files Folder after startup, on its UI thread when idle.
 Existing Origin.ini settings and other startup handlers are preserved.
 The installer checks the actual per-Windows-user LocalApplicationData/OriginLab/Apps
@@ -71,21 +71,23 @@ there is no public Bridge pause command.
 
 ## Upgrade from an older installation
 
-Install the matching v0.4.0 MCP CLI first (the command above replaces the previous
+Install the matching v0.5.0 MCP CLI first (the command above replaces the previous
 tool), remove the old fixed-handshake arguments/environment from the client
 configuration without changing other entries, and replace the old Bridge runtime using
 `install-bridge --replace --auto-start` and the verified User Files Folder path.
 Automatic Bridge startup supports per-PID discovery only; v0.3.0 and its older
-Bridge did not support this workflow. Do not use a pinned legacy handshake or
+Bridge did not support this workflow. When upgrading from v0.4.0, reinstall the
+matching v0.5.0 Windows Bridge and reopen Origin so the native `write_worksheet` RPC
+is available. Do not use a pinned legacy handshake or
 delete another instance's registry file. `origin-mcp doctor` and the server
 stderr identify detectable fixed-handshake configuration.
 
-## Uninstall v0.4.0
+## Uninstall v0.5.0
 
 Give this prompt to the AI that configured your MCP client:
 
 ```text
-Completely uninstall origin-mcp v0.4.0 from my machine.
+Completely uninstall origin-mcp v0.5.0 from my machine.
 Identify the actual installation method, MCP client configuration and Windows
 Origin User Files Folder (%Y) and Apps directory (%@A). Confirm the target
 profile and any other profiles sharing that Apps directory; do not guess.
@@ -123,6 +125,7 @@ replaying stale content. A retained handler or unknown App file is reported
 as incomplete, not silently deleted. If a stopped Bridge handshake remains locked,
 unlock it and retry; only the recorded, unchanged handshake can be removed.
 
-See the [v0.4.0 release notes (draft)](docs/release-notes-v0.4.0.md) for compatibility,
-migration and the remaining release verification gate. The event mechanism is
+See the [v0.5.0 release notes](docs/release-notes-v0.5.0.md) for discovery, bulk-write,
+import/error-capture changes, and upgrade instructions. Earlier installation and migration
+history is in [v0.4.0 release notes](docs/release-notes-v0.4.0.md). The event mechanism is
 documented by [OriginLab](https://docs.originlab.com/labtalk/guide/on-starting-origin/).

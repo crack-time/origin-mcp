@@ -230,7 +230,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             if _parse_version_tuple(hb.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
                 warnings.append(
                     f"Legacy Origin bridge v{hb.bridge_version} detected (pid:{hb.pid}); "
-                    "follow the v0.4.0 installation instructions and reopen Origin."
+                    "follow the v0.5.0 installation instructions and reopen Origin."
                 )
             report["healthy"] = bool(st.connected and st.ui_healthy)
         except OriginMCPError as exc:
@@ -266,7 +266,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         if _parse_version_tuple(inst.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
             warnings.append(
                 f"Legacy Origin bridge v{inst.bridge_version} detected on {inst.instance_id} "
-                f"({inst.project_name}); follow the v0.4.0 installation instructions and reopen "
+                f"({inst.project_name}); follow the v0.5.0 installation instructions and reopen "
                 "that Origin instance for automatic startup."
             )
         if inst.heartbeat.ui_blocked:
