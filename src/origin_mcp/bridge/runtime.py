@@ -294,13 +294,25 @@ class EmbeddedOriginRuntime:
                 not has_num and df_text_code is not None and col_fmt == df_text_code
             )
             py_vals = [("" if col_is_text else math.nan) if v is None else v for v in raw_vals]
+            # Origin 2027 CPyColumn.SetData(data, start) behavior depends on column DataFormat:
+            # - DF_TEXT (1) / DF_TEXT_NUMERIC (9) truncate to `start + len(data)`.
+            # - DF_DOUBLE (0) leaves trailing rows intact beyond `start + len(data)`.
+            # Therefore:
+            # - For `preserve_tail`, merge existing rows after `start + len(data)` first.
+            # - For `clear_target_cols`, clamp via `SetUpperBound(end_row_1based - 1)` so EVERY
+            #   column format shrinks deterministically without literal "--" tail strings.
+            if tail_policy == "preserve_tail" and rows_before > end_row_1based:
+                tail_start0 = start0 + rows_written
+                existing_tail: list[Any] = []
+                with contextlib.suppress(Exception):
+                    existing_tail = list(wks._cgetdata(colobj, tail_start0, -1) or [])
+                if existing_tail:
+                    py_vals = py_vals + existing_tail
             colobj.SetData(py_vals, start0)
-
-            if tail_policy == "clear_target_cols" and rows_before > end_row_1based:
-                tail_count = rows_before - end_row_1based
-                colobj.SetData(
-                    ["" if col_is_text else math.nan] * tail_count, start0 + rows_written
-                )
+            if tail_policy == "clear_target_cols":
+                target_ub = end_row_1based - 1
+                if int(colobj.GetUpperBound()) > target_ub:
+                    colobj.SetUpperBound(target_ub)
 
             if col_spec.get("long_name") is not None:
                 colobj.SetLongName(str(col_spec["long_name"]))

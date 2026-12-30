@@ -549,11 +549,28 @@ def test_embedded_runtime_write_worksheet_in_place_and_tail_policy() -> None:
             self.fmt = 0
 
         def SetData(self, data: list[Any], start: int = 0) -> None:
+            # Matches verified Origin 2027 CPyColumn.SetData per DataFormat:
+            # DF_TEXT (1) / DF_TEXT_NUMERIC (9) truncate; DF_DOUBLE (0) preserves tail.
             end = start + len(data)
+            if self.fmt in (1, 9):
+                prefix = list(self.values[:start])
+                if len(prefix) < start:
+                    prefix.extend([math.nan] * (start - len(prefix)))
+                self.values = prefix + list(data)
+                return
             if len(self.values) < end:
                 self.values.extend([math.nan] * (end - len(self.values)))
             for i, v in enumerate(data):
                 self.values[start + i] = v
+
+        def GetUpperBound(self) -> int:
+            return len(self.values) - 1
+
+        def SetUpperBound(self, ub: int) -> None:
+            if ub < 0:
+                self.values = []
+            else:
+                self.values = self.values[: ub + 1]
 
         def GetDataFormat(self) -> int:
             return self.fmt
@@ -695,10 +712,22 @@ def test_embedded_runtime_write_worksheet_in_place_and_tail_policy() -> None:
     assert out["endpoint_samples"][0] == {"index": 1, "first": 100.0, "mid": 100.0, "last": 200.0}
     assert out["endpoint_samples"][1] == {"index": 2, "first": 1.5, "mid": 1.5, "last": None}
     assert out["endpoint_samples"][2] == {"index": 3, "first": None, "mid": None, "last": None}
-    assert math.isnan(col_a.values[4])
-    assert math.isnan(col_b.values[1]) and math.isnan(col_b.values[4])
     # Existing DF_TEXT column + all-None payload writes "" instead of math.nan (M2).
-    assert col_c.values[:2] == ["", ""]
+    assert col_c.values == ["", ""]
+    # clear_target_cols truncates target columns only (no trailing NaN); col D stays intact.
+    assert col_a.values == [100.0, 200.0]
+    assert math.isnan(col_b.values[1]) and len(col_b.values) == 2
     assert col_d.values == [9.0, 9.0, 9.0, 9.0, 9.0]
     assert col_b.units == "eV"
     assert sheet.designations[0] == "X"
+
+    # preserve_tail merges existing rows after start + len(data) even on truncating DF_TEXT_NUMERIC.
+    col_d.fmt = 9
+    rt.write_worksheet(
+        book_name="Book24",
+        sheet_name="Raw",
+        start_row=2,
+        columns=[{"index": 4, "values": [99.0]}],
+        tail_policy="preserve_tail",
+    )
+    assert col_d.values == [9.0, 99.0, 9.0, 9.0, 9.0]
