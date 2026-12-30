@@ -262,12 +262,12 @@ class FloatingStatusPill:
       (NO ``HWND_TOPMOST``): stays above Origin only, hidden from taskbar/Alt+Tab, never steals
       focus, hides when Origin minimizes, and dies automatically if Origin exits.
     - Explicit x64-safe ``argtypes`` / ``restype`` for every Win32/GDI/DWM function.
-    - Unique per-instance window class name + ``UnregisterClassW`` on teardown so repeated
-      ON/OFF toggles and ``importlib.reload()`` never collide on stale ``WNDPROC`` thunks.
+    - Unique per-instance window class name + ``UnregisterClassW`` on teardown to avoid
+      collisions with stale ``WNDPROC`` thunks.
     - Strong reference to ``WNDPROC`` on ``self`` AND module-level ``_LIVE_PILL_WNDPROCS``
       until ``WM_NCDESTROY``.
     - Thread-safe ``destroy()``: runs directly on Origin's UI thread or posts ``WM_APP_DESTROY``
-      from background threads (e.g. remote ``origin_status(stop_bridge=True)``).
+      from background threads (e.g. internal Bridge teardown during uninstall).
     """
 
     # Window & message constants

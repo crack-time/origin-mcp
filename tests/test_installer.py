@@ -46,8 +46,9 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     apps_dir = tmp_path / "Apps"
     res = install_bridge_apps(apps_dir, port=47699)
     assert res.app_dir == apps_dir / APP_NAME
-    assert res.opx_list_path == apps_dir / "OPXList.xml"
-    assert not res.opx_list_path.exists()  # no new Gallery registry on fresh install
+    opx = apps_dir / "OPXList.xml"
+    assert res.opx_list_path is None
+    assert not opx.exists()  # no new Gallery registry on fresh install
     assert res.removed_paths == []
     raw_ini = (res.app_dir / BRIDGE_MANIFEST).read_bytes()
     assert raw_ini.startswith(codecs.BOM_UTF16_LE)
@@ -76,7 +77,7 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     root.append(ET.Element("Package", {"Label": "Stats Advisor", "PkgID": "455"}))
     for label, pid in ((APP_NAME, 98700), (START_APP_NAME, 98701), (STOP_APP_NAME, 98702)):
         root.append(_legacy_package(label, pid))
-    ET.ElementTree(root).write(res.opx_list_path, encoding="utf-8", xml_declaration=True)
+    ET.ElementTree(root).write(opx, encoding="utf-8", xml_declaration=True)
     for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
         (res.app_dir / name).write_text("legacy")
     for name in (START_APP_NAME, STOP_APP_NAME):
@@ -87,10 +88,10 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     real_replace = os.replace
 
     def fail_registry_replace(src: Path, dst: Path) -> None:
-        if Path(dst) == res.opx_list_path:
-            newer = ET.parse(res.opx_list_path)
+        if Path(dst) == opx:
+            newer = ET.parse(opx)
             newer.getroot().append(ET.Element("Package", {"Label": "Concurrent", "PkgID": "456"}))
-            newer.write(res.opx_list_path, encoding="utf-8")
+            newer.write(opx, encoding="utf-8")
             raise PermissionError("Windows sharing conflict")
         real_replace(src, dst)
 
@@ -99,14 +100,15 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
         with pytest.raises(OriginMCPError, match="sharing conflict"):
             install_bridge_apps(apps_dir, replace=True, port=47631)
     assert (res.app_dir / "toggle_bridge.py").exists()
-    assert "Concurrent" in res.opx_list_path.read_text()
+    assert "Concurrent" in opx.read_text()
     res2 = install_bridge_apps(apps_dir, replace=True, port=47631)
+    assert res2.opx_list_path == opx
     assert len(res2.removed_paths) == 5
     for name in (START_APP_NAME, STOP_APP_NAME):
         assert not (apps_dir / name).exists() and not (apps_dir / f"{name}.opx").exists()
     for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
         assert not (res2.app_dir / name).exists()
-    after = ET.parse(res2.opx_list_path)
+    after = ET.parse(opx)
     assert [p.attrib["Label"] for p in after.getroot().findall("Package")] == [
         "Stats Advisor",
         "Concurrent",
@@ -114,12 +116,52 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     # A foreign package with a colliding label must never be removed.
     foreign = ET.SubElement(after.getroot(), "Package", {"Label": APP_NAME, "PkgID": "44"})
     foreign.set("Other", "keep")
-    after.write(res2.opx_list_path, encoding="utf-8")
-    original = res2.opx_list_path.read_bytes()
+    after.write(opx, encoding="utf-8")
+    original = opx.read_bytes()
     with pytest.raises(OriginMCPError, match="Cannot verify ownership"):
         install_bridge_apps(apps_dir, replace=True)
-    assert res2.opx_list_path.read_bytes() == original
+    assert opx.read_bytes() == original
     assert (res2.app_dir / BRIDGE_MANIFEST).exists()
+
+
+@pytest.mark.parametrize(
+    ("encoding", "bom"),
+    [("utf-8", b""), ("utf-16-le", codecs.BOM_UTF16_LE), ("utf-16-be", codecs.BOM_UTF16_BE)],
+)
+def test_gallery_cleanup_preserves_document_metadata(
+    tmp_path: Path, encoding: str, bom: bytes
+) -> None:
+    apps = tmp_path / "Apps"
+    apps.mkdir()
+    opx = apps / "OPXList.xml"
+    declared = "UTF-8" if encoding == "utf-8" else "UTF-16"
+    header = (
+        f'<?xml version="1.0" encoding="{declared}" standalone="yes"?>\r\n'
+        "<!-- 外部注释 before -->\r\n<?origin-before preserve-me?>\r\n"
+        '<!DOCTYPE OriginStorage [<!ENTITY user "unrelated">]>\r\n'
+        '<OriginStorage xmlns:dt="urn:schemas-microsoft-com:datatypes" Version="7">\r\n'
+    )
+    owned = (
+        f'<Package Label="{APP_NAME}" PkgID="98700">'
+        "<Package><Author>origin-mcp</Author></Package></Package>"
+    )
+    other = (
+        "\r\n<!-- inner comment --><?inner metadata?>\r\n"
+        '<Package Label="Foreign" PkgID="300" dt:dt="bin.base64">'
+        "<Data>&user;</Data></Package>\r\n"
+        '<Metadata Value="keep this" />\r\n'
+    )
+    legacy = (
+        f'<Package Label="{START_APP_NAME}" PkgID="98701">'
+        "<Package><Author>origin-mcp</Author></Package></Package >"
+    )
+    trailer = "\r\n</OriginStorage>\r\n<?origin-after keep?>\r\n<!-- after -->\r\n"
+    original = header + owned + other + legacy + trailer
+    opx.write_bytes(bom + original.encode(encoding))
+    res = install_bridge_apps(apps, replace=True)
+    assert res.opx_list_path == opx
+    assert opx.read_bytes() == bom + (header + other + trailer).encode(encoding)
+    assert [p.get("Label") for p in ET.parse(opx).getroot().findall("Package")] == ["Foreign"]
 
 
 def test_deployed_bridge_package_has_zero_third_party_dependencies(tmp_path: Path) -> None:
@@ -229,6 +271,7 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     assert cli_main([*base, "--auto-start", "--origin-user-files", str(uff)]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["auto_start"] is True
+    assert payload["opx_list_path"] is None
     assert payload["mcp_version"] == payload["bridge_version"] == "0.4.0"
     assert payload["activation"] == "next_origin_launch"
     assert payload["origin_user_files"] == str(uff)
@@ -459,11 +502,13 @@ def test_enable_reports_ini_sharing_conflict_without_replaying_snapshot(
 
 
 @pytest.mark.parametrize("concurrent_edit", [False, True])
+@pytest.mark.parametrize("initially_bound", [False, True])
 def test_revoke_reports_ini_write_failure_before_handler_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     concurrent_edit: bool,
+    initially_bound: bool,
 ) -> None:
     apps = tmp_path / "Apps"
     uff = tmp_path / "User Files"
@@ -476,6 +521,10 @@ def test_revoke_reports_ini_write_failure_before_handler_cleanup(
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    binding = apps / BINDING_FILE
+    if not initially_bound:
+        binding.unlink()  # represent an installation predating the profile binding
+    prior_binding = binding.read_bytes() if initially_bound else None
     event = uff / EVENT_FILE
     registered_ini, handler = ini.read_bytes(), event.read_bytes()
     added_event = b"Ogs4=ConcurrentEvent\n" if concurrent_edit else b""
@@ -506,6 +555,9 @@ def test_revoke_reports_ini_write_failure_before_handler_cleanup(
     assert attempts == 1
     assert ini.read_bytes() == registered_ini + added_event
     assert event.read_bytes() == handler
+    assert binding.exists() is initially_bound
+    if initially_bound:
+        assert binding.read_bytes() == prior_binding
     assert not list(uff.glob(".Origin.ini-*.tmp"))
 
     # A fresh explicit retry must use the current INI and preserve both events.
@@ -516,6 +568,7 @@ def test_revoke_reports_ini_write_failure_before_handler_cleanup(
     assert not (apps / APP_NAME).exists()
     assert ini.read_bytes() == original_ini + added_event
     assert not event.exists()
+    assert not binding.exists()
 
 
 def test_fresh_autostart_rejects_case_only_apps_alias_before_creation(

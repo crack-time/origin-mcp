@@ -1102,8 +1102,8 @@ class OriginBridgeClient:
                 },
                 hint=(
                     "Origin is alive but its UI thread is blocked (typically by a modal dialog). "
-                    "Dismiss the dialog in Origin, then retry or call "
-                    "origin_status(stop_bridge=True) before closing Origin."
+                    "Dismiss the dialog in Origin, then retry. Save any project changes "
+                    "and close Origin normally if needed; reopening starts the Bridge."
                 ),
             ) from exc
 

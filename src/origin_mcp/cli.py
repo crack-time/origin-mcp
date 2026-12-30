@@ -101,7 +101,11 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
         "runtime_mode": detect_runtime_mode(),
         "apps_dir": str(result.apps_dir) if result.app_refreshed else None,
         "app_dir": str(result.app_dir) if result.app_refreshed else None,
-        "opx_list_path": str(result.opx_list_path) if result.app_refreshed else None,
+        "opx_list_path": (
+            str(result.opx_list_path)
+            if result.app_refreshed and result.opx_list_path is not None
+            else None
+        ),
         "app_refreshed": result.app_refreshed,
         "startup_event_retained": result.startup_event_retained,
         "removed_paths": [str(p) for p in result.removed_paths],

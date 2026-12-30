@@ -609,8 +609,8 @@ class OriginBridgeServer:
                 details=details,
                 hint=(
                     "Origin's UI thread appears blocked (commonly by a modal dialog). "
-                    "Dismiss any open dialog in Origin, then retry or call "
-                    "origin_status(stop_bridge=True) before closing Origin."
+                    "Dismiss any open dialog in Origin, then retry. Save any project "
+                    "changes and close Origin normally if needed; reopening starts the Bridge."
                 ),
             ) from exc
         except WireError:

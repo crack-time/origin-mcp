@@ -333,8 +333,6 @@ def uninstall_bridge_apps(
             step = "scope"
         # Fail closed before changing a shared installation used by another profile.
         _scoped_instances(client, origin_user_files, apps_dir)
-        if installation.state is None and apps_dir.is_dir():
-            installation.reserve(origin_user_files)
         steps[step] = "complete"
         step = "startup_registration"
         event, retained = revoke_bridge_autostart(origin_user_files)
@@ -343,6 +341,10 @@ def uninstall_bridge_apps(
         steps[step] = "complete"
         steps["startup_handler"] = "failed" if retained else "complete"
         step = "running_bridges"
+        # Only reserve after successful revocation. An unbound profile whose
+        # INI is locked has no new uninstall progress to persist.
+        if installation.state is None and apps_dir.is_dir():
+            installation.reserve(origin_user_files)
         for instance in _scoped_instances(client, origin_user_files, apps_dir):
             _stop_scoped_instance(installation, client, instance, report)
         if _scoped_instances(client, origin_user_files, apps_dir):

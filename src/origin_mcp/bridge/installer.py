@@ -10,6 +10,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
+from xml.parsers import expat
 
 from origin_mcp.bridge.autostart import _atomic_write, prepare_autostart
 from origin_mcp.bridge.installation import Installation
@@ -32,7 +33,6 @@ APP_PKG_ID = 98700
 START_APP_NAME = "Origin MCP Bridge Start"
 STOP_APP_NAME = "Origin MCP Bridge Stop"
 _BRIDGE_MODULES = ("__init__.py", "wire.py", "runtime.py", "dispatcher.py", "ux.py", "server.py")
-_DT_NS = "urn:schemas-microsoft-com:datatypes"
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ class InstallResult:
 
     apps_dir: Path
     app_dir: Path
-    opx_list_path: Path
+    opx_list_path: Path | None
     removed_paths: list[Path] = field(default_factory=list)
     created_files: list[Path] = field(default_factory=list)
     auto_start: bool | None = None
@@ -129,13 +129,65 @@ def _rewrite_bridge_imports(source: str) -> str:
     return source.replace("from origin_mcp.bridge.", "from origin_mcp_bridge.")
 
 
-def remove_gallery_registration(apps_dir: Path, *, include_legacy: bool = False) -> Path:
+def _remove_package_ranges(original: bytes, managed: set[int], count: int) -> bytes:
+    """Delete verified direct Package elements without reserializing any other XML bytes."""
+    if original.startswith((codecs.BOM_UTF16_LE, b"<\x00")):
+        encoding = "utf-16-le"
+    elif original.startswith((codecs.BOM_UTF16_BE, b"\x00<")):
+        encoding = "utf-16-be"
+    else:
+        # ASCII markup occupies one byte in UTF-8 and other supported single-byte encodings.
+        encoding = "ascii"
+    opening = "<Package".encode(encoding)
+    closing = "</Package".encode(encoding)
+    delimiter = ">".encode(encoding)
+    parser = expat.ParserCreate(namespace_separator="}")
+    depth = 0
+    index = 0
+    start: int | None = None
+    ranges: list[tuple[int, int]] = []
+
+    def on_start(name: str, attrs: dict[str, str]) -> None:
+        nonlocal depth, index, start
+        if depth == 1 and name == "Package":
+            if index in managed:
+                start = parser.CurrentByteIndex
+                if not original.startswith(opening, start):
+                    raise ValueError("Cannot locate original Gallery package markup")
+            index += 1
+        depth += 1
+
+    def on_end(name: str) -> None:
+        nonlocal depth, start
+        depth -= 1
+        if depth != 1 or name != "Package" or start is None:
+            return
+        end_start = parser.CurrentByteIndex
+        # An owned package contains an Author child, so it cannot be self-closing.
+        if not original.startswith(closing, end_start):
+            raise ValueError("Cannot locate original Gallery package closing markup")
+        end = original.index(delimiter, end_start + len(closing)) + len(delimiter)
+        ranges.append((start, end))
+        start = None
+
+    parser.StartElementHandler = on_start
+    parser.EndElementHandler = on_end
+    parser.Parse(original, True)
+    if index != count or len(ranges) != len(managed):
+        raise ValueError("Gallery package ranges do not match verified entries")
+    updated = original
+    for first, last in reversed(ranges):
+        updated = updated[:first] + updated[last:]
+    return updated
+
+
+def remove_gallery_registration(apps_dir: Path, *, include_legacy: bool = False) -> Path | None:
     """Remove only origin-mcp Gallery registrations; never create or replay the registry."""
     opx = apps_dir / "OPXList.xml"
     try:
         info = opx.lstat()
     except FileNotFoundError:
-        return opx
+        return None
     if not stat.S_ISREG(info.st_mode) or (
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     ):
@@ -147,8 +199,9 @@ def remove_gallery_registration(apps_dir: Path, *, include_legacy: bool = False)
         if root.tag != "OriginStorage":
             raise ValueError("Unexpected OPXList.xml root")
         labels = {APP_NAME: APP_PKG_ID, START_APP_NAME: 98701, STOP_APP_NAME: 98702}
-        managed = []
-        for package in root.findall("Package"):
+        managed: set[int] = set()
+        packages = root.findall("Package")
+        for index, package in enumerate(packages):
             label = package.get("Label", "")
             if label not in labels:
                 continue
@@ -159,20 +212,14 @@ def remove_gallery_registration(apps_dir: Path, *, include_legacy: bool = False)
                 or package.findtext("Package/Author") != "origin-mcp"
             ):
                 raise ValueError(f"Cannot verify ownership of Gallery registration {label!r}")
-            managed.append(package)
+            managed.add(index)
         if not managed:
             return opx
-        for package in managed:
-            root.remove(package)
-        ET.register_namespace("dt", _DT_NS)
-        encoding = (
-            "utf-16" if original.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8"
-        )
-        updated = ET.tostring(root, encoding=encoding, xml_declaration=True)
+        updated = _remove_package_ranges(original, managed, len(packages))
         if opx.read_bytes() != original:
             raise ValueError("OPXList.xml changed; refusing to overwrite")
         _atomic_write(opx, updated, retry=False)
-    except (OSError, ET.ParseError, ValueError, UnicodeError) as exc:
+    except (OSError, ET.ParseError, expat.ExpatError, ValueError, UnicodeError) as exc:
         raise OriginMCPError(
             ErrorCode.PATH_STAGING_ERROR,
             f"Could not remove old Gallery registration: {exc}",
