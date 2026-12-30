@@ -158,7 +158,9 @@ class AutostartPlan:
                 _atomic_write(self.event, _EVENT_BYTES)
             try:
                 if self.updated_ini != self.original_ini:
-                    _atomic_write(self.ini, self.updated_ini)
+                    # As for revocation, never replay an INI snapshot after a
+                    # sharing violation. An explicit retry reads the latest INI.
+                    _atomic_write(self.ini, self.updated_ini, retry=False)
             except BaseException:
                 if self.original_event is None:
                     with contextlib.suppress(OSError):

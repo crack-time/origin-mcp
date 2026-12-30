@@ -377,6 +377,71 @@ def test_revoke_keeps_locked_managed_script_but_removes_registration(
     assert event.read_bytes() == original_event
 
 
+def test_enable_reports_ini_sharing_conflict_without_replaying_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    apps = tmp_path / "Apps"
+    uff = tmp_path / "User Files"
+    uff.mkdir()
+    ini = uff / "Origin.ini"
+    original_ini = b"[Config]\nOgs1=UserEvent\nOgs3=OtherEvent\n"
+    ini.write_bytes(original_ini)
+    concurrent_ini = original_ini + b"Ogs7=ConcurrentUserEvent\n"
+    event = uff / EVENT_FILE
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    original_replace = os.replace
+    attempts = 0
+
+    def fail_first_ini_replace(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        if Path(dst) == ini:
+            attempts += 1
+            if attempts == 1:
+                # A competing writer saves another event while replacement is
+                # blocked, then releases its lock.
+                ini.write_bytes(concurrent_ini)
+                raise PermissionError("INI sharing violation")
+        original_replace(src, dst)
+
+    cmd = [
+        "install-bridge",
+        "--apps-dir",
+        str(apps),
+        "--replace",
+        "--auto-start",
+        "--origin-user-files",
+        str(uff),
+    ]
+    with monkeypatch.context() as locked:
+        locked.setattr(os, "replace", fail_first_ini_replace)
+        assert cli_main(cmd) == 1
+    captured = capsys.readouterr()
+    err = json.loads(captured.err)
+    assert (
+        not err["ok"] and "Could not update Origin startup registration" in err["error"]["message"]
+    )
+    assert "retry" in err["error"]["hint"]
+    assert not captured.out
+    assert attempts == 1
+    assert ini.read_bytes() == concurrent_ini
+    assert not event.exists()
+    assert not list(uff.glob(".Origin.ini-*.tmp"))
+
+    # Re-run the same command with the lock released. It must read the latest
+    # INI, add precisely one managed startup event and preserve every other one.
+    assert cli_main(cmd) == 0
+    enabled = json.loads(capsys.readouterr().out)
+    assert enabled["ok"] and enabled["auto_start"] is True
+    expected = concurrent_ini.replace(b"[Config]\n", f"[Config]\nOgs2 = {EVENT_NAME}\n".encode())
+    assert ini.read_bytes() == expected
+    assert event.is_file()
+    assert cli_main(cmd) == 0
+    capsys.readouterr()
+    assert ini.read_bytes() == expected
+
+
 @pytest.mark.parametrize("concurrent_edit", [False, True])
 def test_revoke_reports_ini_write_failure_before_handler_cleanup(
     tmp_path: Path,
