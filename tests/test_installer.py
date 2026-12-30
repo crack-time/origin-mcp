@@ -26,6 +26,7 @@ from origin_mcp.bridge.installer import (
     START_APP_NAME,
     STOP_APP_NAME,
     install_bridge_apps,
+    revoke_bridge_autostart,
 )
 from origin_mcp.bridge.wire import BRIDGE_VERSION, PROTOCOL_VERSION
 from origin_mcp.cli import main as cli_main
@@ -171,6 +172,7 @@ def test_auto_start_profile_registration_preserves_unrelated_settings(
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     uff = tmp_path / "User Files"
     uff.mkdir()
     ini = uff / "Origin.ini"
@@ -201,9 +203,8 @@ def test_auto_start_profile_registration_preserves_unrelated_settings(
     assert ini.read_bytes() == updated
     install_bridge_apps(apps, replace=True)  # routine updates must retain the explicit opt-in
     assert ini.read_bytes() == updated and event.exists()
-    disabled = install_bridge_apps(apps, replace=True, auto_start=False, origin_user_files=uff)
-    assert disabled.auto_start is False and not disabled.app_refreshed
-    assert disabled.startup_event_retained is False
+    event_path, retained = revoke_bridge_autostart(uff)
+    assert event_path == event and retained is False
     assert not event.exists() and ini.read_bytes() == original_bytes
     assert existing.read_bytes() == b"// user-owned events"
 
@@ -225,20 +226,21 @@ def test_auto_start_refuses_unverified_profile_and_unowned_event(tmp_path: Path)
         install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
     # An unknown file never blocks revocation of our named registration.
     ini.write_bytes(b"[Config]\r\nOgs1=UserEvent\r\nOgs2=OriginMCPBridgeAutoStart\r\n")
-    result = install_bridge_apps(apps, auto_start=False, origin_user_files=uff)
-    assert result.auto_start is False and result.startup_event_retained is True
+    event_path, retained = revoke_bridge_autostart(uff)
+    assert event_path == event and retained is True
     assert event.read_bytes() == b"// not ours"
     assert ini.read_bytes() == b"[Config]\r\nOgs1=UserEvent\r\n"
     assert not apps.exists()
 
 
-def test_cli_auto_start_opt_in_and_opt_out(
+def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     apps = tmp_path / "Apps"
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     uff = tmp_path / "User Files"
     uff.mkdir()
     ini = uff / "Origin.ini"
@@ -254,19 +256,44 @@ def test_cli_auto_start_opt_in_and_opt_out(
     assert cli_main(base) == 0
     assert json.loads(capsys.readouterr().out)["auto_start"] is None
     assert (uff / EVENT_FILE).exists()
-    # A broken OPXList would fail any refresh. Revocation does not touch it.
+    # The safe INI revocation is independent of the Gallery registry. A partial
+    # uninstall reports failure and keeps the CLI available for retry.
     opx = apps / "OPXList.xml"
+    saved_opx = opx.read_bytes()
     opx.write_bytes(b"not xml")
-    monkeypatch.setenv("ORIGIN_MCP_APPS_DIR", str(tmp_path / "mismatched Apps"))
-    assert cli_main(["install-bridge", "--no-auto-start", "--origin-user-files", str(uff)]) == 0
-    revoked = json.loads(capsys.readouterr().out)
-    assert revoked["auto_start"] is False and revoked["app_refreshed"] is False
-    assert revoked["mcp_version"] == "0.4.0" and revoked["bridge_version"] is None
-    assert revoked["activation"] == "next_origin_launch"
-    assert revoked["startup_event_retained"] is False
+    cmd = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
+    assert cli_main(cmd) == 1
+    revoked = json.loads(capsys.readouterr().err)
+    assert revoked["failed_step"] == "app_registration"
+    assert revoked["steps"]["startup_registration"] == "complete"
+    assert revoked["steps"]["startup_handler"] == "complete"
+    assert revoked["steps"]["bridge_files"] == "pending"
+    assert revoked["client_config"] == revoked["mcp_package"] == "pending"
     assert opx.read_bytes() == b"not xml"
     assert ini.read_text(encoding="utf-8") == "[Config]\nOgs1=Existing\n"
     assert not (uff / EVENT_FILE).exists()
+    assert (apps / APP_NAME).exists()
+
+    # Repair the registry and retry. Unrelated Gallery registration and files
+    # remain, the managed App is gone, and another uninstall is idempotent.
+    opx.write_bytes(saved_opx)
+    tree = ET.parse(opx)
+    tree.getroot().append(ET.Element("Package", {"Label": "OtherApp", "PkgID": "455"}))
+    tree.write(opx, encoding="utf-8")
+    other = apps / "OtherApp"
+    other.mkdir()
+    (other / "data.txt").write_text("preserve")
+    assert cli_main(cmd) == 0
+    removed = json.loads(capsys.readouterr().out)
+    assert removed["ok"] and all(v == "complete" for v in removed["steps"].values())
+    assert not (apps / APP_NAME).exists()
+    assert (other / "data.txt").read_text() == "preserve"
+    assert [p.attrib["Label"] for p in ET.parse(opx).getroot().findall("Package")] == ["OtherApp"]
+    assert cli_main(cmd) == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+    with pytest.raises(SystemExit) as rejected:
+        cli_main(["install-bridge", "--no-auto-start"])
+    assert rejected.value.code == 2
 
 
 def test_auto_start_apps_mismatch_legacy_pins_and_invalid_port_are_preflight_errors(
@@ -282,6 +309,7 @@ def test_auto_start_apps_mismatch_legacy_pins_and_invalid_port_are_preflight_err
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: correct)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     base = ["install-bridge", "--auto-start", "--origin-user-files", str(uff)]
     assert cli_main([*base, "--apps-dir", str(wrong)]) == 1
     err = json.loads(capsys.readouterr().err)["error"]
@@ -321,6 +349,7 @@ def test_revoke_keeps_locked_managed_script_but_removes_registration(
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
     event = uff / EVENT_FILE
     original_event = event.read_bytes()
@@ -369,12 +398,18 @@ def test_revoke_keeps_locked_managed_script_but_removes_registration(
             if lock_kind == "read":
                 lock.setattr(Path, "read_bytes", locked_read)
             lock.setattr(Path, "unlink", locked_unlink)
-        assert cli_main(["install-bridge", "--no-auto-start", "--origin-user-files", str(uff)]) == 0
-        revoked = json.loads(capsys.readouterr().out)
-        assert revoked["auto_start"] is False and revoked["startup_event_retained"] is True
-        assert revoked["app_refreshed"] is False and event.exists()
+        cmd = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
+        assert cli_main(cmd) == 1
+        revoked = json.loads(capsys.readouterr().err)
+        assert revoked["steps"]["startup_registration"] == "complete"
+        assert revoked["failed_step"] == "startup_handler"
+        assert revoked["startup_event_retained"] is True
+        assert event.exists() and (apps / APP_NAME).exists()
         assert ini.read_bytes() == original_ini
     assert event.read_bytes() == original_event
+    assert cli_main(cmd) == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+    assert not event.exists() and not (apps / APP_NAME).exists()
 
 
 def test_enable_reports_ini_sharing_conflict_without_replaying_snapshot(
@@ -391,6 +426,7 @@ def test_enable_reports_ini_sharing_conflict_without_replaying_snapshot(
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     original_replace = os.replace
     attempts = 0
 
@@ -458,6 +494,7 @@ def test_revoke_reports_ini_write_failure_before_handler_cleanup(
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
     event = uff / EVENT_FILE
     registered_ini, handler = ini.read_bytes(), event.read_bytes()
@@ -477,7 +514,7 @@ def test_revoke_reports_ini_write_failure_before_handler_cleanup(
             raise PermissionError("INI sharing violation")
         original_replace(src, dst)
 
-    cmd = ["install-bridge", "--no-auto-start", "--origin-user-files", str(uff)]
+    cmd = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
     with monkeypatch.context() as locked:
         locked.setattr(os, "replace", fail_first_replace)
         assert cli_main(cmd) == 1
@@ -494,8 +531,9 @@ def test_revoke_reports_ini_write_failure_before_handler_cleanup(
     # A fresh explicit retry must use the current INI and preserve both events.
     assert cli_main(cmd) == 0
     revoked = json.loads(capsys.readouterr().out)
-    assert revoked["auto_start"] is False
+    assert revoked["steps"]["startup_registration"] == "complete"
     assert revoked["startup_event_retained"] is False
+    assert not (apps / APP_NAME).exists()
     assert ini.read_bytes() == original_ini + added_event
     assert not event.exists()
 
@@ -513,6 +551,7 @@ def test_fresh_autostart_rejects_case_only_apps_alias_before_creation(
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: correct)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     base = ["install-bridge", "--auto-start", "--origin-user-files", str(uff)]
     assert not correct.exists() and not wrong.exists()
     # Case-only mismatch must not create any App files or register the hook.
@@ -552,6 +591,7 @@ def test_existing_apps_alias_uses_confirmed_runtime_directory(
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: correct)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     result = install_bridge_apps(alias, auto_start=True, origin_user_files=uff)
     assert result.apps_dir == correct.resolve()
     assert (correct / APP_NAME / "autostart_bridge.py").is_file()
@@ -571,3 +611,113 @@ def test_release_metadata_and_cli_versions_match(capsys: pytest.CaptureFixture[s
         cli_main(["--version"])
     assert version_exit.value.code == 0
     assert capsys.readouterr().out.strip() == f"origin-mcp {__version__}"
+
+
+@pytest.mark.parametrize("locked_step", ["app_registration", "bridge_files"])
+def test_uninstall_partial_cleanup_can_retry_preserving_other_apps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    locked_step: str,
+) -> None:
+    apps, uff = tmp_path / "Apps", tmp_path / "User Files"
+    uff.mkdir()
+    ini = uff / "Origin.ini"
+    original = b"[Config]\nOgs1=OtherEvent\n"
+    ini.write_bytes(original)
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    installed = install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    opx = apps / "OPXList.xml"
+    tree = ET.parse(opx)
+    tree.getroot().append(ET.Element("Package", {"Label": "OtherApp", "PkgID": "555"}))
+    tree.write(opx, encoding="utf-8")
+    real_replace, real_unlink = os.replace, Path.unlink
+    calls = 0
+
+    def locked_replace(src: Path, dst: Path) -> None:
+        nonlocal calls
+        if Path(dst) == opx:
+            calls += 1
+            newer = ET.parse(opx)
+            newer.getroot().append(ET.Element("Package", {"Label": "Concurrent", "PkgID": "556"}))
+            newer.write(opx, encoding="utf-8")
+            raise PermissionError("sharing conflict")
+        real_replace(src, dst)
+
+    def locked_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == installed.app_dir / "toggle_bridge.py":
+            raise PermissionError("sharing conflict")
+        real_unlink(path, *args, **kwargs)
+
+    cmd = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
+    with monkeypatch.context() as locked:
+        if locked_step == "app_registration":
+            locked.setattr(os, "replace", locked_replace)
+        else:
+            locked.setattr(Path, "unlink", locked_unlink)
+        assert cli_main(cmd) == 1
+    partial = json.loads(capsys.readouterr().err)
+    assert partial["failed_step"] == locked_step
+    assert partial["steps"]["startup_registration"] == "complete"
+    assert partial["client_config"] == partial["mcp_package"] == "pending"
+    assert ini.read_bytes() == original
+    assert (installed.app_dir / "package.ini").exists()
+    if locked_step == "app_registration":
+        assert calls == 1
+        assert "Concurrent" in opx.read_text()
+    assert cli_main(cmd) == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+    assert not installed.app_dir.exists()
+    labels = [p.get("Label") for p in ET.parse(opx).getroot().findall("Package")]
+    assert labels == (
+        ["OtherApp", "Concurrent"] if locked_step == "app_registration" else ["OtherApp"]
+    )
+
+
+def test_uninstall_retains_dangling_startup_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    apps, uff = tmp_path / "Apps", tmp_path / "User Files"
+    uff.mkdir()
+    ini = uff / "Origin.ini"
+    original = b"[Config]\nOgs1=OtherEvent\n"
+    ini.write_bytes(original)
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    event = uff / EVENT_FILE
+    event.unlink()
+    try:
+        event.symlink_to(uff / "missing")
+    except OSError:
+        pytest.skip("symlink unavailable")
+    _, retained = revoke_bridge_autostart(uff)
+    assert retained and event.is_symlink() and ini.read_bytes() == original
+
+
+def test_uninstall_preserves_unrecognized_app_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    apps, uff = tmp_path / "Apps", tmp_path / "User Files"
+    uff.mkdir()
+    ini = uff / "Origin.ini"
+    original = b"[Config]\nOgs1=OtherEvent\n"
+    ini.write_bytes(original)
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    installed = install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    user_file = installed.app_dir / "notes.txt"
+    user_file.write_bytes(b"user content")
+    cmd = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
+    assert cli_main(cmd) == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["failed_step"] == "bridge_files"
+    assert user_file.read_bytes() == b"user content"
+    assert (installed.app_dir / "package.ini").exists()
+    assert ini.read_bytes() == original

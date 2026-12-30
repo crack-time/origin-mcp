@@ -1246,3 +1246,76 @@ def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
     finally:
         stop_bridge()
         srv_a.stop()
+
+
+@pytest.mark.parametrize("shared_apps", [False, True])
+def test_uninstall_stops_only_bridges_in_the_verified_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shared_apps: bool,
+) -> None:
+    from origin_mcp import paths as paths_mod
+
+    apps, uff = tmp_path / "Apps", tmp_path / "User Files"
+    other_apps = apps if shared_apps else tmp_path / "Other Apps"
+    other_uff = tmp_path / "Other Profile"
+    uff.mkdir()
+    other_uff.mkdir()
+    other_apps.mkdir(exist_ok=True)
+    ini = uff / "Origin.ini"
+    original = b"[Config]\nOgs1=UserEvent\n"
+    ini.write_bytes(original)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    before = ini.read_bytes()
+
+    class ProfileRuntime(_ProjectMockRuntime):
+        def __init__(self, project: str, profile: Path, app_dir: Path) -> None:
+            super().__init__(project)
+            self.profile, self.app_dir = profile, app_dir
+
+        def eval_str(self, expr: str) -> str:
+            return {"%Y": str(self.profile), "%@A": str(self.app_dir)}.get(expr, "")
+
+    instances = tmp_path / "Temp" / "origin-mcp" / "instances"
+    a, _, _ = _start_mock_instance(
+        instances,
+        pid=30101,
+        project_path="A.opju",
+        runtime=ProfileRuntime("A.opju", uff, apps),
+        automatic=True,
+    )
+    b, _, _ = _start_mock_instance(
+        instances,
+        pid=30102,
+        project_path="B.opju",
+        runtime=ProfileRuntime("B.opju", other_uff, other_apps),
+        automatic=True,
+    )
+    try:
+        rc = cli_main(
+            ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
+        )
+        captured = capsys.readouterr()
+        if shared_apps:
+            assert rc == 1
+            err = json.loads(captured.err)
+            assert err["failed_step"] == "scope"
+            assert "shared Apps directory" in err["error"]["message"]
+            assert a.is_running and b.is_running and ini.read_bytes() == before
+            assert (apps / APP_NAME).is_dir()
+        else:
+            assert rc == 0, captured.err
+            report = json.loads(captured.out)
+            assert report["stopped_pids"] == [30101]
+            assert not (instances / "bridge-30101.json").exists()
+            assert (instances / "bridge-30102.json").exists()
+            assert b.is_running and ini.read_bytes() == original
+            assert not (apps / APP_NAME).exists()
+    finally:
+        a.stop()
+        b.stop()

@@ -73,25 +73,47 @@ Bridge did not support this workflow. Do not use a pinned legacy handshake or
 delete another instance's registry file. `origin-mcp doctor` and the server
 stderr identify detectable fixed-handshake configuration.
 
-## Stop or revoke automatic startup
+## Uninstall v0.4.0
 
-To stop only a currently running Bridge, verify the intended project and call
-`origin_status(target="pid:<pid>", stop_bridge=True)`. The same process will not
-automatically restart it. The next Origin launch will still auto-start while
-the profile is enabled.
+Give this prompt to the AI that configured your MCP client:
 
-To disable automatic startup or before uninstalling, revoke the startup registration:
+```text
+Completely uninstall origin-mcp v0.4.0 from my machine.
+Identify the actual installation method, MCP client configuration and Windows
+Origin User Files Folder (%Y) and Apps directory (%@A). Confirm the target
+profile and any other profiles sharing that Apps directory; do not guess.
+Use the same Windows/WSL environment and registry/temp settings as installation.
+Do not close Origin, save projects, stop unrelated Bridges, or delete any other
+MCP service, App or configuration.
 
-```powershell
-origin-mcp install-bridge --no-auto-start --origin-user-files "C:\path\to\User Files"
+1. While the origin-mcp CLI is still available, run:
+origin-mcp uninstall-bridge --origin-user-files "<verified User Files Folder>"
+If necessary pass --apps-dir "<verified Apps directory>". Remove only the
+managed startup registration, startup handler, Gallery entry and Bridge files;
+stop only Bridges whose actual %Y and %@A match the target. Inspect the JSON
+steps and ok=true. On any failure, report which steps succeeded and failed,
+preserve the CLI and client entry, resolve the blocker and retry the same
+command. Never force a restart or remove unrelated files.
+2. Only after Bridge cleanup succeeds, remove the exact origin-mcp service
+entry from the actual MCP client configuration (preserve every other service
+and setting). Read back the configuration and restart only the MCP session
+if necessary. If this fails, keep the CLI and report the partial result.
+3. Uninstall the MCP package using its original installation method. For uv tool:
+uv tool uninstall origin-mcp
+Verify the tool is absent (uv tool list and executable resolution in the
+original environment), the MCP entry is gone, and the Bridge files and startup
+and Gallery registrations are absent. Report each step.
+At the next normal Origin launch, verify no Bridge starts for that profile.
 ```
 
-This does not refresh/reinstall the App, close any Origin window, or stop a live
-Bridge. `auto_start: false` and `app_refreshed: false` confirm the registration
-was revoked even if OPXList.xml is damaged. If an unrecognized or locked event
-file remains, `startup_event_retained: true` reports it is no longer registered.
-Other Origin startup events are untouched. If Origin.ini is locked, revocation
-reports failure without retrying a stale snapshot. Retry after the lock is released.
+Apps are shared by Origin profiles of the same Windows user. A connected
+different profile using the same directory, or an unreachable registry entry
+that prevents safe scope verification, blocks cleanup; resolve it before
+retrying. Uninstallation does not remove Origin or its projects. If an open
+Gallery still caches its entry, verify it on the next normal launch, without
+forcing Origin to close. A locked INI or Gallery registry fails without
+replaying stale content. A retained handler or unknown App file is reported
+as incomplete, not silently deleted.
 
 See the [v0.4.0 release notes (draft)](docs/release-notes-v0.4.0.md) for compatibility,
 migration and the remaining release verification gate. The event mechanism is

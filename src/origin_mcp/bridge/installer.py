@@ -795,15 +795,8 @@ def install_bridge_apps(
     """
     app_dir = apps_dir / APP_NAME
     if auto_start is False:
-        event, retained = revoke_bridge_autostart(origin_user_files)
-        return InstallResult(
-            apps_dir=apps_dir,
-            app_dir=app_dir,
-            opx_list_path=apps_dir / "OPXList.xml",
-            auto_start=False,
-            startup_event_path=event,
-            app_refreshed=False,
-            startup_event_retained=retained,
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST, "Use uninstall-bridge to remove the Bridge installation."
         )
     if auto_start is True and origin_user_files is None:
         raise OriginMCPError(

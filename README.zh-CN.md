@@ -64,22 +64,37 @@ LocalApplicationData/OriginLab/Apps 目录，不一致的 `--apps-dir` 或
 也不要删除其他运行实例的握手文件。`origin-mcp doctor` 和服务启动 stderr 会提示
 检测到的固定握手配置。
 
-## 停止或撤销自启动
+## 完整卸载 v0.4.0
 
-需要停止一个正在运行的 Bridge 时，核实目标项目并调用
-`origin_status(target="pid:<pid>", stop_bridge=True)`。同一进程不会自动重连；
-只要该配置仍启用，下一次打开 Origin 仍会自动启动。
+将以下提示词交给之前配置 MCP 客户端的 AI：
 
-停用自启动或卸载前，执行以下命令撤销启动项：
+```text
+请完整卸载本机的 origin-mcp v0.4.0。
+核实原安装方式、实际 MCP 客户端配置、Windows Origin 的 User Files Folder（%Y）
+和 Apps 目录（%@A）。确认目标配置及是否有其他配置共用 Apps 目录，不要猜测。
+使用安装时相同的 Windows/WSL 环境及注册表目录、临时目录设置。
+不要关闭 Origin、保存项目、停止无关 Bridge，或删除其他 MCP 服务、App 和配置。
 
-```powershell
-origin-mcp install-bridge --no-auto-start --origin-user-files "C:\path\to\User Files"
+1. 保留 origin-mcp CLI，先运行：
+origin-mcp uninstall-bridge --origin-user-files "<已核实的 User Files Folder>"
+必要时传入 --apps-dir "<已核实的 Apps 目录>"。只移除本工具的启动注册、启动脚本、
+Gallery 注册及 Bridge 文件；只停止实际 %Y 和 %@A 与目标一致的 Bridge。
+核对 JSON 中各步骤和 ok=true。任一步失败都报告已完成及未完成的步骤，保留 CLI
+和客户端服务项，解除阻塞后重试相同命令。不强制重启，不删除无关文件。
+2. Bridge 清理成功后，从实际 MCP 客户端配置中仅移除 origin-mcp 服务项，保留其他
+服务和设置，回读验证；必要时仅重启 MCP 会话。若失败，保留 CLI 并报告部分完成状态。
+3. 按原安装方式卸载 MCP 包。若使用 uv tool：
+uv tool uninstall origin-mcp
+在原环境核对 uv tool list 和可执行文件解析结果，确认 MCP 服务项、Bridge 文件、
+启动事件和 Gallery 注册均已清理，逐项报告结果。
+下次正常打开 Origin 时，确认目标配置不再启动 Bridge。
 ```
 
-此操作独立于 App 刷新或重新安装，不关闭 Origin，不停止当前运行的 Bridge。
-`auto_start: false` 与 `app_refreshed: false` 表示已撤销注册，即使 OPXList.xml 损坏也可执行。
-如果事件文件无法确认归属或被锁定，`startup_event_retained: true` 表示保留文件但已取消注册；
-不影响用户其他启动事件。如果 Origin.ini 被锁定，撤销会报错而不会重试写入旧快照；请在锁释放后重试。
+同一 Windows 用户的 Origin 配置可能共用 Apps 目录。若其他配置的 Bridge 正在使用
+同一目录，或存在无法核实作用域的握手记录，卸载会报错，处理后再重试。不会卸载 Origin
+或修改项目。若当前窗口仍缓存 Gallery 图标，下次正常打开时核对，不强制关闭 Origin。
+INI 或 Gallery 注册文件被锁时不会重放旧快照；启动脚本或无法确认归属的 App 文件
+若被保留，则报告卸载未完成，不会静默删除。
 
 兼容性、升级步骤与待完成的发布验收参见 [v0.4.0 Release 说明草稿](docs/release-notes-v0.4.0.md)。
 Origin 官方事件机制：[On Starting or Exiting Origin](https://docs.originlab.com/labtalk/guide/on-starting-origin/)。

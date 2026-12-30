@@ -174,6 +174,8 @@ class AutostartPlan:
 def _cleanup_revoked_event(event: Path) -> bool:
     """Delete only the known managed handler; report locked/unverified files as retained."""
     try:
+        if event.is_symlink():
+            return True
         content = event.read_bytes()
     except FileNotFoundError:
         return False

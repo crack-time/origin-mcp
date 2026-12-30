@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from origin_mcp import __version__
-from origin_mcp.bridge.installer import install_bridge_apps, revoke_bridge_autostart
+from origin_mcp.bridge.installer import install_bridge_apps
+from origin_mcp.bridge.uninstall import uninstall_bridge_apps
 from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.paths import (
@@ -75,31 +76,6 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def _cmd_install_bridge(args: argparse.Namespace) -> int:
     try:
         user_files = _resolve_cli_path(args.origin_user_files) if args.origin_user_files else None
-        if args.auto_start is False:
-            event, retained = revoke_bridge_autostart(user_files)
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "mcp_version": __version__,
-                        "bridge_version": None,  # revocation does not inspect or refresh the App
-                        "runtime_mode": detect_runtime_mode(),
-                        "auto_start": False,
-                        "app_refreshed": False,
-                        "startup_event_path": str(event),
-                        "startup_event_retained": retained,
-                        "activation": "next_origin_launch",
-                        "origin_user_files": str(user_files),
-                        "apps_dir": None,
-                        "app_dir": None,
-                        "opx_list_path": None,
-                        "removed_paths": [],
-                        "created_files_count": 0,
-                    },
-                    indent=2,
-                )
-            )
-            return 0
         if args.apps_dir:
             apps_dir = _resolve_cli_path(args.apps_dir)
         elif args.auto_start is True and not (os.environ.get(ENV_APPS_DIR) or "").strip():
@@ -139,6 +115,28 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
     }
     print(json.dumps(payload, indent=2))
     return 0
+
+
+def _cmd_uninstall_bridge(args: argparse.Namespace) -> int:
+    try:
+        if args.handshake or explicit_handshake_path() is not None:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "Uninstall requires per-PID discovery; remove legacy fixed handshake "
+                "settings first.",
+            )
+        apps_dir = (
+            _resolve_cli_path(args.apps_dir)
+            if args.apps_dir
+            else default_apps_dir()
+            if (os.environ.get(ENV_APPS_DIR) or "").strip()
+            else origin_profile_apps_dir()
+        )
+        report = uninstall_bridge_apps(apps_dir, _resolve_cli_path(args.origin_user_files))
+    except OriginMCPError as exc:
+        report = {"ok": False, "failed_step": "scope", "error": exc.to_dict()}
+    print(json.dumps(report, indent=2), file=sys.stdout if report["ok"] else sys.stderr)
+    return 0 if report["ok"] else 1
 
 
 def _parse_version_tuple(version: str) -> tuple[int, ...]:
@@ -339,18 +337,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="Legacy Gallery fixed handshake only (incompatible with --auto-start).",
     )
-    auto_mode = p_install.add_mutually_exclusive_group()
-    auto_mode.add_argument(
+    p_install.add_argument(
         "--auto-start",
-        dest="auto_start",
         action="store_true",
         help="Opt in for future windows of this profile (requires --origin-user-files).",
-    )
-    auto_mode.add_argument(
-        "--no-auto-start",
-        dest="auto_start",
-        action="store_false",
-        help="Revoke startup without App refresh (requires --origin-user-files).",
     )
     p_install.add_argument(
         "--origin-user-files",
@@ -358,6 +348,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=("User Files Folder (%%Y) containing Origin.ini; changes apply on next launch."),
     )
     p_install.set_defaults(func=_cmd_install_bridge, auto_start=None)
+
+    p_uninstall = sub.add_parser(
+        "uninstall-bridge",
+        help="Remove the verified Origin profile's startup registration and Bridge App.",
+    )
+    p_uninstall.add_argument(
+        "--origin-user-files", required=True, help="Verified Origin User Files Folder (%%Y)."
+    )
+    p_uninstall.add_argument(
+        "--apps-dir", default=None, help="Verified Origin Apps directory (%%@A)."
+    )
+    p_uninstall.set_defaults(func=_cmd_uninstall_bridge)
 
     p_status = sub.add_parser("status", help="Inspect live Origin bridge status or stop it.")
     p_status.add_argument("--handshake", default=argparse.SUPPRESS)
