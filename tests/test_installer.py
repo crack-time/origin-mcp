@@ -1,9 +1,8 @@
-"""Tests for the single-toggle Origin 2027 App installer and stdlib-only bridge package."""
+"""Tests for the automatic Origin Bridge installer and stdlib-only runtime."""
 
 from __future__ import annotations
 
 import ast
-import base64
 import codecs
 import contextlib
 import ctypes
@@ -24,6 +23,7 @@ from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
 from origin_mcp.bridge.installation import BINDING_FILE
 from origin_mcp.bridge.installer import (
     APP_NAME,
+    BRIDGE_MANIFEST,
     START_APP_NAME,
     STOP_APP_NAME,
     install_bridge_apps,
@@ -31,116 +31,95 @@ from origin_mcp.bridge.installer import (
 )
 from origin_mcp.bridge.wire import BRIDGE_VERSION, PROTOCOL_VERSION
 from origin_mcp.cli import main as cli_main
-from origin_mcp.paths import read_png_dimensions
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 
-def test_install_single_toggle_app_opxlist_bom_handshake_and_legacy_cleanup(
-    tmp_path: Path,
-) -> None:
-    """Verify single-toggle App install, UTF-16LE BOM, OPXList.xml, and legacy cleanup."""
-    apps_dir = tmp_path / "Apps"
-    res = install_bridge_apps(
-        apps_dir,
-        port=47699,
-        handshake_path="/mnt/c/Users/alice/AppData/Local/Temp/custom_bridge.json",
-    )
+def _legacy_package(label: str, pkg_id: int) -> ET.Element:
+    package = ET.Element("Package", {"Label": label, "PkgID": str(pkg_id)})
+    ET.SubElement(ET.SubElement(package, "Package"), "Author").text = "origin-mcp"
+    return package
 
+
+def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    apps_dir = tmp_path / "Apps"
+    res = install_bridge_apps(apps_dir, port=47699)
     assert res.app_dir == apps_dir / APP_NAME
     assert res.opx_list_path == apps_dir / "OPXList.xml"
-    assert res.opx_list_path.is_file()
+    assert not res.opx_list_path.exists()  # no new Gallery registry on fresh install
     assert res.removed_paths == []
-
-    # Explicit UTF-16LE BOM + ShowApp=1 in package.ini
-    raw_ini = (res.app_dir / "package.ini").read_bytes()
-    assert raw_ini.startswith(b"\xff\xfe")
-    ini_text = raw_ini[2:].decode("utf-16-le")
-    assert f"Name={APP_NAME}" in ini_text
-    assert f"Version={BRIDGE_VERSION}\r\n" in ini_text
+    raw_ini = (res.app_dir / BRIDGE_MANIFEST).read_bytes()
+    assert raw_ini.startswith(codecs.BOM_UTF16_LE)
+    ini_text = raw_ini.decode("utf-16")
+    assert f"Name={APP_NAME}" in ini_text and f"Version={BRIDGE_VERSION}" in ini_text
     assert BRIDGE_VERSION == __version__ == "0.4.0"
     deployed_wire = runpy.run_path(str(res.app_dir / "origin_mcp_bridge" / "wire.py"))
     assert deployed_wire["BRIDGE_VERSION"] == BRIDGE_VERSION
     assert deployed_wire["PROTOCOL_VERSION"] == PROTOCOL_VERSION
-    assert "LaunchScript=Launch.ogs" in ini_text
-    assert "ShowApp=1" in ini_text
-    assert "Always=1" in ini_text
-
-    # Toggle script has ZERO print() calls in AST and uses module-level imports (H1)
-    toggle_py = (res.app_dir / "toggle_bridge.py").read_text(encoding="utf-8")
-    assert "47699" in toggle_py
-    assert r"C:\\Users\\alice\\AppData\\Local\\Temp\\custom_bridge.json" in toggle_py
-    assert "/mnt/c/" not in toggle_py
-    parsed_ast = ast.parse(toggle_py)
-    print_calls = [
-        node
-        for node in ast.walk(parsed_ast)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "print"
-    ]
-    assert print_calls == []
+    startup_script = (res.app_dir / "autostart_bridge.py").read_text(encoding="utf-8")
+    assert "47699" in startup_script
     assert not any(
-        isinstance(node, ast.ImportFrom) and (node.module or "").startswith("origin_mcp_bridge.")
-        for node in ast.walk(parsed_ast)
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print"
+        for node in ast.walk(ast.parse(startup_script))
     )
-    assert "show_message_box(" in toggle_py
-    assert "append_bridge_log(" in toggle_py
-    assert not (res.app_dir / "tray_connected.ico").exists()
+    for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
+        assert not (res.app_dir / name).exists()
 
-    # 64x64 PNG icon
-    assert read_png_dimensions(res.app_dir / "AppIcon.png") == (64, 64)
-
-    # OPXList.xml uses pure CRLF newlines and registers ONLY the single toggle App
-    raw_opx_bytes = res.opx_list_path.read_bytes()
-    assert b"\r\n" in raw_opx_bytes
-    assert b"\n" not in raw_opx_bytes.replace(b"\r\n", b"")
-
-    tree = ET.parse(res.opx_list_path)
-    pkgs = {p.attrib["Label"]: p for p in tree.getroot().findall("Package")}
-    assert set(pkgs) == {APP_NAME}
-    assert pkgs[APP_NAME].findtext("Package/Version") == BRIDGE_VERSION
-    app_el = pkgs[APP_NAME].find("App")
-    assert app_el is not None
-    assert app_el.findtext("LaunchScript") == "Launch.ogs"
-    assert app_el.findtext("Icon") == "AppIcon.png"
-    assert app_el.findtext("ShowApp") == "1"
-    fn_blob = pkgs[APP_NAME].findtext("FileNameList") or ""
-    decoded_blob = base64.b64decode(fn_blob)
-    assert decoded_blob.endswith(b"\x00\x00")
-    listed_files = decoded_blob[:-2].decode("utf-8").split("\x00")
-    assert f"{APP_NAME}\\Launch.ogs" in listed_files
-    assert f"{APP_NAME}\\toggle_bridge.py" in listed_files
-    assert f"{APP_NAME}\\autostart_bridge.py" in listed_files
-    assert f"{APP_NAME}\\tray_connected.ico" not in listed_files
-    assert f"{APP_NAME}\\origin_mcp_bridge\\ux.py" in listed_files
-
-    # Refuses to overwrite without replace=True
+    with pytest.raises(OriginMCPError, match="fixed handshake"):
+        install_bridge_apps(apps_dir, handshake_path="/mnt/c/users/alice/bridge.json")
     with pytest.raises(OriginMCPError) as exc_info:
         install_bridge_apps(apps_dir, replace=False)
     assert exc_info.value.code == ErrorCode.PATH_STAGING_ERROR
 
-    # Plant legacy Start & Stop folders, legacy .opx files, and OPXList entries + unrelated app
-    root = tree.getroot()
+    root = ET.Element("OriginStorage")
     root.append(ET.Element("Package", {"Label": "Stats Advisor", "PkgID": "455"}))
-    root.append(ET.Element("Package", {"Label": START_APP_NAME, "PkgID": "98701"}))
-    root.append(ET.Element("Package", {"Label": STOP_APP_NAME, "PkgID": "98702"}))
-    tree.write(res.opx_list_path, encoding="utf-8", xml_declaration=True)
+    for label, pid in ((APP_NAME, 98700), (START_APP_NAME, 98701), (STOP_APP_NAME, 98702)):
+        root.append(_legacy_package(label, pid))
+    ET.ElementTree(root).write(res.opx_list_path, encoding="utf-8", xml_declaration=True)
+    for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
+        (res.app_dir / name).write_text("legacy")
+    for name in (START_APP_NAME, STOP_APP_NAME):
+        (apps_dir / name).mkdir()
+        (apps_dir / f"{name}.opx").write_bytes(b"old-opx")
+    # A sharing conflict must leave old Gallery registration and files intact;
+    # a concurrent unrelated package must survive the explicit retry.
+    real_replace = os.replace
 
-    (apps_dir / START_APP_NAME).mkdir()
-    (apps_dir / STOP_APP_NAME).mkdir()
-    (apps_dir / f"{START_APP_NAME}.opx").write_bytes(b"old-opx")
-    (apps_dir / f"{STOP_APP_NAME}.opx").write_bytes(b"old-opx")
+    def fail_registry_replace(src: Path, dst: Path) -> None:
+        if Path(dst) == res.opx_list_path:
+            newer = ET.parse(res.opx_list_path)
+            newer.getroot().append(ET.Element("Package", {"Label": "Concurrent", "PkgID": "456"}))
+            newer.write(res.opx_list_path, encoding="utf-8")
+            raise PermissionError("Windows sharing conflict")
+        real_replace(src, dst)
 
+    with monkeypatch.context() as locked:
+        locked.setattr(os, "replace", fail_registry_replace)
+        with pytest.raises(OriginMCPError, match="sharing conflict"):
+            install_bridge_apps(apps_dir, replace=True, port=47631)
+    assert (res.app_dir / "toggle_bridge.py").exists()
+    assert "Concurrent" in res.opx_list_path.read_text()
     res2 = install_bridge_apps(apps_dir, replace=True, port=47631)
-    assert not (apps_dir / START_APP_NAME).exists()
-    assert not (apps_dir / STOP_APP_NAME).exists()
-    assert not (apps_dir / f"{START_APP_NAME}.opx").exists()
-    assert not (apps_dir / f"{STOP_APP_NAME}.opx").exists()
     assert len(res2.removed_paths) == 5
-
-    tree2 = ET.parse(res2.opx_list_path)
-    pkgs2 = {p.attrib["Label"]: p for p in tree2.getroot().findall("Package")}
-    assert set(pkgs2) == {"Stats Advisor", APP_NAME}
+    for name in (START_APP_NAME, STOP_APP_NAME):
+        assert not (apps_dir / name).exists() and not (apps_dir / f"{name}.opx").exists()
+    for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
+        assert not (res2.app_dir / name).exists()
+    after = ET.parse(res2.opx_list_path)
+    assert [p.attrib["Label"] for p in after.getroot().findall("Package")] == [
+        "Stats Advisor",
+        "Concurrent",
+    ]
+    # A foreign package with a colliding label must never be removed.
+    foreign = ET.SubElement(after.getroot(), "Package", {"Label": APP_NAME, "PkgID": "44"})
+    foreign.set("Other", "keep")
+    after.write(res2.opx_list_path, encoding="utf-8")
+    original = res2.opx_list_path.read_bytes()
+    with pytest.raises(OriginMCPError, match="Cannot verify ownership"):
+        install_bridge_apps(apps_dir, replace=True)
+    assert res2.opx_list_path.read_bytes() == original
+    assert (res2.app_dir / BRIDGE_MANIFEST).exists()
 
 
 def test_deployed_bridge_package_has_zero_third_party_dependencies(tmp_path: Path) -> None:
@@ -260,7 +239,7 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     # The safe INI revocation is independent of the Gallery registry. A partial
     # uninstall reports failure and keeps the CLI available for retry.
     opx = apps / "OPXList.xml"
-    saved_opx = opx.read_bytes()
+    saved_opx = b"<OriginStorage/>"
     opx.write_bytes(b"not xml")
     cmd = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
     assert cli_main(cmd) == 1
@@ -632,8 +611,10 @@ def test_uninstall_partial_cleanup_can_retry_preserving_other_apps(
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     installed = install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
     opx = apps / "OPXList.xml"
-    tree = ET.parse(opx)
-    tree.getroot().append(ET.Element("Package", {"Label": "OtherApp", "PkgID": "555"}))
+    root = ET.Element("OriginStorage")
+    tree = ET.ElementTree(root)
+    root.append(_legacy_package(APP_NAME, 98700))
+    root.append(ET.Element("Package", {"Label": "OtherApp", "PkgID": "555"}))
     tree.write(opx, encoding="utf-8")
     real_replace, real_unlink = os.replace, Path.unlink
     calls = 0
@@ -649,7 +630,7 @@ def test_uninstall_partial_cleanup_can_retry_preserving_other_apps(
         real_replace(src, dst)
 
     def locked_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
-        if path == installed.app_dir / "toggle_bridge.py":
+        if path == installed.app_dir / "autostart_bridge.py":
             raise PermissionError("sharing conflict")
         real_unlink(path, *args, **kwargs)
 
@@ -665,7 +646,7 @@ def test_uninstall_partial_cleanup_can_retry_preserving_other_apps(
     assert partial["steps"]["startup_registration"] == "complete"
     assert partial["client_config"] == partial["mcp_package"] == "pending"
     assert ini.read_bytes() == original
-    assert (installed.app_dir / "package.ini").exists()
+    assert (installed.app_dir / BRIDGE_MANIFEST).exists()
     if locked_step == "app_registration":
         assert calls == 1
         assert "Concurrent" in opx.read_text()
@@ -720,7 +701,7 @@ def test_uninstall_preserves_unrecognized_app_content(
     err = json.loads(capsys.readouterr().err)
     assert err["failed_step"] == "bridge_files"
     assert user_file.read_bytes() == b"user content"
-    assert (installed.app_dir / "package.ini").exists()
+    assert (installed.app_dir / BRIDGE_MANIFEST).exists()
     assert ini.read_bytes() == original
 
 

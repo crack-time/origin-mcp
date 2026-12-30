@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from origin_mcp.bridge.installer import _make_minimal_png
+from _png import _make_minimal_png
 from origin_mcp.paths import (
     _safe_filename,
     default_windows_temp_dir,

@@ -8,7 +8,7 @@
   <img src="assets/readme-cover.jpg" alt="" width="600">
 </p>
 
-从零设计、面向论文发表级的 **Origin / OriginPro (2026/2027) MCP 服务器**与 **Windows 内置自启动桥接应用（`Origin MCP Bridge`）**，专为 **原生 Windows（Win-to-Win）** 与 **WSL-to-Windows（WSL-to-Win）** 环境下的确定性科研绘图打造。
+从零设计、面向论文发表级的 **Origin / OriginPro (2026/2027) MCP 服务器**与 **Windows 内置自启动桥接（`Origin MCP Bridge`）**，专为 **原生 Windows（Win-to-Win）** 与 **WSL-to-Windows（WSL-to-Win）** 环境下的确定性科研绘图打造。
 
 ## 安装 v0.4.0（推荐）
 
@@ -38,7 +38,8 @@ origin-mcp --version
 使用同一次安装的新版 MCP 执行此完整命令（替换为已核实的目录）：
 origin-mcp install-bridge --replace --auto-start --origin-user-files "<已核实的 User Files Folder>"
 核对 ok=true、mcp_version=0.4.0、bridge_version=0.4.0、auto_start=true、
-activation=next_origin_launch，以及启动事件、package.ini 和 OPXList.xml 注册项。
+activation=next_origin_launch、启动事件和 bridge.ini。确认旧 origin-mcp Gallery 注册
+及手动启动文件均已移除。
 运行 origin-mcp doctor，核对预期 Bridge 版本 0.4.0。
 下次打开 Origin 之前如果 BRIDGE_UNREACHABLE，或仍有旧 Bridge 实例运行，属于预期。
 不要关闭或重启 Origin，不保存、修改正在打开的项目，不手动启动当前窗口的 Bridge。
@@ -55,13 +56,14 @@ activation=next_origin_launch，以及启动事件、package.ini 和 OPXList.xml
 Bridge，保留 Origin.ini 和其他启动事件。安装器核对当前 Windows 用户实际使用的
 LocalApplicationData/OriginLab/Apps 目录，不一致的 `--apps-dir` 或
 `ORIGIN_MCP_APPS_DIR` 在注册前报错。各窗口使用按 PID 隔离的认证握手；
-关闭一个窗口只清理该窗口的握手。自动模式下浮标仅显示状态。
+关闭一个窗口只清理该窗口的握手。浮标仅显示状态，不安装 Gallery 图标或手动开关。
+升级会清理旧 origin-mcp Gallery 注册和文件，保留其他 Origin App。
 安装记录只允许同一实际目录重复安装；status 仅用于查询，不提供公开暂停功能。
 
 ## 从旧版替换升级
 
 先按上方命令将 MCP 替换为 v0.4.0，移除客户端遗留固定握手参数和环境变量而保留其余设置，
-再用 `install-bridge --replace --auto-start` 和核实的 User Files Folder 路径替换旧 App。
+再用 `install-bridge --replace --auto-start` 和核实的 User Files Folder 路径替换旧 Bridge。
 自启动仅支持按 PID 发现；v0.3.0 及旧 Bridge 不支持该流程。不要使用旧固定握手配置，
 也不要删除其他运行实例的握手文件。`origin-mcp doctor` 和服务启动 stderr 会提示
 检测到的固定握手配置。
@@ -80,7 +82,7 @@ LocalApplicationData/OriginLab/Apps 目录，不一致的 `--apps-dir` 或
 1. 保留 origin-mcp CLI，先运行：
 origin-mcp uninstall-bridge --origin-user-files "<已核实的 User Files Folder>"
 必要时传入 --apps-dir "<已核实的 Apps 目录>"。只移除本工具的启动注册、启动脚本、
-Gallery 注册及 Bridge 文件；只停止实际 %Y 和 %@A 与目标一致的 Bridge。
+遗留 Gallery 注册及 Bridge 文件；只停止实际 %Y 和 %@A 与目标一致的 Bridge。
 核对 JSON 中各步骤和 ok=true。任一步失败都报告已完成及未完成的步骤，保留 CLI
 和客户端服务项，解除阻塞后重试相同命令。不强制重启，不删除无关文件。
 2. Bridge 清理成功后，从实际 MCP 客户端配置中仅移除 origin-mcp 服务项，保留其他

@@ -273,8 +273,8 @@ def read_handshake(path: Path) -> HandshakeInfo:
             f"Bridge handshake file not found: {path}",
             details={"handshake_path": str(path)},
             hint=(
-                "Start the bridge inside Windows Origin 2026/2027 via the "
-                "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
+                "Open Windows Origin 2026/2027 using the registered profile. "
+                "Check the installation with origin-mcp doctor."
             ),
         )
     try:

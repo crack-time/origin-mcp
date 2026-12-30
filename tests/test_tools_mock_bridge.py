@@ -12,9 +12,9 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 
+from _png import _make_minimal_png
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
-from origin_mcp.bridge.installer import _make_minimal_png
 from origin_mcp.bridge.server import OriginBridgeServer
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.labtalk import FIELD_SEP, SENTINEL, mm_to_page_units

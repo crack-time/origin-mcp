@@ -8,7 +8,7 @@
   <img src="assets/readme-cover.jpg" alt="" width="600">
 </p>
 
-Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and **Windows embedded automatic bridge App (`Origin MCP Bridge`)**, engineered for deterministic scientific plotting in both **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** setups.
+Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and **Windows embedded automatic Bridge (`Origin MCP Bridge`)**, engineered for deterministic scientific plotting in both **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** setups.
 
 ## Install v0.4.0 (recommended)
 
@@ -42,7 +42,8 @@ Configure origin-mcp serve with per-PID discovery; read back and verify its path
 Using the same installed version, run this as ONE command with the verified path:
 origin-mcp install-bridge --replace --auto-start --origin-user-files "<verified User Files Folder>"
 Check ok=true, mcp_version=0.4.0, bridge_version=0.4.0, auto_start=true,
-activation=next_origin_launch, the event file, package.ini and OPXList.xml entry.
+activation=next_origin_launch, the event file and bridge.ini. Verify no old
+origin-mcp Gallery registration or manual launch files remain.
 Run origin-mcp doctor; verify the expected Bridge version is 0.4.0.
 BRIDGE_UNREACHABLE (or an old already-running Bridge) is expected until the next launch.
 Do not close/restart Origin, save or alter an open project, or manually activate
@@ -62,7 +63,9 @@ Existing Origin.ini settings and other startup handlers are preserved.
 The installer checks the actual per-Windows-user LocalApplicationData/OriginLab/Apps
 directory and rejects inconsistent `--apps-dir` or `ORIGIN_MCP_APPS_DIR` overrides
 before registration. Closing one window clears only its own handshake; the
-automatic floating pill is informational. The recorded installation binding
+automatic floating pill is informational. No Gallery icon or manual toggle is
+installed. Upgrades remove old origin-mcp Gallery registrations and files,
+without changing unrelated Apps. The recorded installation binding
 allows repeated installation for the same directory only. Status is read-only;
 there is no public Bridge pause command.
 
@@ -70,7 +73,7 @@ there is no public Bridge pause command.
 
 Install the matching v0.4.0 MCP CLI first (the command above replaces the previous
 tool), remove the old fixed-handshake arguments/environment from the client
-configuration without changing other entries, and replace the old App using
+configuration without changing other entries, and replace the old Bridge runtime using
 `install-bridge --replace --auto-start` and the verified User Files Folder path.
 Automatic Bridge startup supports per-PID discovery only; v0.3.0 and its older
 Bridge did not support this workflow. Do not use a pinned legacy handshake or
@@ -93,7 +96,7 @@ MCP service, App or configuration.
 1. While the origin-mcp CLI is still available, run:
 origin-mcp uninstall-bridge --origin-user-files "<verified User Files Folder>"
 If necessary pass --apps-dir "<verified Apps directory>". Remove only the
-managed startup registration, startup handler, Gallery entry and Bridge files;
+managed startup registration, startup handler, any legacy Gallery entry and Bridge files;
 stop only Bridges whose actual %Y and %@A match the target. Inspect the JSON
 steps and ok=true. On any failure, report which steps succeeded and failed,
 preserve the CLI and client entry, resolve the blocker and retry the same
@@ -114,7 +117,7 @@ Apps are shared by Origin profiles of the same Windows user. A connected
 different profile using the same directory, or an unreachable registry entry
 that prevents safe scope verification, blocks cleanup; resolve it before
 retrying. Uninstallation does not remove Origin or its projects. If an open
-Gallery still caches its entry, verify it on the next normal launch, without
+Gallery still caches a legacy icon, verify it disappears on the next normal launch, without
 forcing Origin to close. A locked INI or Gallery registry fails without
 replaying stale content. A retained handler or unknown App file is reported
 as incomplete, not silently deleted. If a stopped Bridge handshake remains locked,

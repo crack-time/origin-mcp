@@ -224,7 +224,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             if _parse_version_tuple(hb.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
                 warnings.append(
                     f"Legacy Origin bridge v{hb.bridge_version} detected (pid:{hb.pid}); "
-                    "run `origin-mcp install-bridge --replace` and restart Origin."
+                    "follow the v0.4.0 installation instructions and reopen Origin."
                 )
             report["healthy"] = bool(st.connected and st.ui_healthy)
         except OriginMCPError as exc:
@@ -249,8 +249,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 "pruned_stale_count": len(disc.pruned_files),
             },
             hint=(
-                "Start the bridge inside Windows Origin 2026/2027 via the "
-                "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
+                "Open Windows Origin 2026/2027 using the registered profile. "
+                "Verify the registered profile and startup handler."
             ),
         )
         report["error"] = err.to_dict()
@@ -261,8 +261,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         if _parse_version_tuple(inst.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
             warnings.append(
                 f"Legacy Origin bridge v{inst.bridge_version} detected on {inst.instance_id} "
-                f"({inst.project_name}); run `origin-mcp install-bridge --replace` and restart "
-                "that Origin instance for full multi-instance support."
+                f"({inst.project_name}); follow the v0.4.0 installation instructions and reopen "
+                "that Origin instance for automatic startup."
             )
         if inst.heartbeat.ui_blocked:
             warnings.append(
@@ -298,7 +298,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--handshake",
         default=None,
-        help="Legacy Gallery fixed handshake only; remove for automatic/per-PID discovery.",
+        help="Legacy fixed handshake; unsupported with automatic Bridge.",
     )
 
     sub = parser.add_subparsers(dest="command")
@@ -307,13 +307,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--handshake",
         default=argparse.SUPPRESS,
-        help="Legacy Gallery fixed handshake; remove for automatic/per-PID discovery.",
+        help="Legacy fixed handshake; unsupported with automatic Bridge.",
     )
     p_serve.set_defaults(func=_cmd_serve)
 
     p_install = sub.add_parser(
         "install-bridge",
-        help="Install the single-toggle Origin MCP Bridge App into OriginLab's Apps directory.",
+        help="Install the automatic Origin Bridge runtime (no Gallery entry).",
     )
     p_install.add_argument(
         "--apps-dir",
@@ -334,7 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--handshake",
         default=argparse.SUPPRESS,
-        help="Legacy Gallery fixed handshake only (incompatible with --auto-start).",
+        help="Legacy fixed handshake is no longer supported by the installer.",
     )
     p_install.add_argument(
         "--auto-start",

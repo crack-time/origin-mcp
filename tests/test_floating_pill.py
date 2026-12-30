@@ -1,4 +1,4 @@
-"""Strict mock-Win32 tests for the Origin-owned FloatingStatusPill and toggle_bridge lifecycle."""
+"""Strict mock-Win32 tests for the Origin-owned FloatingStatusPill lifecycle."""
 
 from __future__ import annotations
 

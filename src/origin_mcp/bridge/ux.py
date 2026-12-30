@@ -1,4 +1,4 @@
-"""Pure-stdlib Windows UX helpers for the Origin MCP Bridge single-toggle App.
+"""Pure-stdlib Windows UX helpers for the Origin MCP Bridge.
 
 Provides:
 - File logging (``bridge.log``) prefixed with ``[pid=...]`` so Launch.ogs never triggers

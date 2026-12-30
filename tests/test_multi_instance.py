@@ -211,157 +211,8 @@ def test_windows_socket_uses_exclusive_addr_use_never_reuseaddr(
 
 
 # ---------------------------------------------------------------------------
-# 2. Per-PID toggle isolation, legacy-to-current hot-reload (H1) & teardown (M1/L2)
+# 2. Owner-close teardown (M1/L2)
 # ---------------------------------------------------------------------------
-
-
-def test_toggle_bridge_per_pid_isolation_never_kills_other_origin(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Per-PID isolation, re-toggle after pill stop, and real v0.1.1 -> current hot-reload (H1)."""
-    apps_dir = tmp_path / "Apps"
-    res = install_bridge_apps(apps_dir, port=0)
-    toggle_path = res.app_dir / "toggle_bridge.py"
-
-    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
-    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
-    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
-
-    inst_dir = tmp_path / "origin-mcp" / "instances"
-    srv_a, _rt_a, _disp_a = _start_mock_instance(
-        inst_dir,
-        pid=1001,
-        project_path=r"D:\work\电输运.opju",
-    )
-
-    spec = importlib.util.spec_from_file_location("_test_toggle_iso", toggle_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    saved_mods = {
-        k: v
-        for k, v in sys.modules.items()
-        if k == "origin_mcp_bridge" or k.startswith("origin_mcp_bridge.")
-    }
-
-    dialogs: list[tuple[str, str]] = []
-    started_b: list[OriginBridgeServer] = []
-
-    def _start_b(**kwargs: Any) -> dict[str, Any]:
-        info = start_bridge(
-            port=0,
-            handshake_path=kwargs.get("handshake_path"),
-            runtime=_ProjectMockRuntime(r"D:\work\test.opju"),
-            dispatcher=ThreadPumpDispatcher(tick_interval_s=0.01),
-            pid=2002,
-        )
-        active = get_active_bridge()
-        assert active is not None
-        started_b.append(active)
-        return info
-
-    def _record_dialog(title: str, text: str, **_kw: Any) -> bool:
-        dialogs.append((title, text))
-        return True
-
-    try:
-        # H1 regression: seed v0.1.1-like stub modules (missing format_project_display_name,
-        # default_bridge_instance_path, remove_handshake_if_owned, and active.pid) BEFORE
-        # importing toggle_bridge.py — do NOT stub _maybe_reload_bridge!
-        for k in list(sys.modules):
-            if k == "origin_mcp_bridge" or k.startswith("origin_mcp_bridge."):
-                sys.modules.pop(k, None)
-
-        legacy_active_holder: dict[str, Any] = {"active": None}
-        legacy_pkg = types.ModuleType("origin_mcp_bridge")
-        legacy_pkg.__path__ = [str(res.app_dir / "origin_mcp_bridge")]
-        legacy_wire = types.ModuleType("origin_mcp_bridge.wire")
-        legacy_wire.PROTOCOL_VERSION = 1  # type: ignore[attr-defined]
-        legacy_wire.default_bridge_handshake_path = lambda: tmp_path / "legacy.json"  # type: ignore[attr-defined]
-        legacy_ux = types.ModuleType("origin_mcp_bridge.ux")
-        legacy_ux.append_bridge_log = lambda _msg: None  # type: ignore[attr-defined]
-        legacy_ux.show_message_box = _record_dialog  # type: ignore[attr-defined]
-        legacy_srv = types.ModuleType("origin_mcp_bridge.server")
-        legacy_srv.get_active_bridge = lambda: legacy_active_holder["active"]  # type: ignore[attr-defined]
-
-        def _legacy_stop() -> bool:
-            legacy_active_holder["active"] = None
-            return True
-
-        legacy_srv.stop_bridge = _legacy_stop  # type: ignore[attr-defined]
-        sys.modules["origin_mcp_bridge"] = legacy_pkg
-        sys.modules["origin_mcp_bridge.wire"] = legacy_wire
-        sys.modules["origin_mcp_bridge.ux"] = legacy_ux
-        sys.modules["origin_mcp_bridge.server"] = legacy_srv
-
-        # Importing toggle_bridge.py against v0.1.1 stubs must NOT raise ImportError!
-        spec.loader.exec_module(mod)
-
-        # Toggling OFF a legacy v0.1.1 active bridge (no .pid / .get_live_project_info) works!
-        class _LegacyActive:
-            is_running = True
-            port = 47631
-
-        legacy_active_holder["active"] = _LegacyActive()
-        mod.main()
-        assert legacy_active_holder["active"] is None
-
-        # Clicking again when stopped triggers REAL importlib.reload() into current modules!
-        monkeypatch.setattr(os, "getpid", lambda: 2002)
-        orig_reload = mod.importlib.reload
-        reloaded_names: list[str] = []
-
-        def _spy_reload(m: Any) -> Any:
-            reloaded_names.append(getattr(m, "__name__", ""))
-            return orig_reload(m)
-
-        monkeypatch.setattr(mod.importlib, "reload", _spy_reload)
-        mod._maybe_reload_bridge()
-        assert "origin_mcp_bridge.wire" in reloaded_names
-        assert "origin_mcp_bridge.ux" in reloaded_names
-        assert "origin_mcp_bridge.server" in reloaded_names
-        assert hasattr(mod._wire, "default_bridge_instance_path")
-        assert hasattr(mod._ux, "format_project_display_name")
-
-        # Now test per-PID isolation & re-toggle after pill stop with controlled runtime
-        monkeypatch.setattr(mod, "_maybe_reload_bridge", lambda: None)
-        monkeypatch.setattr(mod._ux, "show_message_box", _record_dialog)
-        monkeypatch.setattr(mod._ux, "append_bridge_log", lambda _msg: None)
-        monkeypatch.setattr(mod._srv, "get_active_bridge", get_active_bridge)
-        monkeypatch.setattr(mod._srv, "stop_bridge", stop_bridge)
-        monkeypatch.setattr(mod._srv, "start_bridge", _start_b)
-
-        assert mod._stop_via_rpc(srv_a.handshake_path, expected_pid=2002) is None
-        assert srv_a.is_running is True
-
-        # Start Origin B -> Origin A stays alive
-        mod.main()
-        assert len(started_b) == 1
-        srv_b = started_b[0]
-        assert srv_b.is_running and srv_a.is_running
-        assert srv_a.handshake_path.is_file() and srv_b.handshake_path.is_file()
-
-        # Stop via floating pill callback -> next App click starts a fresh bridge!
-        srv_b._stop_from_ux()
-        assert not srv_b.is_running and get_active_bridge() is None
-        mod.main()
-        assert len(started_b) == 2
-        srv_b2 = started_b[1]
-        assert srv_b2 is not srv_b and srv_b2.is_running
-
-        # Normal toggle OFF stops ONLY Origin B; Origin A stays untouched
-        mod.main()
-        assert not srv_b2.is_running and not srv_b2.handshake_path.exists()
-        assert srv_a.is_running and srv_a.handshake_path.is_file()
-        assert "2002" in dialogs[-1][1]
-        assert f"{APP_NAME}" == dialogs[-1][0]
-    finally:
-        stop_bridge()
-        srv_a.stop()
-        for k in list(sys.modules):
-            if k == "origin_mcp_bridge" or k.startswith("origin_mcp_bridge."):
-                sys.modules.pop(k, None)
-        sys.modules.update(saved_mods)
 
 
 def test_owner_close_and_wm_endsession_teardown_remove_own_handshake_only(
@@ -1164,8 +1015,8 @@ def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
             impl.origin_list_project(client)
         assert err.value.code == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
 
-        # Gallery button cannot toggle an active automatic instance off.
-        runpy.run_path(str(res.app_dir / "toggle_bridge.py"), run_name="__main__")
+        # Automatic-only installer deploys no Gallery/manual start entry.
+        assert not (res.app_dir / "toggle_bridge.py").exists()
         assert starts[0].is_running and not dialogs
         # Explicit RPC stop disconnects only that instance; repeating the hook
         # in this process (for example a system recompile) cannot reconnect.
@@ -1182,21 +1033,6 @@ def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
         runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
         assert len(starts) == 1
 
-        # A malformed Gallery environment is rejected without creating a dispatcher.
-        monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "65536")
-        runpy.run_path(str(res.app_dir / "toggle_bridge.py"), run_name="__main__")
-        assert len(starts) == 1 and dialogs
-        assert not starts[0].handshake_path.exists()
-        dialogs.clear()
-        monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
-
-        # Optional deliberate Gallery click starts an ordinary, per-PID bridge.
-        runpy.run_path(str(res.app_dir / "toggle_bridge.py"), run_name="__main__")
-        assert len(starts) == 2 and not starts[1].automatic and starts[1].is_running
-        assert starts[1].handshake_path == inst_dir / f"bridge-{os.getpid()}.json"
-        assert dialogs
-        starts[1]._stop_from_owner_close()
-        assert not starts[1].handshake_path.exists() and srv_a.handshake_path.exists()
     finally:
         stop_bridge()
         srv_a.stop()

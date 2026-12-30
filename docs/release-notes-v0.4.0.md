@@ -3,7 +3,7 @@
 ## Automatic Origin Bridge startup
 
 The recommended v0.4.0 workflow is AI-assisted one-time installation/configuration:
-install the matching MCP CLI, replace the Bridge App, register the correct Origin
+install the matching MCP CLI, replace the Bridge runtime, register the correct Origin
 User Files Folder via an explicit --auto-start, and configure the MCP client for
 per-PID discovery. Future windows using that profile start the Bridge quietly.
 Already-open Origin windows and projects are not closed, modified, or automatically
@@ -17,8 +17,9 @@ activated by the installer. Registration is intended for the next launch.
 - Automatic mode uses authenticated per-process registry discovery exclusively.
   Legacy fixed --handshake / ORIGIN_MCP_BRIDGE_HANDSHAKE client settings are
   incompatible with automatic startup; remove them during upgrade.
-- In automatic mode the status pill is informational; the Gallery button does
-  not stop an active automatic Bridge. The public CLI status --stop option and
+- The status pill is informational. The Gallery icon and manual toggle are removed
+  entirely. Upgrade removes legacy origin-mcp Gallery registration and launch
+  files, preserving other Apps. The public CLI status --stop option and
   MCP origin_status(stop_bridge=True) parameter are removed (breaking change).
   Only the full uninstall operation stops scoped Bridges; normal window closure
   cleans up its own handshake.
@@ -57,8 +58,8 @@ activated by the installer. Registration is intended for the next launch.
    for explicit opt-in.
    Keep currently open Origin windows and projects; if files are locked, report
    the blocker and retry later. Check mcp_version=0.4.0, bridge_version=0.4.0,
-   auto_start=true and activation=next_origin_launch. Confirm package.ini and
-   OPXList.xml both report the Bridge version 0.4.0.
+   auto_start=true and activation=next_origin_launch. Confirm bridge.ini reports version 0.4.0 and
+   verify no legacy origin-mcp entry remains in OPXList.xml.
 4. Launch Origin normally when convenient. Verify actual project paths and PIDs
    before writes; if the explicit target is missing, fail without fallback.
 5. To uninstall, first run origin-mcp uninstall-bridge --origin-user-files PATH
@@ -75,6 +76,8 @@ activated by the installer. Registration is intended for the next launch.
   origin-mcp 0.4.0; wheel metadata and embedded Bridge both match (earlier candidate).
   Latest uninstall candidate: Ruff lint, format, strict mypy, git diff --check and
   pytest passed on the single-profile / stop-retry candidate (74 passed, 3 skipped).
+  The automatic-only candidate removes Gallery icon and toggle-specific tests;
+  migration, ownership checks and startup hook coverage remain (73 passed, 3 skipped).
 - Native Windows (Python 3.13): installed the built candidate wheel in a scratch
   target; actual Known Folder lookup, fresh 0.4.0 App and startup registration;
   replaced the real App generated from the existing v0.3.0 tag (Bridge 0.2.0)

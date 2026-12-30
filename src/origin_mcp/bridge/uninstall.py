@@ -6,20 +6,20 @@ import codecs
 import configparser
 import os
 import stat
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from origin_mcp.bridge.autostart import _atomic_write
 from origin_mcp.bridge.installation import Installation, StopReceipt, plain_bytes, portable_path
 from origin_mcp.bridge.installer import (
     _BRIDGE_MODULES,
     APP_NAME,
     APP_PKG_ID,
+    BRIDGE_MANIFEST,
     START_APP_NAME,
     STOP_APP_NAME,
+    remove_gallery_registration,
     revoke_bridge_autostart,
 )
 from origin_mcp.bridge_client import DiscoveredInstance, OriginBridgeClient
@@ -200,47 +200,6 @@ def _stop_scoped_instance(
     installation.save()
 
 
-def _remove_app_registration(apps_dir: Path) -> None:
-    opx = apps_dir / "OPXList.xml"
-    if not _require_plain(opx, directory=False):
-        return
-    original = opx.read_bytes()
-    try:
-        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
-        root = ET.fromstring(original, parser=parser)
-    except ET.ParseError as exc:
-        raise _failure(f"Cannot read OPXList.xml: {exc}", path=str(opx)) from exc
-    if root.tag != "OriginStorage":
-        raise _failure("Unrecognized OPXList.xml root", path=str(opx))
-    managed = []
-    for package in root.findall("Package"):
-        if package.get("Label") in (START_APP_NAME, STOP_APP_NAME):
-            raise _failure(
-                "Legacy Bridge registration remains; verify ownership before removal", path=str(opx)
-            )
-        if package.get("Label") != APP_NAME:
-            continue
-        if (
-            package.get("PkgID") != str(APP_PKG_ID)
-            or package.findtext("Package/Author") != "origin-mcp"
-        ):
-            raise _failure("Cannot verify ownership of Gallery registration", path=str(opx))
-        managed.append(package)
-    if not managed:
-        return
-    for package in managed:
-        root.remove(package)
-    ET.register_namespace("dt", "urn:schemas-microsoft-com:datatypes")
-    encoding = (
-        "utf-16" if original.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8"
-    )
-    updated = ET.tostring(root, encoding=encoding, xml_declaration=True)
-    if opx.read_bytes() != original:
-        raise _failure("OPXList.xml changed; refusing to overwrite", path=str(opx))
-    # Same protection as Origin.ini: no stale snapshot replay on sharing conflicts.
-    _atomic_write(opx, updated, retry=False)
-
-
 def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
     """Remove only known v0.4 managed paths. Keep manifest until final removal for retries."""
     app = apps_dir / APP_NAME
@@ -258,7 +217,10 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
             )
     if not _require_plain(app, directory=True):
         return
-    manifest = app / "package.ini"
+    manifest = app / BRIDGE_MANIFEST
+    # Legacy manifests remain supported only for removing an old installation.
+    if not _require_plain(manifest, directory=False):
+        manifest = app / "package.ini"
     if not _require_plain(manifest, directory=False):
         if not any(app.iterdir()):
             app.rmdir()
@@ -280,7 +242,11 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
 
     files: list[Path] = []
     dirs: list[Path] = []
-    top_scripts = {"toggle_bridge.py", "autostart_bridge.py"}
+    top_scripts = {"autostart_bridge.py"}
+    legacy_files: set[str] = set()
+    if manifest.name == "package.ini":
+        top_scripts.add("toggle_bridge.py")
+        legacy_files = {"Launch.ogs", "AppIcon.png"}
 
     def scan(directory: Path, names: set[str], scripts: set[str], *, top: bool = False) -> None:
         for child in directory.iterdir():
@@ -306,7 +272,7 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
             else:
                 raise _failure("Unrecognized file in Bridge App retained", path=str(child))
 
-    scan(app, {"package.ini", "Launch.ogs", "AppIcon.png", *top_scripts}, top_scripts, top=True)
+    scan(app, {manifest.name, *legacy_files, *top_scripts}, top_scripts, top=True)
     for path in files:
         if _require_plain(path, directory=False):
             path.unlink()
@@ -390,7 +356,7 @@ def uninstall_bridge_apps(
             )
         steps[step] = "complete"
         step = "app_registration"
-        _remove_app_registration(apps_dir)
+        remove_gallery_registration(apps_dir)
         steps[step] = "complete"
         step = "bridge_files"
         _remove_bridge_files(apps_dir, report["removed_paths"])
