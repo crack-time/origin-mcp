@@ -36,9 +36,11 @@ from origin_mcp.labtalk import (
     column_index_to_letter,
     column_letter_to_index,
     compute_physical_offset_y,
+    curve_width_to_pt,
     escape_labtalk_string,
     hex_to_labtalk_color,
     normalize_template_name,
+    origin_color_to_hex,
     page_units_to_mm,
     pt_to_curve_width,
     sanitize_labtalk_identifier,
@@ -58,6 +60,8 @@ from origin_mcp.paths import (
 )
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.tools.models import (
+    BoundingBox,
+    ColormapInfo,
     ColumnDesignation,
     ColumnEndpointSample,
     ColumnMetadataSpec,
@@ -83,6 +87,7 @@ from origin_mcp.tools.models import (
     PlacedLabelVerification,
     PlaceLabelsResult,
     PlotKind,
+    PlotStyleInfo,
     PlottedDatasetInfo,
     ProjectListing,
     RenderPreviewResult,
@@ -92,6 +97,7 @@ from origin_mcp.tools.models import (
     StatusResult,
     StyleLayersResult,
     TailPolicy,
+    VirtualMatrixSourceInfo,
     WorkbookSummary,
     WriteColumnSpec,
 )
@@ -785,6 +791,144 @@ def origin_list_project(
 # ---------------------------------------------------------------------------
 
 
+_RANGE_BOOK_SHEET_RE = re.compile(
+    r"""^\[([^\]]+)\](?:"((?:[^"]|"")*)"|'((?:[^']|'')*)'|([^!"']*))!(.*)$"""
+)
+_LABEL_BOUNDS_TOL_MM = 0.5
+
+
+def _parse_label_texts(log_text: str) -> dict[tuple[int, str], str]:
+    """Extract multiline ``LABELTEXT_BEGIN``..``LABELTEXT_END`` blocks keyed by (layer, name)."""
+    begin_prefix = f"{SENTINEL}{FIELD_SEP}LABELTEXT_BEGIN{FIELD_SEP}"
+    end_prefix = f"{SENTINEL}{FIELD_SEP}LABELTEXT_END{FIELD_SEP}"
+    texts: dict[tuple[int, str], str] = {}
+    active_key: tuple[int, str] | None = None
+    buf: list[str] = []
+    for raw_line in log_text.splitlines():
+        stripped = raw_line.strip(" \t\r\n")
+        if stripped.startswith(begin_prefix):
+            parts = stripped.split(FIELD_SEP)
+            if len(parts) >= 4:
+                li = _record_int(parts[2])
+                if li is not None and li >= 1:
+                    active_key = (li, parts[3])
+                    buf = []
+                    continue
+        if stripped.startswith(end_prefix) and active_key is not None:
+            parts = stripped.split(FIELD_SEP)
+            if len(parts) >= 4 and (_record_int(parts[2]), parts[3]) == active_key:
+                texts[active_key] = "\n".join(buf)
+                active_key = None
+                buf = []
+                continue
+        if active_key is not None:
+            buf.append(raw_line.rstrip("\r"))
+    return texts
+
+
+def _split_range_book_sheet(raw: str) -> tuple[str | None, str | None]:
+    """Return ``(book_short_name, sheet_name)`` when *raw* names a real backing workbook."""
+    cleaned = raw.strip()
+    match = _RANGE_BOOK_SHEET_RE.fullmatch(cleaned)
+    if match is None:
+        return None, None
+    book = match.group(1).strip()
+    if not book or book == "??":
+        return None, None
+    if match.group(2) is not None:
+        sheet = match.group(2).replace('""', '"')
+    elif match.group(3) is not None:
+        sheet = match.group(3).replace("''", "'")
+    else:
+        sheet = match.group(4) or ""
+    return book, sheet.strip() or None
+
+
+def _parse_plot_style_record(
+    records: list[list[str]], layer_index: int, plot_index: int
+) -> PlotStyleInfo | None:
+    """Extract optional ``PLOTSTYLE`` record matching ``(layer_index, plot_index)``."""
+    rec = next(
+        (
+            r
+            for r in records
+            if len(r) >= 8
+            and r[0] == "PLOTSTYLE"
+            and (_record_int(r[1]), _record_int(r[2])) == (layer_index, plot_index)
+        ),
+        None,
+    )
+    if rec is None:
+        return None
+    color_raw = _record_int(rec[3])
+    width_raw = _record_int(rec[4])
+    return PlotStyleInfo(
+        color_raw=color_raw,
+        color_hex=origin_color_to_hex(color_raw) if color_raw is not None else None,
+        line_width_pt=round(curve_width_to_pt(width_raw), 4)
+        if width_raw is not None and width_raw > 0
+        else None,
+        line_style=_record_int(rec[5]),
+        symbol_shape=_record_int(rec[6]),
+        symbol_size_pt=_optional_float(rec[7]),
+    )
+
+
+def _check_label_bounds(
+    labels: list[GraphLabelInfo],
+    layers: list[LayerInfo],
+    *,
+    page_width_mm: float,
+    page_height_mm: float,
+) -> list[str]:
+    """Flag labels clipping past the page boundary (and Legends extending outside their layer)."""
+    layer_by_idx = {ly.layer_index: ly for ly in layers}
+    clip_warnings: list[str] = []
+    tol = _LABEL_BOUNDS_TOL_MM
+    for lbl in labels:
+        bbox = lbl.bbox
+        if bbox is None or any(v is None for v in (bbox.left, bbox.top, bbox.width, bbox.height)):
+            continue
+        assert bbox.left is not None and bbox.top is not None
+        assert bbox.width is not None and bbox.height is not None
+        right = bbox.left + bbox.width
+        bottom = bbox.top + bbox.height
+        if (
+            bbox.left < -tol
+            or bbox.top < -tol
+            or right > page_width_mm + tol
+            or bottom > page_height_mm + tol
+        ):
+            lbl.out_of_bounds = True
+            lbl.bounds_reason = "outside_page"
+            clip_warnings.append(
+                f"Layer {lbl.layer_index} label '{lbl.name}': bounding box clips outside page "
+                f"({bbox.left:.1f},{bbox.top:.1f},{right:.1f},{bottom:.1f} mm vs "
+                f"{page_width_mm:.1f}x{page_height_mm:.1f} mm)."
+            )
+            continue
+        if lbl.name.lower() == "legend":
+            ly = layer_by_idx.get(lbl.layer_index)
+            if ly is not None:
+                l_right = ly.left_mm + ly.width_mm
+                l_bottom = ly.top_mm + ly.height_mm
+                if (
+                    bbox.left < ly.left_mm - tol
+                    or bbox.top < ly.top_mm - tol
+                    or right > l_right + tol
+                    or bottom > l_bottom + tol
+                ):
+                    lbl.out_of_bounds = True
+                    lbl.bounds_reason = "outside_layer_frame"
+                    clip_warnings.append(
+                        f"Layer {lbl.layer_index} label '{lbl.name}': bounding box extends "
+                        f"outside layer frame ({bbox.left:.1f},{bbox.top:.1f},{right:.1f},"
+                        f"{bottom:.1f} mm vs layer {ly.left_mm:.1f},{ly.top_mm:.1f},"
+                        f"{l_right:.1f},{l_bottom:.1f} mm)."
+                    )
+    return clip_warnings
+
+
 def origin_inspect_graph(
     client: OriginBridgeClient,
     *,
@@ -797,12 +941,16 @@ def origin_inspect_graph(
     res = _run_and_check(
         bound, script, capture_log=True, read_only=True, operation="origin_inspect_graph"
     )
-    records = _parse_sentinel_records(str(res.get("log") or ""))
+    raw_log = str(res.get("log") or "")
+    records = _parse_sentinel_records(raw_log)
+    label_texts = _parse_label_texts(raw_log)
 
     page_info: dict[str, Any] | None = None
     layers: list[LayerInfo] = []
     datasets: list[PlottedDatasetInfo] = []
     labels: list[GraphLabelInfo] = []
+    label_meta: dict[tuple[int, str], list[str]] = {}
+    layer_cmaps: dict[int, ColormapInfo] = {}
     plot_refs: list[list[str]] = []
     warnings: list[str] = []
 
@@ -943,6 +1091,22 @@ def origin_inspect_graph(
                     attach=_safe_int(rec[7], 2),
                 )
             )
+        elif kind == "LABELMETA" and len(rec) >= 9:
+            li_meta = _record_int(rec[1])
+            if li_meta is not None and li_meta >= 1:
+                label_meta[(li_meta, rec[2])] = rec
+        elif kind == "CMAP" and len(rec) >= 7:
+            li_cmap = _record_int(rec[1])
+            if li_cmap is not None and li_cmap >= 1:
+                pal_name = rec[2].strip() or None
+                layer_cmaps[li_cmap] = ColormapInfo(
+                    palette_name=pal_name,
+                    palette_exists=None,
+                    zmin=_optional_float(rec[3]),
+                    zmax=_optional_float(rec[4]),
+                    num_major_levels=_record_int(rec[5]),
+                    num_minor_levels=_record_int(rec[6]),
+                )
 
     if page_info is None:
         raise OriginMCPError(
@@ -950,6 +1114,33 @@ def origin_inspect_graph(
             f"Graph '{graph_name}' could not be inspected (no PAGE readback returned).",
             details={"graph_name": graph_name, "log": res.get("log", "")},
         )
+
+    for ly in layers:
+        if ly.layer_index in layer_cmaps:
+            ly.colormap = layer_cmaps[ly.layer_index]
+
+    for lbl in labels:
+        key = (lbl.layer_index, lbl.name)
+        if key in label_texts:
+            lbl.text = label_texts[key]
+        meta = label_meta.get(key)
+        if meta is not None:
+            left_u = _optional_float(meta[3])
+            top_u = _optional_float(meta[4])
+            width_u = _optional_float(meta[5])
+            height_u = _optional_float(meta[6])
+            # OriginPro 2027 always reports %B.left/top/width/height in 1/600 inch (page_unit=3).
+            lbl.bbox = BoundingBox(
+                left=round(page_units_to_mm(left_u, 3), 3) if left_u is not None else None,
+                top=round(page_units_to_mm(top_u, 3), 3) if top_u is not None else None,
+                width=round(page_units_to_mm(width_u, 3), 3) if width_u is not None else None,
+                height=round(page_units_to_mm(height_u, 3), 3) if height_u is not None else None,
+                unit="mm",
+            )
+            lbl.font_index = _record_int(meta[7])
+            bg = _record_int(meta[8])
+            lbl.background = bg
+            lbl.frame_visible = (bg != 0) if bg is not None else None
 
     _assert_active_window_matches(str(page_info["short_name"]), graph_name, kind="graph")
     if not any(r and r[0] == "INSPECT_END" for r in records):
@@ -1000,6 +1191,10 @@ def origin_inspect_graph(
                         "int __mid=max(1,int((__n+1)/2));",
                         f'type "{SENTINEL}{fs}MATRIXVM{fs}$(__nr){fs}$(__nc){fs}'
                         f'$(__vm[1]){fs}$(__vm[__mid]){fs}$(__vm[__n])";',
+                        f"range -wx __vmx = {pi};",
+                        f"range -wy __vmy = {pi};",
+                        f"range -wz __vmz = {pi};",
+                        f'type "{SENTINEL}{fs}VMSRC{fs}%(__vmx){fs}%(__vmy){fs}%(__vmz)";',
                     ]
                 else:
                     ml += [
@@ -1016,12 +1211,9 @@ def origin_inspect_graph(
                     read_only=True,
                     operation="origin_inspect_graph(matrix samples)",
                 )
+                mrecords = _parse_sentinel_records(str(mr.get("log") or ""))
                 mrec = next(
-                    (
-                        r
-                        for r in _parse_sentinel_records(str(mr.get("log") or ""))
-                        if len(r) >= 6 and r[0] in ("MATRIXVM", "MATRIXCELL")
-                    ),
+                    (r for r in mrecords if len(r) >= 6 and r[0] in ("MATRIXVM", "MATRIXCELL")),
                     None,
                 )
                 if mrec is None:
@@ -1044,6 +1236,35 @@ def origin_inspect_graph(
                             positions, (1, (nr * nc + 1) // 2, nr * nc), mrec[3:6], strict=True
                         )
                     ]
+                    if vm_name is not None:
+                        vrec = next(
+                            (r for r in mrecords if len(r) >= 4 and r[0] == "VMSRC"),
+                            None,
+                        )
+                        if vrec is not None:
+                            resolved_book: str | None = None
+                            resolved_sheet: str | None = None
+                            chosen_range: str | None = None
+                            for cand in (vrec[3], vrec[1], vrec[2]):
+                                bk, sh = _split_range_book_sheet(cand)
+                                if bk is not None:
+                                    resolved_book, resolved_sheet = bk, sh
+                                    chosen_range = cand.strip()
+                                    break
+                            matrix.vm_source = VirtualMatrixSourceInfo(
+                                vm_name=vm_name,
+                                book_short_name=resolved_book,
+                                sheet_name=resolved_sheet,
+                                data_range=chosen_range,
+                                resolved=resolved_book is not None,
+                            )
+                            if resolved_book is not None and not matrix.book_short_name:
+                                matrix.book_short_name = resolved_book
+                            elif resolved_book is None:
+                                warnings.append(
+                                    f"Layer {li} plot {pi}: virtual matrix '{vm_name}' "
+                                    "backing workbook could not be resolved."
+                                )
                 else:
                     matrix.matrix_samples = [
                         MatrixSample(position=pos, row=rr, column=cc, value=_optional_float(val))
@@ -1092,6 +1313,15 @@ def origin_inspect_graph(
             if xyz:
                 prefix += f"{fs}%(__rz){fs}$(__rz[1]){fs}$(__rz[__mid]){fs}$(__rz[__npts])"
             lines.append(f'type "{prefix}";')
+        lines += [
+            "int __sc = 0; get __dp -c __sc;",
+            "int __sw = 0; get __dp -w __sw;",
+            "int __sd = 0; get __dp -d __sd;",
+            "int __sk = 0; get __dp -k __sk;",
+            "int __sz = 0; get __dp -z __sz;",
+            f'type "{SENTINEL}{FIELD_SEP}PLOTSTYLE{FIELD_SEP}{li}{FIELD_SEP}{pi}{FIELD_SEP}'
+            f'$(__sc){FIELD_SEP}$(__sw){FIELD_SEP}$(__sd){FIELD_SEP}$(__sk){FIELD_SEP}$(__sz)";',
+        ]
         try:
             sampled = _run_and_check(
                 bound,
@@ -1113,6 +1343,7 @@ def origin_inspect_graph(
             if (dataset.layer_index, dataset.plot_index) != (li, pi):
                 raise ValueError("Indexed plot sample readback does not match requested plot")
             dataset.source_range = source
+            dataset.style = _parse_plot_style_record(readback, li, pi)
             if dataset.native_plot_type != native:
                 dataset.sample_readback_complete = False
                 # Preserve the native ID already verified by PLOTREF.
@@ -1148,6 +1379,16 @@ def origin_inspect_graph(
                 f"Layer {li} plot {pi}: source/type verified, samples unavailable ({exc})."
             )
 
+    readback_complete = not warnings
+    warnings.extend(
+        _check_label_bounds(
+            labels,
+            layers,
+            page_width_mm=page_info["width_mm"],
+            page_height_mm=page_info["height_mm"],
+        )
+    )
+
     return GraphInspection(
         short_name=page_info["short_name"],
         long_name=page_info["long_name"],
@@ -1159,7 +1400,7 @@ def origin_inspect_graph(
         layers=layers,
         datasets=datasets,
         labels=labels,
-        complete=not warnings,
+        complete=readback_complete,
         warnings=warnings,
     )
 

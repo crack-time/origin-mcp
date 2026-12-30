@@ -1847,3 +1847,118 @@ def test_origin_edit_worksheet_bulk_write_and_sheet_validation(
             book_name="Book24",
             write_columns=[WriteColumnSpec(column="A", values=[1.0])],
         )
+
+
+def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
+    """Verify additive VM/CMAP/PLOTSTYLE/LABELMETA/LABELTEXT parsing and clipping warnings."""
+    from origin_mcp.labtalk import FIELD_SEP, SENTINEL
+
+    fs = FIELD_SEP
+    p = f"{SENTINEL}{fs}"
+    # 50x33 mm page in 1/600 in: 1181 x 780. Layer 1: left=12, top=6, width=33, height=20 mm.
+    main_log = "\n".join(
+        [
+            f"{p}PAGE{fs}GraphHM{fs}Heatmap{fs}/UNTITLED/{fs}1181{fs}780{fs}3{fs}1",
+            f"{p}LAYER{fs}1{fs}12{fs}6{fs}33{fs}20{fs}1{fs}0{fs}10{fs}0{fs}5{fs}"
+            f"2{fs}1{fs}1{fs}1{fs}10{fs}10{fs}4{fs}2{fs}4{fs}2{fs}1{fs}1{fs}9{fs}9",
+            f"{p}PLOTREF{fs}1{fs}1{fs}105{fs}[??]!VM_226",
+            f"{p}PLOTREF{fs}1{fs}2{fs}202{fs}[XY1]Sheet1!B",
+            f"{p}CMAP{fs}1{fs}C:\\Origin\\Palettes\\Rainbow.pal{fs}-2{fs}4{fs}6{fs}1",
+            # XB sits below layer (top=27..31 mm) but INSIDE 33 mm page -> NOT out_of_bounds.
+            f"{p}LABEL{fs}1{fs}XB{fs}5{fs}-1{fs}10{fs}0{fs}2",
+            f"{p}LABELMETA{fs}1{fs}XB{fs}472{fs}638{fs}236{fs}94{fs}1{fs}0",
+            f"{p}LABELTEXT_BEGIN{fs}1{fs}XB",
+            "X Axis",
+            f"{p}LABELTEXT_END{fs}1{fs}XB",
+            # YL clips past left edge of page (left=-8.5 mm) -> outside_page.
+            f"{p}LABEL{fs}1{fs}YL{fs}-2{fs}2.5{fs}10{fs}90{fs}2",
+            f"{p}LABELMETA{fs}1{fs}YL{fs}-200{fs}200{fs}100{fs}300{fs}1{fs}0",
+            # Legend stays inside page (left=40..48 mm) but extends past layer right (45 mm).
+            f"{p}LABEL{fs}1{fs}Legend{fs}9{fs}4{fs}8{fs}0{fs}0",
+            f"{p}LABELMETA{fs}1{fs}Legend{fs}945{fs}200{fs}189{fs}200{fs}1{fs}1",
+            f"{p}LABELTEXT_BEGIN{fs}1{fs}Legend",
+            r"\l(1) Line 1",
+            r"\l(2) Line 2",
+            f"{p}LABELTEXT_END{fs}1{fs}Legend",
+            # Legacy 8-field label with no LABELMETA/LABELTEXT stays backward-compatible.
+            f"{p}LABEL{fs}1{fs}hdrA{fs}1{fs}4.5{fs}9{fs}0{fs}2",
+            f"{p}INSPECT_END",
+        ]
+    )
+    vm_log = "\n".join(
+        [
+            f"{p}MATRIXVM{fs}2{fs}2{fs}-2{fs}1{fs}4",
+            f'{p}VMSRC{fs}[HMProbe]GridSheet!A"Y"{fs}[HMProbe]GridSheet!B"1"{fs}'
+            f'[HMProbe]GridSheet!B"1"',
+        ]
+    )
+    xy_log = "\n".join(
+        [
+            f"{p}PLOT{fs}1{fs}2{fs}[XY1]Sheet1!A{fs}[XY1]Sheet1!B{fs}3{fs}"
+            f"0{fs}1{fs}1{fs}2{fs}2{fs}3{fs}202",
+            f"{p}PLOTSTYLE{fs}1{fs}2{fs}28075553{fs}750{fs}0{fs}2{fs}5",
+        ]
+    )
+
+    class _StubClient:
+        def for_target(self, target: str | None = None) -> _StubClient:
+            return self
+
+        def run_labtalk(
+            self,
+            script: str,
+            *,
+            capture_log: bool = True,
+            read_only: bool = False,
+            timeout: float | None = None,
+        ) -> dict[str, Any]:
+            if "MATRIXVM" in script:
+                return {"ok": True, "log": vm_log, "active_window": "GraphHM"}
+            if "PLOTSTYLE" in script:
+                return {"ok": True, "log": xy_log, "active_window": "GraphHM"}
+            return {"ok": True, "log": main_log, "active_window": "GraphHM"}
+
+    insp = impl.origin_inspect_graph(_StubClient(), graph_name="GraphHM")  # type: ignore[arg-type]
+    assert insp.complete is True
+
+    cmap = insp.layers[0].colormap
+    assert cmap is not None
+    assert cmap.palette_name == r"C:\Origin\Palettes\Rainbow.pal"
+    assert cmap.palette_exists is None
+    assert (cmap.zmin, cmap.zmax, cmap.num_major_levels, cmap.num_minor_levels) == (-2, 4, 6, 1)
+
+    ds_vm, ds_xy = insp.datasets
+    assert ds_vm.source_range == "[??]!VM_226"
+    assert ds_vm.book_short_name == "HMProbe"
+    assert ds_vm.vm_source is not None
+    assert ds_vm.vm_source.resolved is True
+    assert (ds_vm.vm_source.book_short_name, ds_vm.vm_source.sheet_name) == (
+        "HMProbe",
+        "GridSheet",
+    )
+
+    assert ds_xy.style is not None
+    assert ds_xy.style.color_raw == 28075553
+    assert ds_xy.style.color_hex == "#2166AC"
+    assert ds_xy.style.line_width_pt == pytest.approx(1.5)
+    assert (ds_xy.style.line_style, ds_xy.style.symbol_shape) == (0, 2)
+    assert ds_xy.style.symbol_size_pt == pytest.approx(5.0)
+
+    by_name = {lbl.name: lbl for lbl in insp.labels}
+    assert by_name["XB"].text == "X Axis"
+    assert by_name["XB"].frame_visible is False
+    assert by_name["XB"].out_of_bounds is False
+    assert by_name["XB"].bbox is not None and by_name["XB"].bbox.unit == "mm"
+
+    assert by_name["YL"].out_of_bounds is True
+    assert by_name["YL"].bounds_reason == "outside_page"
+
+    assert by_name["Legend"].text == "\\l(1) Line 1\n\\l(2) Line 2"
+    assert by_name["Legend"].frame_visible is True
+    assert by_name["Legend"].out_of_bounds is True
+    assert by_name["Legend"].bounds_reason == "outside_layer_frame"
+
+    assert by_name["hdrA"].text is None
+    assert by_name["hdrA"].bbox is None
+    assert by_name["hdrA"].out_of_bounds is False
+    assert len(insp.warnings) == 2

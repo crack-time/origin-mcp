@@ -22,6 +22,7 @@ from origin_mcp.labtalk import (
     hex_to_rgb,
     mm_to_page_units,
     normalize_template_name,
+    origin_color_to_hex,
     page_units_to_mm,
     pt_to_curve_width,
     sanitize_labtalk_identifier,
@@ -248,3 +249,46 @@ def test_lt012_comment_quote_and_debug_line_masking() -> None:
         'type "ready";\r\npage.height /* a\r\ncomment;\r\n*/ =756; page.height\r\n=757;'
     )
     assert [(i.rule_id, i.line) for i in issues] == [("LT012", 2), ("LT012", 4)]
+
+
+def test_origin_color_to_hex() -> None:
+    assert origin_color_to_hex(0x01000000) == "#000000"
+    assert origin_color_to_hex(0x010000FF) == "#FF0000"
+    assert origin_color_to_hex(0x0100FF00) == "#00FF00"
+    assert origin_color_to_hex(0x01FF0000) == "#0000FF"
+    assert origin_color_to_hex(28075553) == "#2166AC"
+    assert origin_color_to_hex(19601586) == "#B2182B"
+    assert origin_color_to_hex(1) is None
+    assert origin_color_to_hex(0) is None
+
+
+def test_lt016_lt017_guards_and_inspect_cmap_gate() -> None:
+    for bad in (
+        "[BookA]1!col($(cc))[$(rr)] = [BookB]1!col($(cc))[$(rr)];",
+        "[Src]Sheet1!col(1)[2] = [Dst]Sheet2!col(3)[4];",
+        '[BookA]"Sheet 1"!col(1)[1] = [BookB]1!col(2)[1];',
+    ):
+        assert {i.rule_id for i in check_labtalk_safety(bad)} == {"LT016"}
+
+    for bad in ("layer -e VM3;", "layer -e 2", "layer -e PlotName;"):
+        assert {i.rule_id for i in check_labtalk_safety(bad)} == {"LT017"}
+
+    for ok in (
+        "[BookA]1!col(1)[1] = [BookA]1!col(2)[1];",
+        "[booka]1!col(1)[1] = [BookA]2!col(2)[1];",
+        "range rsrc = [BookB]1!$(cc); range rdst = [BookA]1!$(cc); rdst = rsrc;",
+        "[BookA]1!col(1)[1] == [BookB]1!col(1)[1];",
+        "layer -e %C;",
+        "layer.plot = 2; layer -e %c;",
+        "layer -e;",
+        "layer -s 1;",
+        '// [BookA]1!col(1)[1] = [BookB]1!col(1)[1]; layer -e VM3;\ntype "layer -e VM3;";',
+    ):
+        assert check_labtalk_safety(ok) == [], f"Unexpected guard failure for: {ok!r}"
+
+    inspect_script = build_inspect_graph_script("Graph1")
+    assert "if (__has_cmap == 1)" in inspect_script
+    assert "layer.cmap.palette$" in inspect_script
+    assert "LABELMETA" in inspect_script
+    assert "LABELTEXT_BEGIN" in inspect_script
+    assert check_labtalk_safety(inspect_script) == []

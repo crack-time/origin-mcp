@@ -133,6 +133,49 @@ class MatrixSample(BaseModel):
     column: int | None = None
 
 
+class VirtualMatrixSourceInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vm_name: str
+    book_short_name: str | None = None
+    sheet_name: str | None = None
+    sheet_index: int | None = None
+    data_range: str | None = None
+    resolved: bool = False
+
+
+class PlotStyleInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    color_raw: int | None = None
+    color_hex: str | None = None
+    line_width_pt: float | None = None
+    line_style: int | None = None
+    symbol_shape: int | None = None
+    symbol_size_pt: float | None = None
+
+
+class ColormapInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    palette_name: str | None = None
+    palette_exists: bool | None = None
+    zmin: float | None = None
+    zmax: float | None = None
+    num_major_levels: int | None = None
+    num_minor_levels: int | None = None
+
+
+class BoundingBox(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    left: float | None = None
+    top: float | None = None
+    width: float | None = None
+    height: float | None = None
+    unit: str = "mm"
+
+
 class PlottedDatasetInfo(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -156,6 +199,8 @@ class PlottedDatasetInfo(BaseModel):
     matrix_rows: int | None = None
     matrix_columns: int | None = None
     matrix_samples: list[MatrixSample] = Field(default_factory=list)
+    vm_source: VirtualMatrixSourceInfo | None = None
+    style: PlotStyleInfo | None = None
 
 
 class GraphLabelInfo(BaseModel):
@@ -168,6 +213,13 @@ class GraphLabelInfo(BaseModel):
     fsize: float
     rotate: float
     attach: int
+    text: str | None = None
+    font_index: int | None = None
+    background: int | None = None
+    frame_visible: bool | None = None
+    bbox: BoundingBox | None = None
+    out_of_bounds: bool = False
+    bounds_reason: str | None = None
 
 
 class LayerInfo(BaseModel):
@@ -202,6 +254,7 @@ class LayerInfo(BaseModel):
     z_from: float | None = None
     z_to: float | None = None
     z_inc: float | None = None
+    colormap: ColormapInfo | None = None
 
 
 class GraphInspection(BaseModel):
