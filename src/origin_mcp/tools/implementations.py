@@ -16,6 +16,7 @@ from origin_mcp.bridge_client import (
     DiscoveredInstance,
     DiscoveryReport,
     OriginBridgeClient,
+    build_no_live_instances_error,
     extract_project_name,
     match_target,
 )
@@ -58,6 +59,7 @@ from origin_mcp.paths import (
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.tools.models import (
     ColumnDesignation,
+    ColumnEndpointSample,
     ColumnMetadataSpec,
     ColumnSummary,
     ComposeFigureResult,
@@ -89,7 +91,9 @@ from origin_mcp.tools.models import (
     SampledPoint,
     StatusResult,
     StyleLayersResult,
+    TailPolicy,
     WorkbookSummary,
+    WriteColumnSpec,
 )
 
 # OriginLab `wks.col.type` integer codes (verified against Origin 2027).
@@ -546,18 +550,15 @@ def origin_status(
         status_timeout_s=min(timeout_s, 2.0),
     )
     if not report.instances:
-        raise OriginMCPError(
-            ErrorCode.BRIDGE_UNREACHABLE,
-            "No live Origin bridge instances found.",
-            details={
-                "instances_dir": str(client.instances_dir),
-                "legacy_handshake_path": str(client.legacy_handshake_path),
-                "pruned_stale_files": [str(p) for p in report.pruned_files],
-            },
+        raise build_no_live_instances_error(
+            client,
+            report,
             hint=(
                 "Open Origin using the registered User Files Folder, "
                 "or check the installation with origin-mcp doctor."
-            ),
+            )
+            if not report.unreachable_files
+            else None,
         )
 
     # Read-only status / instance listing / sticky target selection
@@ -1240,10 +1241,17 @@ def origin_import_table(
             details={"short_name": imp_rec[1], "rows": rows, "cols": cols},
         )
 
+    sheet_name = imp_rec[6] if len(imp_rec) > 6 else ""
+    sheet_index = _safe_int(imp_rec[7], 1) if len(imp_rec) > 7 else 1
+    sheet_count = _safe_int(imp_rec[8], 1) if len(imp_rec) > 8 else 1
+
     return ImportTableResult(
         short_name=imp_rec[1],
         long_name=imp_rec[2],
         folder=imp_rec[3],
+        sheet_name=sheet_name,
+        sheet_index=sheet_index,
+        sheet_count=sheet_count,
         rows=rows,
         cols=cols,
         columns=columns,
@@ -1277,24 +1285,399 @@ def _validate_non_overlapping_ranges(ranges: Sequence[RowRangeSpec]) -> list[Row
     return list(reversed(sorted_asc))
 
 
+def _format_written_range(
+    col_indices: Sequence[int],
+    start_row: int,
+    rows_written: int,
+) -> str:
+    """Format written cells as Excel/Origin-style ranges (e.g. ``'A1:C821'``)."""
+    end_row = start_row + rows_written - 1
+    sorted_cols = sorted(set(col_indices))
+    runs: list[str] = []
+    run_start = sorted_cols[0]
+    run_end = sorted_cols[0]
+    for col_idx in sorted_cols[1:]:
+        if col_idx == run_end + 1:
+            run_end = col_idx
+        else:
+            runs.append(
+                f"{column_index_to_letter(run_start)}{start_row}:"
+                f"{column_index_to_letter(run_end)}{end_row}"
+            )
+            run_start = run_end = col_idx
+    runs.append(
+        f"{column_index_to_letter(run_start)}{start_row}:{column_index_to_letter(run_end)}{end_row}"
+    )
+    return ",".join(runs)
+
+
+def _normalize_write_columns(
+    write_columns: Sequence[WriteColumnSpec],
+    *,
+    start_row: int,
+) -> tuple[list[dict[str, Any]], int, list[int]]:
+    """Validate shape, column uniqueness, and numeric finiteness for bulk worksheet writes."""
+    if start_row < 1:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            f"start_row must be >= 1, got {start_row}.",
+            details={"start_row": start_row},
+        )
+    seen_cols: set[int] = set()
+    col_indices: list[int] = []
+    expected_len: int | None = None
+    payload: list[dict[str, Any]] = []
+
+    for spec in write_columns:
+        col_idx, col_letter = _resolve_col_letter(spec.column)
+        if col_idx in seen_cols:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"Duplicate target column '{col_letter}' (index {col_idx}) in write_columns.",
+                details={"column": spec.column, "column_index": col_idx},
+            )
+        seen_cols.add(col_idx)
+        col_indices.append(col_idx)
+
+        if not spec.values:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"write_columns entry for column '{col_letter}' cannot be empty.",
+                details={"column": col_letter},
+            )
+        if expected_len is None:
+            expected_len = len(spec.values)
+        elif len(spec.values) != expected_len:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                (
+                    f"Inconsistent column lengths in write_columns: expected {expected_len}, "
+                    f"got {len(spec.values)} for column '{col_letter}'."
+                ),
+                details={
+                    "expected_length": expected_len,
+                    "actual_length": len(spec.values),
+                    "column": col_letter,
+                },
+            )
+
+        clean_vals: list[float | int | str | None] = []
+        for row_offset, v in enumerate(spec.values):
+            if isinstance(v, bool):
+                raise OriginMCPError(
+                    ErrorCode.INVALID_REQUEST,
+                    (
+                        f"Boolean value at column '{col_letter}' row {start_row + row_offset} "
+                        "is not supported; pass numeric, string, or null."
+                    ),
+                )
+            if isinstance(v, float):
+                if math.isinf(v):
+                    raise OriginMCPError(
+                        ErrorCode.INVALID_REQUEST,
+                        (
+                            f"Non-finite float ({v}) at column '{col_letter}' "
+                            f"row {start_row + row_offset} is not allowed."
+                        ),
+                    )
+                clean_vals.append(None if math.isnan(v) else v)
+            else:
+                clean_vals.append(v)
+
+        payload.append(
+            {
+                "index": col_idx,
+                "values": clean_vals,
+                "long_name": spec.long_name,
+                "units": spec.units,
+                "comments": spec.comments,
+                "designation": spec.designation,
+            }
+        )
+
+    assert expected_len is not None
+    return payload, expected_len, col_indices
+
+
+def _resolve_worksheet_target(
+    client: OriginBridgeClient,
+    *,
+    book_name: str,
+    sheet_index: int | None,
+    sheet_name: str | None,
+) -> tuple[int, str, str]:
+    """Validate workbook/sheet selectors via read-only LabTalk before mutating any sheet.
+
+    Returns ``(resolved_sheet_index_1based, resolved_sheet_name, actual_book_name)``.
+    """
+    if sheet_index is not None and sheet_index < 1:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            f"sheet_index must be >= 1, got {sheet_index}.",
+            details={"book_name": book_name, "sheet_index": sheet_index},
+        )
+    if sheet_name is not None and not sheet_name.strip():
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "sheet_name cannot be empty or whitespace.",
+            details={"book_name": book_name},
+        )
+
+    fs = FIELD_SEP
+    lines = [
+        *build_activate_window_lines(book_name),
+        "int __nl = page.nlayers;",
+        f'type "{SENTINEL}{fs}WKS_META{fs}%(page.name$){fs}$(__nl)";',
+        "for (int __si = 1; __si <= __nl; __si++) {",
+        "    page.active = __si;",
+        "    string __sn$ = layer.name$;",
+        f'    type "{SENTINEL}{fs}SHEET{fs}$(__si){fs}%(__sn$)";',
+        "}",
+    ]
+    script = "\n".join(lines) + "\n"
+    assert_labtalk_safe(script)
+    res = _run_and_check(
+        client,
+        script,
+        capture_log=True,
+        read_only=True,
+        operation="origin_edit_worksheet (sheet check)",
+    )
+    records = _parse_sentinel_records(str(res.get("log") or ""))
+    meta_rec: list[str] | None = None
+    sheets: list[tuple[int, str]] = []
+    for rec in records:
+        if rec and rec[0] == "WKS_META" and len(rec) >= 3:
+            meta_rec = rec
+        elif rec and rec[0] == "SHEET" and len(rec) >= 3:
+            sheets.append((_safe_int(rec[1], 1), rec[2]))
+
+    if meta_rec is None:
+        raise OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            f"Could not inspect worksheets of '{book_name}': no WKS_META confirmation.",
+            details={"book_name": book_name, "log": res.get("log", "")},
+        )
+    actual_book = meta_rec[1]
+    _assert_active_window_matches(actual_book, book_name, kind="workbook")
+
+    # Fallback when a minimal mock doesn't emit SHEET records (e.g. legacy single-sheet mocks).
+    nlayers = _safe_int(meta_rec[2], len(sheets))
+    if not sheets and nlayers > 0:
+        sheets = [(i, f"Sheet{i}" if i > 1 else "") for i in range(1, nlayers + 1)]
+    if nlayers <= 0 or not sheets:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            f"Workbook '{actual_book}' contains no worksheets.",
+            details={"book_name": actual_book},
+        )
+
+    sheet_by_idx = dict(sheets)
+    sheet_names_list = [name for _, name in sheets]
+
+    if sheet_index is None and sheet_name is None:
+        return 1, sheet_by_idx.get(1, ""), actual_book
+
+    idx_from_index: int | None = None
+    if sheet_index is not None:
+        if sheet_index > nlayers:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                (
+                    f"sheet_index={sheet_index} out of range for workbook '{actual_book}' "
+                    f"(1..{nlayers})."
+                ),
+                details={
+                    "book_name": actual_book,
+                    "sheet_index": sheet_index,
+                    "sheet_count": nlayers,
+                    "available_sheets": sheet_names_list,
+                },
+            )
+        idx_from_index = sheet_index
+
+    idx_from_name: int | None = None
+    if sheet_name is not None:
+        matches = [idx for idx, nm in sheets if nm == sheet_name]
+        if not matches:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"Worksheet '{sheet_name}' not found in workbook '{actual_book}'.",
+                details={
+                    "book_name": actual_book,
+                    "sheet_name": sheet_name,
+                    "available_sheets": sheet_names_list,
+                },
+            )
+        idx_from_name = matches[0]
+
+    if idx_from_index is not None and idx_from_name is not None and idx_from_index != idx_from_name:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            (
+                f"sheet_index={idx_from_index} ('{sheet_by_idx.get(idx_from_index, '')}') "
+                f"disagrees with sheet_name='{sheet_name}' (index {idx_from_name})."
+            ),
+            details={
+                "book_name": actual_book,
+                "sheet_index": idx_from_index,
+                "sheet_name": sheet_name,
+                "name_resolved_index": idx_from_name,
+            },
+        )
+
+    resolved_idx = idx_from_index if idx_from_index is not None else int(idx_from_name)  # type: ignore[arg-type]
+    return resolved_idx, sheet_by_idx.get(resolved_idx, ""), actual_book
+
+
 def origin_edit_worksheet(
     client: OriginBridgeClient,
     *,
     book_name: str,
-    sheet_index: int = 1,
+    sheet_index: int | None = None,
+    sheet_name: str | None = None,
     derived_columns: Sequence[DerivedColumnSpec] = (),
     column_metadata: Sequence[ColumnMetadataSpec] = (),
     delete_rows: Sequence[RowRangeSpec] = (),
+    write_columns: Sequence[WriteColumnSpec] = (),
+    start_row: int = 1,
+    tail_policy: TailPolicy = "clear_target_cols",
     target: str | None = None,
 ) -> EditWorksheetResult:
-    """Safely derive columns, update metadata/designations, and delete full rows across all cols."""
+    """Safely update an existing worksheet in-place (bulk write, derive cols, metadata, deletes).
+
+    Targets an existing workbook and worksheet by 1-based ``sheet_index`` (bounds-checked) and/or
+    exact ``sheet_name``, never calling ``newbook`` or recreating the sheet so existing graph
+    curve bindings remain intact.
+    """
+    if sheet_index is not None and sheet_index < 1:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            f"sheet_index must be >= 1, got {sheet_index}.",
+            details={"book_name": book_name, "sheet_index": sheet_index},
+        )
+    if sheet_name is not None and not sheet_name.strip():
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "sheet_name cannot be empty or whitespace.",
+            details={"book_name": book_name},
+        )
+    if tail_policy not in ("clear_target_cols", "preserve_tail"):
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            f"Invalid tail_policy {tail_policy!r}; expected 'clear_target_cols' or "
+            "'preserve_tail'.",
+        )
+
     ordered_deletes = _validate_non_overlapping_ranges(delete_rows)
+    write_payload: list[dict[str, Any]] = []
+    rows_written = 0
+    written_range: str | None = None
+    endpoint_samples: list[ColumnEndpointSample] = []
+    resolved_index = 1 if sheet_index is None else sheet_index
+    resolved_sheet_name = sheet_name or ""
+
+    if write_columns:
+        write_payload, rows_written, col_indices = _normalize_write_columns(
+            write_columns,
+            start_row=start_row,
+        )
+        written_range = _format_written_range(col_indices, start_row, rows_written)
+
     bound = client.for_target(target)
+    has_labtalk_edits = bool(derived_columns or column_metadata or ordered_deletes)
+
+    # 1. Native in-place bulk write RPC (preserves curve references, avoids LabTalk escaping).
+    if write_payload:
+        try:
+            write_res = bound.write_worksheet(
+                book_name=book_name,
+                columns=write_payload,
+                sheet_index=sheet_index,
+                sheet_name=sheet_name,
+                start_row=start_row,
+                tail_policy=tail_policy,
+            )
+        except OriginMCPError as exc:
+            if (
+                exc.code == ErrorCode.INVALID_REQUEST
+                and "Unknown bridge RPC method" in exc.message
+                and "write_worksheet" in exc.message
+            ):
+                raise OriginMCPError(
+                    ErrorCode.INVALID_REQUEST,
+                    (
+                        "Connected Origin bridge does not support the native 'write_worksheet' "
+                        "RPC. Upgrade the Windows Bridge together with origin-mcp and reopen "
+                        "Origin."
+                    ),
+                    details={"method": "write_worksheet", "bridge_error": exc.message},
+                    hint="Reinstall the matching Windows Origin Bridge version.",
+                ) from exc
+            raise
+
+        actual_book = str(write_res.get("book_name") or book_name)
+        _assert_active_window_matches(actual_book, book_name, kind="workbook")
+        resolved_index = int(write_res.get("sheet_index") or 1)
+        resolved_sheet_name = str(write_res.get("sheet_name") or "")
+        rows_written = int(write_res.get("rows_written") or rows_written)
+
+        for sample in write_res.get("endpoint_samples") or []:
+            c_idx = int(sample["index"])
+            endpoint_samples.append(
+                ColumnEndpointSample(
+                    index=c_idx,
+                    letter=column_index_to_letter(c_idx),
+                    first=sample.get("first"),
+                    mid=sample.get("mid"),
+                    last=sample.get("last"),
+                )
+            )
+
+        if not has_labtalk_edits:
+            columns_out: list[ColumnSummary] = []
+            for c_info in write_res.get("columns") or []:
+                c_idx = int(c_info["index"])
+                raw_desig = c_info.get("designation")
+                desig_typed: ColumnDesignation | None = (
+                    raw_desig if raw_desig in _DESIGNATION_CODE else None
+                )
+                columns_out.append(
+                    ColumnSummary(
+                        index=c_idx,
+                        letter=column_index_to_letter(c_idx),
+                        long_name=str(c_info.get("long_name") or ""),
+                        units=str(c_info.get("units") or ""),
+                        comments=str(c_info.get("comments") or ""),
+                        designation=desig_typed,
+                    )
+                )
+            return EditWorksheetResult(
+                book_name=actual_book,
+                sheet_index=resolved_index,
+                sheet_name=resolved_sheet_name,
+                rows=int(write_res.get("rows") or 0),
+                cols=int(write_res.get("cols") or 0),
+                derived_columns_added=0,
+                rows_deleted=0,
+                rows_written=rows_written,
+                written_range=written_range,
+                endpoint_samples=endpoint_samples,
+                columns=columns_out,
+            )
+    elif sheet_name is not None or (sheet_index is not None and sheet_index > 1):
+        # Validate sheet bounds/name before executing any LabTalk mutation.
+        resolved_index, resolved_sheet_name, _ = _resolve_worksheet_target(
+            bound,
+            book_name=book_name,
+            sheet_index=sheet_index,
+            sheet_name=sheet_name,
+        )
 
     fs = FIELD_SEP
     lines: list[str] = [
         *build_activate_window_lines(book_name),
-        f"page.active = {sheet_index};",
+        f"page.active = {resolved_index};",
         "int __rows_before = wks.maxrows;",
     ]
 
@@ -1333,8 +1716,9 @@ def origin_edit_worksheet(
         [
             "int __nrows = wks.maxrows;",
             "int __ncols = wks.ncols;",
+            "string __sn$ = layer.name$;",
             f'type "{SENTINEL}{fs}WKS{fs}%(page.name$){fs}$(__nrows){fs}'
-            f'$(__ncols){fs}$(__rows_before)";',
+            f'$(__ncols){fs}$(__rows_before){fs}%(__sn$){fs}$(page.active)";',
             "for (int __ci = 1; __ci <= __ncols; __ci++) {",
             "    wks.col = __ci;",
             "    string __cl$ = wks.col.lname$;",
@@ -1382,14 +1766,22 @@ def origin_edit_worksheet(
     rows_after = _safe_int(wks_rec[2], 0)
     rows_before = _safe_int(wks_rec[4], rows_after)
     actual_deleted = max(0, rows_before - rows_after)
+    if len(wks_rec) > 5 and not resolved_sheet_name:
+        resolved_sheet_name = wks_rec[5]
+    if len(wks_rec) > 6:
+        resolved_index = _safe_int(wks_rec[6], resolved_index)
 
     return EditWorksheetResult(
         book_name=wks_rec[1],
-        sheet_index=sheet_index,
+        sheet_index=resolved_index,
+        sheet_name=resolved_sheet_name,
         rows=rows_after,
         cols=_safe_int(wks_rec[3], 0),
         derived_columns_added=len(derived_columns),
         rows_deleted=actual_deleted,
+        rows_written=rows_written,
+        written_range=written_range,
+        endpoint_samples=endpoint_samples,
         columns=columns,
     )
 

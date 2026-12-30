@@ -30,6 +30,7 @@ from origin_mcp.tools.models import (
     LayerStyleSpec,
     PlotBindingSpec,
     RowRangeSpec,
+    WriteColumnSpec,
 )
 
 _FS = FIELD_SEP
@@ -204,6 +205,119 @@ class StrictMockOriginRuntime:
     def eval_float(self, expr: str) -> float:
         return 10.40
 
+    def write_worksheet(
+        self,
+        *,
+        book_name: str,
+        columns: list[dict[str, Any]],
+        sheet_index: int | None = None,
+        sheet_name: str | None = None,
+        start_row: int = 1,
+        tail_policy: str = "clear_target_cols",
+    ) -> dict[str, Any]:
+        import math
+
+        if book_name not in self.workbooks:
+            raise ValueError(f"Workbook '{book_name}' not found.")
+        book = self.workbooks[book_name]
+        sheet_names = list(book.get("sheet_names") or [book.get("sheet_name") or "Sheet1"])
+        if sheet_index is None and sheet_name is None:
+            resolved_idx = 1
+        else:
+            idx_i: int | None = None
+            if sheet_index is not None:
+                if not 1 <= sheet_index <= len(sheet_names):
+                    raise ValueError(
+                        f"sheet_index {sheet_index} out of range (1..{len(sheet_names)})."
+                    )
+                idx_i = sheet_index
+            idx_n: int | None = None
+            if sheet_name is not None:
+                if sheet_name not in sheet_names:
+                    raise ValueError(f"Worksheet '{sheet_name}' not found.")
+                idx_n = sheet_names.index(sheet_name) + 1
+            if idx_i is not None and idx_n is not None and idx_i != idx_n:
+                raise ValueError(f"sheet_index={idx_i} disagrees with sheet_name='{sheet_name}'.")
+            resolved_idx = idx_i if idx_i is not None else int(idx_n or 1)
+
+        # Preserve sheet/book objects in-place (simulating live curve bindings).
+        rows_before = int(book["rows"])
+        rows_written = len(columns[0]["values"])
+        start0 = start_row - 1
+        end_row = start_row + rows_written - 1
+        code_map = {"Y": 1, "Disregard": 2, "YErr": 3, "X": 4, "Label": 5, "Z": 6, "XErr": 7}
+        rev_map = {v: k for k, v in code_map.items()}
+
+        max_col = max(int(c["index"]) for c in columns)
+        while len(book["cols"]) < max_col:
+            book["cols"].append(
+                {"long_name": "", "units": "", "comments": "", "type": 1, "values": []}
+            )
+
+        for spec in columns:
+            c0 = int(spec["index"]) - 1
+            col_obj = book["cols"][c0]
+            vals: list[Any] = list(col_obj["values"])
+            target_len = max(len(vals), end_row)
+            if len(vals) < target_len:
+                vals.extend([None] * (target_len - len(vals)))
+            for offset, v in enumerate(spec["values"]):
+                vals[start0 + offset] = v
+            if tail_policy == "clear_target_cols" and rows_before > end_row:
+                for r in range(end_row, len(vals)):
+                    vals[r] = None
+            col_obj["values"] = vals
+            if spec.get("long_name") is not None:
+                col_obj["long_name"] = str(spec["long_name"])
+            if spec.get("units") is not None:
+                col_obj["units"] = str(spec["units"])
+            if spec.get("comments") is not None:
+                col_obj["comments"] = str(spec["comments"])
+            if spec.get("designation") is not None:
+                col_obj["type"] = code_map[str(spec["designation"])]
+
+        def _col_maxrow(values: list[Any]) -> int:
+            for i in range(len(values) - 1, -1, -1):
+                v = values[i]
+                if v is not None and v != "" and not (isinstance(v, float) and math.isnan(v)):
+                    return i + 1
+            return 0
+
+        book["rows"] = max((_col_maxrow(c["values"]) for c in book["cols"]), default=0)
+        mid_row = start_row + (rows_written - 1) // 2
+        samples = []
+        for spec in columns:
+            c_idx = int(spec["index"])
+            vals = book["cols"][c_idx - 1]["values"]
+            samples.append(
+                {
+                    "index": c_idx,
+                    "first": vals[start_row - 1],
+                    "mid": vals[mid_row - 1],
+                    "last": vals[end_row - 1],
+                }
+            )
+        return {
+            "book_name": book_name,
+            "sheet_index": resolved_idx,
+            "sheet_name": sheet_names[resolved_idx - 1],
+            "rows": book["rows"],
+            "cols": len(book["cols"]),
+            "rows_written": rows_written,
+            "endpoint_samples": samples,
+            "columns": [
+                {
+                    "index": i,
+                    "long_name": c["long_name"],
+                    "units": c["units"],
+                    "comments": c["comments"],
+                    "designation": rev_map.get(c["type"]),
+                }
+                for i, c in enumerate(book["cols"], start=1)
+            ],
+            "active_window": book_name,
+        }
+
     def _validate_strict_labtalk(self, script: str) -> None:
         for reason, pat in self._FORBIDDEN_PATTERNS:
             if pat.search(script):
@@ -323,6 +437,9 @@ class StrictMockOriginRuntime:
                 "folder": self.active_folder,
                 "rows": len(data_rows),
                 "cols": cols_data,
+                "sheet_name": Path(win_path.replace("\\", "/")).stem,
+                "sheet_index": 1,
+                "sheet_count": 1,
             }
             self.active_window = real_short_name
             nrows = len(data_rows)
@@ -338,6 +455,9 @@ class StrictMockOriginRuntime:
                         self.active_folder,
                         str(nrows),
                         str(ncols),
+                        self.workbooks[real_short_name]["sheet_name"],
+                        "1",
+                        "1",
                     ]
                 )
             )
@@ -393,10 +513,26 @@ class StrictMockOriginRuntime:
                     )
                 )
 
+        # 3a. Read-only worksheet metadata check
+        if f"{SENTINEL}{_FS}WKS_META" in script:
+            book = self.workbooks[self.active_window]
+            sheet_names = list(book.get("sheet_names") or [book.get("sheet_name") or "Sheet1"])
+            logs.append(_FS.join([SENTINEL, "WKS_META", self.active_window, str(len(sheet_names))]))
+            for s_idx, s_name in enumerate(sheet_names, start=1):
+                logs.append(_FS.join([SENTINEL, "SHEET", str(s_idx), s_name]))
+
         # 3. Edit worksheet
-        if f"{SENTINEL}{_FS}WKS" in script:
+        if f"{SENTINEL}{_FS}WKS{_FS}" in script:
             book = self.workbooks[self.active_window]
             rows_before = book["rows"]
+            sheet_names = list(book.get("sheet_names") or [book.get("sheet_name") or "Sheet1"])
+            pa_match = re.search(r"page\.active\s*=\s*(\d+);", script)
+            active_idx = int(pa_match.group(1)) if pa_match else 1
+            active_sheet_name = (
+                sheet_names[active_idx - 1]
+                if 1 <= active_idx <= len(sheet_names)
+                else sheet_names[0]
+            )
             added = script.count("wks.addcol();")
             for _ in range(added):
                 book["cols"].append(
@@ -440,6 +576,8 @@ class StrictMockOriginRuntime:
                         str(book["rows"]),
                         str(len(book["cols"])),
                         str(rows_before),
+                        active_sheet_name,
+                        str(active_idx),
                     ]
                 )
             )
@@ -1065,6 +1203,9 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     )
     assert imp.short_name == "NiDOS1"
     assert imp.long_name == "Ni | DOS"
+    assert imp.sheet_name == "staged_file"
+    assert imp.sheet_index == 1
+    assert imp.sheet_count == 1
     assert imp.columns[0].long_name == "|E - E_F|"
     assert imp.columns[1].long_name == "DOS | 0V"
     assert imp.rows == 3
@@ -1657,3 +1798,149 @@ def test_paged_project_listing_recovers_truncated_capture(mock_bridge_env: Any) 
     assert not failed["ok"]
     assert failed["error"]["code"] == "LABTALK_RUNTIME_ERROR"
     assert "incomplete" in failed["error"]["message"]
+
+
+def test_origin_edit_worksheet_bulk_write_and_sheet_validation(
+    mock_bridge_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-place 821-row A:C write preserves curve refs, sheet targeting, and tail policies."""
+    client, runtime, *_ = mock_bridge_env
+    # Seed Book24 with 900 rows across A:D and a graph curve binding referencing Book24.
+    runtime.workbooks["Book24"] = {
+        "long_name": "MD Curve Data",
+        "folder": "/",
+        "rows": 900,
+        "sheet_names": ["Overview", "RawData"],
+        "cols": [
+            {
+                "long_name": "Time",
+                "units": "ns",
+                "comments": "",
+                "type": 4,
+                "values": [float(i) for i in range(900)],
+            },
+            {
+                "long_name": "Y1",
+                "units": "",
+                "comments": "",
+                "type": 1,
+                "values": [float(i * 2) for i in range(900)],
+            },
+            {
+                "long_name": "Y2",
+                "units": "",
+                "comments": "",
+                "type": 1,
+                "values": [float(i * 3) for i in range(900)],
+            },
+            {
+                "long_name": "KeepMe",
+                "units": "",
+                "comments": "",
+                "type": 1,
+                "values": [100.0 + i for i in range(900)],
+            },
+        ],
+    }
+    runtime.graphs["Graph15"] = {
+        "long_name": "Graph15",
+        "folder": "/",
+        "width_mm": 100.0,
+        "height_mm": 70.0,
+        "layers": {1: {"plots": [("Book24_A", "Book24_B")], "labels": {}}},
+    }
+    scripts_before = len(runtime.executed_scripts)
+    book_obj_before = runtime.workbooks["Book24"]
+
+    # 1. Write 821 rows across A:C by sheet_name; default tail_policy clears only A:C tail.
+    xs = [i * 0.1 for i in range(821)]
+    ys = [i * 0.5 for i in range(821)]
+    zs = [i * 1.25 for i in range(821)]
+    res = impl.origin_edit_worksheet(
+        client,
+        book_name="Book24",
+        sheet_name="RawData",
+        write_columns=[
+            WriteColumnSpec(column="A", values=xs),
+            WriteColumnSpec(column="B", values=ys),
+            WriteColumnSpec(column="C", values=zs),
+        ],
+    )
+    assert runtime.workbooks["Book24"] is book_obj_before
+    assert runtime.graphs["Graph15"]["layers"][1]["plots"] == [("Book24_A", "Book24_B")]
+    assert len(runtime.executed_scripts) == scripts_before  # zero newbook / LabTalk roundtrips!
+    assert res.sheet_index == 2
+    assert res.sheet_name == "RawData"
+    assert res.rows_written == 821
+    assert res.written_range == "A1:C821"
+    assert [s.letter for s in res.endpoint_samples] == ["A", "B", "C"]
+    assert res.endpoint_samples[0].first == pytest.approx(0.0)
+    assert res.endpoint_samples[0].mid == pytest.approx(41.0)
+    assert res.endpoint_samples[0].last == pytest.approx(82.0)
+    assert res.endpoint_samples[2].last == pytest.approx(820 * 1.25)
+    # Tail cleared ONLY in A:C; column D preserved intact through row 900.
+    cols = runtime.workbooks["Book24"]["cols"]
+    assert cols[0]["values"][821] is None and cols[1]["values"][899] is None
+    assert cols[2]["values"][821] is None
+    assert cols[3]["values"][821] == pytest.approx(921.0)
+    assert cols[3]["values"][899] == pytest.approx(999.0)
+
+    # 2. preserve_tail + offset start_row/start_col leaves rows before/after untouched.
+    res_off = impl.origin_edit_worksheet(
+        client,
+        book_name="Book24",
+        sheet_index=2,
+        start_row=3,
+        tail_policy="preserve_tail",
+        write_columns=[
+            WriteColumnSpec(column="B", values=[10.0, 20.0, 30.0]),
+            WriteColumnSpec(column="C", values=[11.0, 21.0, 31.0]),
+        ],
+    )
+    assert res_off.written_range == "B3:C5"
+    assert cols[1]["values"][1] == pytest.approx(0.5)
+    assert cols[1]["values"][2:5] == [10.0, 20.0, 30.0]
+    assert cols[1]["values"][5] == pytest.approx(2.5)
+
+    # 3. Validation errors: out-of-range index, disagreement, ragged lengths, non-finite float.
+    with pytest.raises(OriginMCPError, match="out of range"):
+        impl.origin_edit_worksheet(client, book_name="Book24", sheet_index=9, delete_rows=[])
+    with pytest.raises(OriginMCPError, match="disagrees"):
+        impl.origin_edit_worksheet(
+            client,
+            book_name="Book24",
+            sheet_index=1,
+            sheet_name="RawData",
+            write_columns=[WriteColumnSpec(column="A", values=[1.0])],
+        )
+    with pytest.raises(OriginMCPError, match="Inconsistent column lengths"):
+        impl.origin_edit_worksheet(
+            client,
+            book_name="Book24",
+            write_columns=[
+                WriteColumnSpec(column="A", values=[1.0, 2.0]),
+                WriteColumnSpec(column="B", values=[3.0]),
+            ],
+        )
+    with pytest.raises(OriginMCPError, match="Non-finite"):
+        impl.origin_edit_worksheet(
+            client,
+            book_name="Book24",
+            write_columns=[WriteColumnSpec(column="A", values=[float("inf")])],
+        )
+
+    # 4. Clear upgrade error against an older bridge lacking write_worksheet RPC.
+    def _legacy_unknown(*args: Any, **kwargs: Any) -> Any:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "Unknown bridge RPC method: 'write_worksheet'.",
+        )
+
+    monkeypatch.setattr(OriginBridgeClient, "write_worksheet", _legacy_unknown)
+    with pytest.raises(OriginMCPError, match="Upgrade the Windows Bridge"):
+        impl.origin_edit_worksheet(
+            client,
+            book_name="Book24",
+            write_columns=[WriteColumnSpec(column="A", values=[1.0])],
+        )

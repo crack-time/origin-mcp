@@ -25,6 +25,8 @@ from origin_mcp.tools.models import (
     MergeDirection,
     PfitMargin,
     RowRangeSpec,
+    TailPolicy,
+    WriteColumnSpec,
 )
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -133,21 +135,34 @@ def create_server(
     @mcp.tool()
     def origin_edit_worksheet(
         book_name: str,
-        sheet_index: int = 1,
+        sheet_index: int | None = None,
+        sheet_name: str | None = None,
         derived_columns: list[DerivedColumnSpec] | None = None,
         column_metadata: list[ColumnMetadataSpec] | None = None,
         delete_rows: list[RowRangeSpec] | None = None,
+        write_columns: list[WriteColumnSpec] | None = None,
+        start_row: int = 1,
+        tail_policy: TailPolicy = "clear_target_cols",
         target: str | None = None,
     ) -> dict[str, Any]:
-        """Derive formula columns, update column metadata/designations, or delete full rows."""
+        """Edit an existing worksheet in-place (preserves graph curve refs).
+
+        Supports bulk column writes via ``write_columns`` (with ``start_row`` and
+        ``tail_policy``), targeting by 1-based ``sheet_index`` or exact ``sheet_name``,
+        plus derived formula columns, column metadata/designations, and full-row deletes.
+        """
         return _execute_tool(
             lambda: impl.origin_edit_worksheet(
                 bridge_client,
                 book_name=book_name,
                 sheet_index=sheet_index,
+                sheet_name=sheet_name,
                 derived_columns=derived_columns or [],
                 column_metadata=column_metadata or [],
                 delete_rows=delete_rows or [],
+                write_columns=write_columns or [],
+                start_row=start_row,
+                tail_policy=tail_policy,
                 target=target,
             )
         )

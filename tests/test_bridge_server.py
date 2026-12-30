@@ -423,3 +423,248 @@ def test_port_bind_ephemeral_fallback_and_fatal_cleanup(
         s_fail.start()
     assert stop_called is True
     assert not (tmp_path / "bridge_fatal.json").exists()
+
+
+def test_embedded_runtime_error_capture_and_redirection_guard() -> None:
+    """old_redir failure never sticks type.redirection at 2048; exceptions keep %Z/window/ms."""
+
+    class _FakeOp:
+        def __init__(self, *, fail_redir_read: bool, raise_on_exec: bool) -> None:
+            self.fail_redir_read = fail_redir_read
+            self.raise_on_exec = raise_on_exec
+            self.z = "prior"
+            self.redir_writes: list[int] = []
+
+        def lt_int(self, expr: str) -> int:
+            if expr == "type.redirection" and self.fail_redir_read:
+                raise RuntimeError("cannot read type.redirection")
+            return 1
+
+        def get_lt_str(self, name: str) -> str:
+            if name == "%Z":
+                return self.z
+            if name == "%H":
+                return "Book24"
+            return ""
+
+        def set_lt_str(self, name: str, val: str) -> None:
+            if name == "%Z":
+                self.z = val
+
+        def lt_exec(self, script: str) -> bool:
+            if "type.redirection = " in script:
+                val = int(script.split("type.redirection = ", 1)[1].split(";", 1)[0])
+                self.redir_writes.append(val)
+                return True
+            if script.strip() == '%Z = "";':
+                self.z = ""
+                return True
+            # Simulate script emitting partial output before raising a Python exception.
+            self.z = "partial log before crash"
+            if self.raise_on_exec:
+                raise RuntimeError("Origin C fault")
+            return True
+
+    # Case 1: lt_int("type.redirection") fails -> never writes 2048!
+    op_no_redir = _FakeOp(fail_redir_read=True, raise_on_exec=False)
+    rt1 = EmbeddedOriginRuntime(op_module=op_no_redir)
+    res1 = rt1.run_labtalk('type "hello";', capture_log=True)
+    assert res1["ok"] is True
+    assert 2048 not in op_no_redir.redir_writes
+    assert op_no_redir.z == "prior"
+
+    # Case 2: op.lt_exec() raises -> preserves %Z log, active_window, elapsed_ms, and restores.
+    op_boom = _FakeOp(fail_redir_read=False, raise_on_exec=True)
+    rt2 = EmbeddedOriginRuntime(op_module=op_boom)
+    with pytest.raises(RuntimeError, match="Origin C fault") as exc_info:
+        rt2.run_labtalk('type "partial";', capture_log=True)
+    assert exc_info.value.log == "partial log before crash"  # type: ignore[attr-defined]
+    assert exc_info.value.active_window == "Book24"  # type: ignore[attr-defined]
+    assert isinstance(exc_info.value.elapsed_ms, float)  # type: ignore[attr-defined]
+    assert op_boom.redir_writes == [2048, 1]
+    assert op_boom.z == "prior"
+
+    # Server propagates those preserved details in LABTALK_RUNTIME_ERROR.
+    from origin_mcp.bridge.wire import WireError
+
+    disp_err = ThreadPumpDispatcher(tick_interval_s=0.01)
+    disp_err.start()
+    try:
+        srv = OriginBridgeServer(
+            runtime=rt2,
+            dispatcher=disp_err,
+            port=0,
+        )
+        with pytest.raises(WireError) as wire_err:
+            srv._dispatch_request(
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": "r-err",
+                    "token": srv.token,
+                    "method": "run_labtalk",
+                    "params": {"script": 'type "partial";', "capture_log": True},
+                },
+                "r-err",
+            )
+    finally:
+        disp_err.stop()
+    assert wire_err.value.code == "LABTALK_RUNTIME_ERROR"
+    assert wire_err.value.details["log"] == "partial log before crash"
+    assert wire_err.value.details["active_window"] == "Book24"
+    assert isinstance(wire_err.value.details["elapsed_ms"], float)
+
+
+def test_embedded_runtime_write_worksheet_in_place_and_tail_policy() -> None:
+    """EmbeddedOriginRuntime.write_worksheet writes in-place via originpro and handles tails."""
+    import math
+
+    class _FakeCol:
+        def __init__(self, values: list[Any], lname: str = "") -> None:
+            self.values = list(values)
+            self.lname = lname
+            self.units = ""
+            self.comments = ""
+            self.fmt = 0
+
+        def SetData(self, data: list[Any], start: int = 0) -> None:
+            end = start + len(data)
+            if len(self.values) < end:
+                self.values.extend([math.nan] * (end - len(self.values)))
+            for i, v in enumerate(data):
+                self.values[start + i] = v
+
+        def GetDataFormat(self) -> int:
+            return self.fmt
+
+        def GetData(self, nstart: int = 0, nend: int = -1) -> list[Any]:
+            return self.values[nstart:] if nend < 0 else self.values[nstart : nend + 1]
+
+        def SetLongName(self, v: str) -> None:
+            self.lname = v
+
+        def SetUnits(self, v: str) -> None:
+            self.units = v
+
+        def SetComments(self, v: str) -> None:
+            self.comments = v
+
+        def GetLongName(self) -> str:
+            return self.lname
+
+        def GetUnits(self) -> str:
+            return self.units
+
+        def GetComments(self) -> str:
+            return self.comments
+
+    class _FakeWksObj:
+        def __init__(self, name: str, cols: list[_FakeCol]) -> None:
+            self._name = name
+            self._cols = cols
+            self.designations: dict[int, str] = {}
+
+        def GetName(self) -> str:
+            return self._name
+
+        @property
+        def Cols(self) -> int:
+            return len(self._cols)
+
+        @Cols.setter
+        def Cols(self, n: int) -> None:
+            while len(self._cols) < n:
+                self._cols.append(_FakeCol([]))
+
+        def __getitem__(self, idx: int) -> _FakeCol:
+            return self._cols[idx]
+
+        def SetColDesignations(self, axis: str, _rep: int, c1: int, c2: int) -> None:
+            for c in range(c1, c2 + 1):
+                self.designations[c] = axis
+
+    class _FakeWks:
+        def __init__(self, obj: _FakeWksObj) -> None:
+            self.obj = obj
+
+        @property
+        def cols(self) -> int:
+            return self.obj.Cols
+
+        @cols.setter
+        def cols(self, n: int) -> None:
+            self.obj.Cols = n
+
+        @property
+        def rows(self) -> int:
+            max_r = 0
+            for c in self.obj._cols:
+                for i in range(len(c.values) - 1, -1, -1):
+                    v = c.values[i]
+                    if v is not None and v != "" and not (isinstance(v, float) and math.isnan(v)):
+                        max_r = max(max_r, i + 1)
+                        break
+            return max_r
+
+        def _cgetdata(self, colobj: _FakeCol, nstart: int = 0, nend: int = -1) -> list[Any]:
+            return colobj.GetData(nstart, nend)
+
+        def cell(self, row: int, col: int) -> str:
+            return str(self.obj[col].values[row])
+
+        def get_int(self, _name: str) -> int:
+            return 1
+
+    class _FakeLayers:
+        def __init__(self, items: list[_FakeWksObj]) -> None:
+            self._items = items
+
+        def GetCount(self) -> int:
+            return len(self._items)
+
+        def __call__(self, i: int) -> _FakeWksObj:
+            return self._items[i]
+
+    class _FakeBook:
+        def __init__(self, name: str, sheets: list[_FakeWksObj]) -> None:
+            self.name = name
+            self.obj = type(
+                "_Obj", (), {"Layers": _FakeLayers(sheets), "GetName": lambda _: name}
+            )()
+            self._sheets = sheets
+
+        def __getitem__(self, idx: int) -> _FakeWks:
+            return _FakeWks(self._sheets[idx])
+
+    col_a = _FakeCol([1.0, 2.0, 3.0, 4.0, 5.0], "X")
+    col_b = _FakeCol([10.0, 20.0, 30.0, 40.0, 50.0], "Y")
+    col_d = _FakeCol([9.0, 9.0, 9.0, 9.0, 9.0], "Keep")
+    sheet = _FakeWksObj("Raw", [col_a, col_b, _FakeCol([]), col_d])
+    book = _FakeBook("Book24", [sheet])
+    fake_op = type(
+        "_Op",
+        (),
+        {
+            "find_book": staticmethod(lambda kind, name: book if name == "Book24" else None),
+            "po": type("_Po", (), {"DF_TEXT": 1})(),
+        },
+    )()
+
+    rt = EmbeddedOriginRuntime(op_module=fake_op)
+    out = rt.write_worksheet(
+        book_name="Book24",
+        sheet_name="Raw",
+        columns=[
+            {"index": 1, "values": [100.0, 200.0], "designation": "X"},
+            {"index": 2, "values": [1.5, None], "units": "eV"},
+        ],
+        tail_policy="clear_target_cols",
+    )
+    assert out["sheet_name"] == "Raw"
+    assert out["rows_written"] == 2
+    assert out["endpoint_samples"][0] == {"index": 1, "first": 100.0, "mid": 100.0, "last": 200.0}
+    assert out["endpoint_samples"][1] == {"index": 2, "first": 1.5, "mid": 1.5, "last": None}
+    assert math.isnan(col_a.values[4])
+    assert math.isnan(col_b.values[1]) and math.isnan(col_b.values[4])
+    assert col_d.values == [9.0, 9.0, 9.0, 9.0, 9.0]
+    assert col_b.units == "eV"
+    assert sheet.designations[0] == "X"

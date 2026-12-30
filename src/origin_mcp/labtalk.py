@@ -1061,6 +1061,9 @@ def build_import_table_script(
         requested_long_name = long_name if long_name is not None else book_name
         lines.append(f'page.longname$ = "{escape_labtalk_string(requested_long_name)}";')
     lines.append("string __bn$ = page.name$;")
+    lines.append("string __sn$ = layer.name$;")
+    lines.append("int __si = page.active;")
+    lines.append("int __sc = page.nlayers;")
     lines.append('string __fp$ = "";')
     lines.append("pe_path page:=page.name$ path:=__fp$;")
     lines.append("int __nrows = wks.maxrows;")
@@ -1069,7 +1072,7 @@ def build_import_table_script(
     lines.append("if (__mid < 1) __mid = 1;")
     lines.append(
         f'type "{SENTINEL}{fs}IMPORT{fs}%(__bn$){fs}%(page.longname$){fs}%(__fp$){fs}'
-        f'$(__nrows){fs}$(__ncols)";'
+        f'$(__nrows){fs}$(__ncols){fs}%(__sn$){fs}$(__si){fs}$(__sc)";'
     )
     lines.append("for (int __ci = 1; __ci <= __ncols; __ci++) {")
     lines.append("    wks.col = __ci;")
