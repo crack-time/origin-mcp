@@ -152,6 +152,7 @@ class PlotStyleInfo(BaseModel):
     line_width_pt: float | None = None
     line_style: int | None = None
     symbol_shape: int | None = None
+    # Raw integer returned by `get __dp -z`; units are not yet confirmed as pt on Origin 2027.
     symbol_size_pt: float | None = None
 
 

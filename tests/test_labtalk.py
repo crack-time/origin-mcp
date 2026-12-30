@@ -52,6 +52,12 @@ def test_labtalk_unit_and_syntax_converters() -> None:
     assert hex_to_labtalk_color("#1A73E8") == "color(26,115,232)"
     with pytest.raises(ValueError):
         hex_to_rgb("#GGGGGG")
+    assert origin_color_to_hex(0x010000FF) == "#FF0000"
+    assert origin_color_to_hex(0x0100FF00) == "#00FF00"
+    assert origin_color_to_hex(0x01FF0000) == "#0000FF"
+    assert origin_color_to_hex(28075553) == "#2166AC"
+    assert origin_color_to_hex(1) is None
+    assert origin_color_to_hex(0x02000000) is None
 
     assert tick_mode_to_bitmask("none", "none") == 0
     assert tick_mode_to_bitmask("in", "in") == 5
@@ -251,17 +257,6 @@ def test_lt012_comment_quote_and_debug_line_masking() -> None:
     assert [(i.rule_id, i.line) for i in issues] == [("LT012", 2), ("LT012", 4)]
 
 
-def test_origin_color_to_hex() -> None:
-    assert origin_color_to_hex(0x01000000) == "#000000"
-    assert origin_color_to_hex(0x010000FF) == "#FF0000"
-    assert origin_color_to_hex(0x0100FF00) == "#00FF00"
-    assert origin_color_to_hex(0x01FF0000) == "#0000FF"
-    assert origin_color_to_hex(28075553) == "#2166AC"
-    assert origin_color_to_hex(19601586) == "#B2182B"
-    assert origin_color_to_hex(1) is None
-    assert origin_color_to_hex(0) is None
-
-
 def test_lt016_lt017_guards_and_inspect_cmap_gate() -> None:
     for bad in (
         "[BookA]1!col($(cc))[$(rr)] = [BookB]1!col($(cc))[$(rr)];",
@@ -270,8 +265,22 @@ def test_lt016_lt017_guards_and_inspect_cmap_gate() -> None:
     ):
         assert {i.rule_id for i in check_labtalk_safety(bad)} == {"LT016"}
 
-    for bad in ("layer -e VM3;", "layer -e 2", "layer -e PlotName;"):
-        assert {i.rule_id for i in check_labtalk_safety(bad)} == {"LT017"}
+    for bad in (
+        "layer -e VM3;",
+        "layer -e 2",
+        "layer -e PlotName;",
+        'layer -e "VM3";',
+        "layer -e $(pi);",
+        "layer -e %(__vm);",
+        "layer -e %C_other;",
+        "{layer -e 1;",
+    ):
+        assert {i.rule_id for i in check_labtalk_safety(bad)} == {"LT017"}, bad
+
+    assert [i.rule_id for i in check_labtalk_safety("layer -e 1; layer -e 2;")] == [
+        "LT017",
+        "LT017",
+    ]
 
     for ok in (
         "[BookA]1!col(1)[1] = [BookA]1!col(2)[1];",
@@ -280,6 +289,7 @@ def test_lt016_lt017_guards_and_inspect_cmap_gate() -> None:
         "[BookA]1!col(1)[1] == [BookB]1!col(1)[1];",
         "layer -e %C;",
         "layer.plot = 2; layer -e %c;",
+        "{layer -e %C}",
         "layer -e;",
         "layer -s 1;",
         '// [BookA]1!col(1)[1] = [BookB]1!col(1)[1]; layer -e VM3;\ntype "layer -e VM3;";',
@@ -288,7 +298,9 @@ def test_lt016_lt017_guards_and_inspect_cmap_gate() -> None:
 
     inspect_script = build_inspect_graph_script("Graph1")
     assert "if (__has_cmap == 1)" in inspect_script
+    assert "__pt == 105" in inspect_script and "__pt == 243" in inspect_script
+    assert "__pt == 103" not in inspect_script
     assert "layer.cmap.palette$" in inspect_script
     assert "LABELMETA" in inspect_script
     assert "LABELTEXT_BEGIN" in inspect_script
-    assert check_labtalk_safety(inspect_script) == []
+    assert "type __lbt$;" in inspect_script

@@ -16,10 +16,10 @@ from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 SENTINEL = "__OMCP__"
 FIELD_SEP = "<|OMCP|>"  # Printable ASCII delimiter immune to `|` and Win32 control-char stripping
-# Native Origin plot type IDs that expose `layer.cmap.*` on OriginPro 2027 (verified live in P2).
-COLORMAP_PLOT_TYPES: frozenset[int] = frozenset(
-    {103, 105, 183, 184, 185, 220, 226, 240, 242, 243, 245}
-)
+# Native Origin plot type IDs verified live on OriginPro 2027 (10.40) to expose `layer.cmap.*`
+# (P2 + M2 follow-up: 105 heatmap, 220 image, 226 VM contour, 242 3D cmap surface, 243 XYZ contour).
+# Unprobed IDs (e.g. 103, 183-185, 240, 245) are intentionally excluded from inline readback.
+COLORMAP_PLOT_TYPES: frozenset[int] = frozenset({105, 220, 226, 242, 243})
 
 TickDirection = Literal["none", "in", "out", "both"]
 
@@ -93,7 +93,7 @@ _CROSS_BOOK_CELL_ASSIGN_RE = re.compile(
     re.IGNORECASE,
 )
 _LAYER_E_NON_PCTC_RE = re.compile(
-    r"(?:^|[;\s])layer\s+-e\s+(?!%C(?:[\s;]|$))([A-Za-z0-9_][A-Za-z0-9_]*)",
+    r"(?:^|[;\s{])layer\s+-e\s+(?!%C(?:[\s;})]|$))([^\s;})]+)",
     re.IGNORECASE,
 )
 
@@ -805,6 +805,9 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                 )
             )
 
+        if not masked:
+            continue
+
         for xbook_m in _CROSS_BOOK_CELL_ASSIGN_RE.finditer(masked):
             lhs_book = xbook_m.group(1).strip()
             rhs_book = xbook_m.group(2).strip()
@@ -826,8 +829,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     )
                 )
 
-        layer_e_m = _LAYER_E_NON_PCTC_RE.search(masked)
-        if layer_e_m is not None:
+        for layer_e_m in _LAYER_E_NON_PCTC_RE.finditer(masked):
             bad_target = layer_e_m.group(1)
             issues.append(
                 LabTalkLintIssue(
@@ -845,9 +847,6 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     ),
                 )
             )
-
-        if not masked:
-            continue
 
         if _PFIT2L_CMD_RE.search(masked):
             pfit2l_lines.append(lineno)
@@ -1103,7 +1102,7 @@ def build_inspect_graph_script(graph_name: str) -> str:
         f'            type "{SENTINEL}{fs}LABELMETA{fs}$(__li){fs}%(__lbn$){fs}$(%B.left){fs}'
         f'$(%B.top){fs}$(%B.width){fs}$(%B.height){fs}$(%B.font){fs}$(%B.background)";\n'
         f'            type "{SENTINEL}{fs}LABELTEXT_BEGIN{fs}$(__li){fs}%(__lbn$)";\n'
-        '            type "%(__lbt$)";\n'
+        "            type __lbt$;\n"
         f'            type "{SENTINEL}{fs}LABELTEXT_END{fs}$(__li){fs}%(__lbn$)";\n'
         "        }\n"
         "    }\n"

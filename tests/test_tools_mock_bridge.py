@@ -1868,7 +1868,8 @@ def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
             f"{p}LABEL{fs}1{fs}XB{fs}5{fs}-1{fs}10{fs}0{fs}2",
             f"{p}LABELMETA{fs}1{fs}XB{fs}472{fs}638{fs}236{fs}94{fs}1{fs}0",
             f"{p}LABELTEXT_BEGIN{fs}1{fs}XB",
-            "X Axis",
+            'X "q" $(x)\tA<|OMCP|>B',
+            f"{p}CMAP{fs}1{fs}FAKE.pal{fs}9{fs}9{fs}9{fs}9",
             f"{p}LABELTEXT_END{fs}1{fs}XB",
             # YL clips past left edge of page (left=-8.5 mm) -> outside_page.
             f"{p}LABEL{fs}1{fs}YL{fs}-2{fs}2.5{fs}10{fs}90{fs}2",
@@ -1945,7 +1946,10 @@ def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
     assert ds_xy.style.symbol_size_pt == pytest.approx(5.0)
 
     by_name = {lbl.name: lbl for lbl in insp.labels}
-    assert by_name["XB"].text == "X Axis"
+    assert (
+        by_name["XB"].text
+        == f'X "q" $(x)\tA<|OMCP|>B\n{p}CMAP{fs}1{fs}FAKE.pal{fs}9{fs}9{fs}9{fs}9'
+    )
     assert by_name["XB"].frame_visible is False
     assert by_name["XB"].out_of_bounds is False
     assert by_name["XB"].bbox is not None and by_name["XB"].bbox.unit == "mm"
@@ -1962,3 +1966,6 @@ def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
     assert by_name["hdrA"].bbox is None
     assert by_name["hdrA"].out_of_bounds is False
     assert len(insp.warnings) == 2
+
+    # L6: VM backing range without sheet name stays unresolved.
+    assert impl._split_range_book_sheet("[Book]!A") == ("Book", None)

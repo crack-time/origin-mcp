@@ -145,15 +145,35 @@ _KIND_TEMPLATES: dict[PlotKind, str] = {
 
 
 def _parse_sentinel_records(log_text: str) -> list[list[str]]:
-    """Extract all ``__OMCP__<|OMCP|>...`` structured records from captured LabTalk output."""
+    """Extract all ``__OMCP__<|OMCP|>...`` structured records from captured LabTalk output.
+
+    Skips raw payload lines inside ``LABELTEXT_BEGIN``..``LABELTEXT_END`` blocks so literal
+    sentinel text inside a graph label cannot spoof a record.
+    """
     records: list[list[str]] = []
     prefix = f"{SENTINEL}{FIELD_SEP}"
+    begin_prefix = f"{prefix}LABELTEXT_BEGIN{FIELD_SEP}"
+    end_prefix = f"{prefix}LABELTEXT_END{FIELD_SEP}"
+    in_label_text: tuple[int, str] | None = None
     for raw_line in log_text.splitlines():
         line = raw_line.strip(" \t\r\n")
+        if in_label_text is not None:
+            if line.startswith(end_prefix):
+                parts = line.split(FIELD_SEP)
+                if len(parts) >= 4 and (_record_int(parts[2]), parts[3]) == in_label_text:
+                    in_label_text = None
+                    records.append(parts[1:])
+            continue
         idx = line.find(prefix)
         if idx < 0:
             continue
-        records.append(line[idx:].split(FIELD_SEP)[1:])
+        sliced = line[idx:]
+        parts = sliced.split(FIELD_SEP)
+        if sliced.startswith(begin_prefix) and len(parts) >= 4:
+            li = _record_int(parts[2])
+            if li is not None and li >= 1:
+                in_label_text = (li, parts[3])
+        records.append(parts[1:])
     return records
 
 
@@ -870,6 +890,7 @@ def _parse_plot_style_record(
         else None,
         line_style=_record_int(rec[5]),
         symbol_shape=_record_int(rec[6]),
+        # Raw `get __dp -z` value (units not confirmed as pt on OriginPro 2027).
         symbol_size_pt=_optional_float(rec[7]),
     )
 
@@ -1247,20 +1268,22 @@ def origin_inspect_graph(
                             chosen_range: str | None = None
                             for cand in (vrec[3], vrec[1], vrec[2]):
                                 bk, sh = _split_range_book_sheet(cand)
-                                if bk is not None:
+                                if bk is not None and sh is not None:
                                     resolved_book, resolved_sheet = bk, sh
                                     chosen_range = cand.strip()
                                     break
+                            is_resolved = resolved_book is not None and resolved_sheet is not None
                             matrix.vm_source = VirtualMatrixSourceInfo(
                                 vm_name=vm_name,
                                 book_short_name=resolved_book,
                                 sheet_name=resolved_sheet,
                                 data_range=chosen_range,
-                                resolved=resolved_book is not None,
+                                resolved=is_resolved,
                             )
-                            if resolved_book is not None and not matrix.book_short_name:
+                            if is_resolved and not matrix.book_short_name:
+                                assert resolved_book is not None
                                 matrix.book_short_name = resolved_book
-                            elif resolved_book is None:
+                            elif not is_resolved:
                                 warnings.append(
                                     f"Layer {li} plot {pi}: virtual matrix '{vm_name}' "
                                     "backing workbook could not be resolved."
