@@ -73,19 +73,14 @@ Bridge did not support this workflow. Do not use a pinned legacy handshake or
 delete another instance's registry file. `origin-mcp doctor` and the server
 stderr identify detectable fixed-handshake configuration.
 
-Ordinary installation without `--auto-start` does not add a startup registration;
-existing opt-in is preserved on ordinary upgrades. For users deliberately
-choosing manual mode, install with `--replace` alone and click the intended
-Origin window's Gallery icon.
-
 ## Stop or revoke automatic startup
 
 To stop only a currently running Bridge, verify the intended project and call
 `origin_status(target="pid:<pid>", stop_bridge=True)`. The same process will not
-automatically restart it; a deliberate Gallery click can start a manual Bridge
-again. The next Origin launch will still auto-start while the profile is enabled.
+automatically restart it. The next Origin launch will still auto-start while
+the profile is enabled.
 
-To revoke automatic startup for future Origin windows, run:
+To disable automatic startup or before uninstalling, revoke the startup registration:
 
 ```powershell
 origin-mcp install-bridge --no-auto-start --origin-user-files "C:\path\to\User Files"
@@ -95,7 +90,8 @@ This does not refresh/reinstall the App, close any Origin window, or stop a live
 Bridge. `auto_start: false` and `app_refreshed: false` confirm the registration
 was revoked even if OPXList.xml is damaged. If an unrecognized or locked event
 file remains, `startup_event_retained: true` reports it is no longer registered.
-Other Origin startup events are untouched.
+Other Origin startup events are untouched. If Origin.ini is locked, revocation
+reports failure without retrying a stale snapshot. Retry after the lock is released.
 
 See the [v0.4.0 release notes (draft)](docs/release-notes-v0.4.0.md) for compatibility,
 migration and the remaining release verification gate. The event mechanism is

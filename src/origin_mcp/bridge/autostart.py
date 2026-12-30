@@ -100,7 +100,7 @@ def _edit_config(data: bytes, *, enabled: bool) -> bytes:
     return bom + "".join(lines).encode(encoding)
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes, *, retry: bool = True) -> None:
     fd, temp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
     tmp = Path(temp)
     try:
@@ -108,7 +108,10 @@ def _atomic_write(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        replace_file_with_retry(tmp, path)
+        if retry:
+            replace_file_with_retry(tmp, path)
+        else:
+            os.replace(tmp, path)
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
@@ -134,7 +137,10 @@ class AutostartPlan:
                         "Origin startup configuration changed; refusing to overwrite", self.ini
                     )
                 if self.updated_ini != self.original_ini:
-                    _atomic_write(self.ini, self.updated_ini)
+                    # Do not replay a stale INI after a sharing violation:
+                    # another process may have written new startup events.
+                    # Fail and let an explicit retry read the latest INI.
+                    _atomic_write(self.ini, self.updated_ini, retry=False)
             except OSError as exc:
                 raise _error(
                     f"Could not revoke Origin startup registration: {exc}", self.ini

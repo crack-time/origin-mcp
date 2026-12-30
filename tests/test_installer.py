@@ -8,6 +8,7 @@ import codecs
 import contextlib
 import ctypes
 import json
+import os
 import runpy
 import sys
 import tomllib
@@ -19,7 +20,6 @@ import pytest
 
 from origin_mcp import __version__
 from origin_mcp import paths as paths_mod
-from origin_mcp.bridge import autostart as autostart_mod
 from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
 from origin_mcp.bridge.installer import (
     APP_NAME,
@@ -377,32 +377,62 @@ def test_revoke_keeps_locked_managed_script_but_removes_registration(
     assert event.read_bytes() == original_event
 
 
+@pytest.mark.parametrize("concurrent_edit", [False, True])
 def test_revoke_reports_ini_write_failure_before_handler_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    concurrent_edit: bool,
 ) -> None:
     apps = tmp_path / "Apps"
     uff = tmp_path / "User Files"
     uff.mkdir()
     ini = uff / "Origin.ini"
-    ini.write_bytes(b"[Config]\nOgs1=UserEvent\n")
+    original_ini = b"[Config]\nOgs1=UserEvent\n"
+    ini.write_bytes(original_ini)
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
     event = uff / EVENT_FILE
     registered_ini, handler = ini.read_bytes(), event.read_bytes()
+    added_event = b"Ogs4=ConcurrentEvent\n" if concurrent_edit else b""
+    original_replace = os.replace
+    attempts = 0
 
-    def fail_ini(path: Path, _data: bytes) -> None:
-        assert path == ini
-        raise PermissionError("INI write locked")
+    def fail_first_replace(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        assert dst == ini
+        attempts += 1
+        if attempts == 1:
+            # Another process writes after the sharing conflict. Replaying the
+            # old temporary INI would silently erase its new startup event.
+            if concurrent_edit:
+                ini.write_bytes(registered_ini + added_event)
+            raise PermissionError("INI sharing violation")
+        original_replace(src, dst)
 
-    monkeypatch.setattr(autostart_mod, "_atomic_write", fail_ini)
-    assert cli_main(["install-bridge", "--no-auto-start", "--origin-user-files", str(uff)]) == 1
+    cmd = ["install-bridge", "--no-auto-start", "--origin-user-files", str(uff)]
+    with monkeypatch.context() as locked:
+        locked.setattr(os, "replace", fail_first_replace)
+        assert cli_main(cmd) == 1
     err = json.loads(capsys.readouterr().err)
     assert (
         not err["ok"] and "Could not revoke Origin startup registration" in err["error"]["message"]
     )
-    assert ini.read_bytes() == registered_ini and event.read_bytes() == handler
+    assert "retry" in err["error"]["hint"]
+    assert attempts == 1
+    assert ini.read_bytes() == registered_ini + added_event
+    assert event.read_bytes() == handler
+    assert not list(uff.glob(".Origin.ini-*.tmp"))
+
+    # A fresh explicit retry must use the current INI and preserve both events.
+    assert cli_main(cmd) == 0
+    revoked = json.loads(capsys.readouterr().out)
+    assert revoked["auto_start"] is False
+    assert revoked["startup_event_retained"] is False
+    assert ini.read_bytes() == original_ini + added_event
+    assert not event.exists()
 
 
 def test_fresh_autostart_rejects_case_only_apps_alias_before_creation(

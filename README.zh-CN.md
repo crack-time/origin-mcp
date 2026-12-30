@@ -64,17 +64,13 @@ LocalApplicationData/OriginLab/Apps 目录，不一致的 `--apps-dir` 或
 也不要删除其他运行实例的握手文件。`origin-mcp doctor` 和服务启动 stderr 会提示
 检测到的固定握手配置。
 
-普通安装未传 `--auto-start` 不会新增启动项，普通升级保留已有显式授权。
-若有意选择手动模式，可只用 `--replace` 安装，然后点击选定窗口的 Apps Gallery 图标。
-
 ## 停止或撤销自启动
 
 需要停止一个正在运行的 Bridge 时，核实目标项目并调用
 `origin_status(target="pid:<pid>", stop_bridge=True)`。同一进程不会自动重连；
-用户主动点击 Gallery 图标可开启手动 Bridge。只要该配置仍启用，下一次打开 Origin
-仍会自动启动。
+只要该配置仍启用，下一次打开 Origin 仍会自动启动。
 
-撤销后续窗口的自启动，执行：
+停用自启动或卸载前，执行以下命令撤销启动项：
 
 ```powershell
 origin-mcp install-bridge --no-auto-start --origin-user-files "C:\path\to\User Files"
@@ -83,7 +79,7 @@ origin-mcp install-bridge --no-auto-start --origin-user-files "C:\path\to\User F
 此操作独立于 App 刷新或重新安装，不关闭 Origin，不停止当前运行的 Bridge。
 `auto_start: false` 与 `app_refreshed: false` 表示已撤销注册，即使 OPXList.xml 损坏也可执行。
 如果事件文件无法确认归属或被锁定，`startup_event_retained: true` 表示保留文件但已取消注册；
-不影响用户其他启动事件。
+不影响用户其他启动事件。如果 Origin.ini 被锁定，撤销会报错而不会重试写入旧快照；请在锁释放后重试。
 
 兼容性、升级步骤与待完成的发布验收参见 [v0.4.0 Release 说明草稿](docs/release-notes-v0.4.0.md)。
 Origin 官方事件机制：[On Starting or Exiting Origin](https://docs.originlab.com/labtalk/guide/on-starting-origin/)。
