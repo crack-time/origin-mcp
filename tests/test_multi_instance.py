@@ -123,7 +123,7 @@ def test_per_pid_registry_isolation_and_pinned_env_override(
         assert hs1.is_file()
         assert hs2.is_file()
         assert not legacy.exists()
-        assert info1["bridge_version"] == BRIDGE_VERSION == "0.5.0"
+        assert info1["bridge_version"] == BRIDGE_VERSION == "0.5.1"
         assert info1["instance_id"] == "pid:10101"
         assert info1["initial_project_path"] == r"D:\exp\A.opju"
         assert info2["port"] != info1["port"]
@@ -892,7 +892,7 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert disc_calls == 1
         doc = json.loads(capsys.readouterr().out)
         assert doc["healthy"] is True
-        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.5.0"
+        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.5.1"
         assert doc["instance_count"] == 2
         assert doc["pruned_stale_count"] == 1
         assert not stale_hs.exists()
