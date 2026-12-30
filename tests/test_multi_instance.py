@@ -1181,54 +1181,48 @@ def test_discovery_retry_failure_details_and_for_target_skips_status(
                     raise TimeoutError("simulated transient stall")
             return real_raw_rpc(hs, method, *args, **kwargs)
 
-        monkeypatch.setattr(client, "_raw_rpc", _flaky_hb)
-        disc = client.discover_instances(include_status=False, prune_stale=False)
+        with monkeypatch.context() as flaky_ctx:
+            flaky_ctx.setattr(client, "_raw_rpc", _flaky_hb)
+            disc = client.discover_instances(include_status=False, prune_stale=False)
         assert [i.pid for i in disc.instances] == [41001]
         assert hb_calls == 2
 
         # 2. Persistent timeout exhausts 1 retry, reports structured details, omits legacy path.
         hb_calls = 0
 
-        def _always_timeout(hs: HandshakeInfo, method: str, *args: Any, **kwargs: Any) -> Any:
+        def _always_timeout(
+            _self: OriginBridgeClient,
+            hs: HandshakeInfo,
+            method: str,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
             nonlocal hb_calls
             if method == "heartbeat":
                 hb_calls += 1
                 raise TimeoutError("persistent stall")
             return real_raw_rpc(hs, method, *args, **kwargs)
 
-        monkeypatch.setattr(client, "_raw_rpc", _always_timeout)
-        with pytest.raises(OriginMCPError) as exc_ft:
-            client.for_target(None)
-        assert hb_calls == 2
-        assert exc_ft.value.code == ErrorCode.BRIDGE_UNREACHABLE
-        assert "timed out" in exc_ft.value.message.lower()
-        assert "legacy_handshake_path" not in exc_ft.value.details
-        assert exc_ft.value.details["unreachable_files"] == [str(s1.handshake_path)]
-        assert exc_ft.value.details["unreachable_details"][0]["reason"] == "timeout"
-
-        # origin_status and doctor emit the exact same empty-instance details schema.
-        with pytest.raises(OriginMCPError) as exc_st:
-            impl.origin_status(client)
-        assert exc_st.value.details == exc_ft.value.details
-
-        with monkeypatch.context() as doctor_ctx:
-
-            def _cls_always_timeout(
-                _self: OriginBridgeClient,
-                hs: HandshakeInfo,
-                method: str,
-                *args: Any,
-                **kwargs: Any,
-            ) -> Any:
-                if method == "heartbeat":
-                    raise TimeoutError("persistent stall")
-                return real_raw_rpc(hs, method, *args, **kwargs)
-
-            doctor_ctx.setattr(
+        with monkeypatch.context() as timeout_ctx:
+            timeout_ctx.setattr(
                 bridge_client_mod.OriginBridgeClient,
                 "_raw_rpc",
-                _cls_always_timeout,
+                _always_timeout,
             )
+            with pytest.raises(OriginMCPError) as exc_ft:
+                client.for_target(None)
+            assert hb_calls == 2
+            assert exc_ft.value.code == ErrorCode.BRIDGE_UNREACHABLE
+            assert "timed out" in exc_ft.value.message.lower()
+            assert "legacy_handshake_path" not in exc_ft.value.details
+            assert exc_ft.value.details["unreachable_files"] == [str(s1.handshake_path)]
+            assert exc_ft.value.details["unreachable_details"][0]["reason"] == "timeout"
+
+            # origin_status and doctor emit the exact same empty-instance details schema.
+            with pytest.raises(OriginMCPError) as exc_st:
+                impl.origin_status(client)
+            assert exc_st.value.details == exc_ft.value.details
+
             assert cli_main(["doctor"]) == 1
         doc_out = json.loads(capsys.readouterr().out)
         assert doc_out["error"]["details"] == exc_ft.value.details

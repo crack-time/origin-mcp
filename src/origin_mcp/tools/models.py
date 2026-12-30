@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from origin_mcp.labtalk import CornerTickCheckResult, TickDirection
 
@@ -319,6 +319,25 @@ class WriteColumnSpec(BaseModel):
     units: str | None = None
     comments: str | None = None
     designation: ColumnDesignation | None = None
+
+    @field_validator("column", mode="before")
+    @classmethod
+    def _reject_bool_column(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("column cannot be a boolean; pass a 1-based index or column letter.")
+        return value
+
+    @field_validator("values", mode="before")
+    @classmethod
+    def _reject_bool_values(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            for i, item in enumerate(value):
+                if isinstance(item, bool):
+                    raise ValueError(
+                        f"Boolean value at index {i} is not supported; pass numeric, string, "
+                        "or null."
+                    )
+        return value
 
 
 class ColumnEndpointSample(BaseModel):

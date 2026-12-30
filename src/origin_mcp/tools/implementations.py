@@ -1426,6 +1426,7 @@ def _resolve_worksheet_target(
     fs = FIELD_SEP
     lines = [
         *build_activate_window_lines(book_name),
+        "int __orig_active = page.active;",
         "int __nl = page.nlayers;",
         f'type "{SENTINEL}{fs}WKS_META{fs}%(page.name$){fs}$(__nl)";',
         "for (int __si = 1; __si <= __nl; __si++) {",
@@ -1433,6 +1434,7 @@ def _resolve_worksheet_target(
         "    string __sn$ = layer.name$;",
         f'    type "{SENTINEL}{fs}SHEET{fs}$(__si){fs}%(__sn$)";',
         "}",
+        "page.active = __orig_active;",
     ]
     script = "\n".join(lines) + "\n"
     assert_labtalk_safe(script)

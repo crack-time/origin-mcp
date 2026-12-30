@@ -429,19 +429,30 @@ def test_embedded_runtime_error_capture_and_redirection_guard() -> None:
     """old_redir failure never sticks type.redirection at 2048; exceptions keep %Z/window/ms."""
 
     class _FakeOp:
-        def __init__(self, *, fail_redir_read: bool, raise_on_exec: bool) -> None:
+        def __init__(
+            self,
+            *,
+            fail_redir_read: bool = False,
+            fail_z_read: bool = False,
+            raise_on_exec: bool = False,
+        ) -> None:
             self.fail_redir_read = fail_redir_read
+            self.fail_z_read = fail_z_read
             self.raise_on_exec = raise_on_exec
+            self.redir = 1
             self.z = "prior"
+            self.z_writes: list[str] = []
             self.redir_writes: list[int] = []
 
         def lt_int(self, expr: str) -> int:
             if expr == "type.redirection" and self.fail_redir_read:
                 raise RuntimeError("cannot read type.redirection")
-            return 1
+            return self.redir
 
         def get_lt_str(self, name: str) -> str:
             if name == "%Z":
+                if self.fail_z_read:
+                    raise RuntimeError("cannot read %Z")
                 return self.z
             if name == "%H":
                 return "Book24"
@@ -450,28 +461,39 @@ def test_embedded_runtime_error_capture_and_redirection_guard() -> None:
         def set_lt_str(self, name: str, val: str) -> None:
             if name == "%Z":
                 self.z = val
+                self.z_writes.append(val)
 
         def lt_exec(self, script: str) -> bool:
             if "type.redirection = " in script:
                 val = int(script.split("type.redirection = ", 1)[1].split(";", 1)[0])
+                self.redir = val
                 self.redir_writes.append(val)
                 return True
             if script.strip() == '%Z = "";':
                 self.z = ""
                 return True
-            # Simulate script emitting partial output before raising a Python exception.
-            self.z = "partial log before crash"
+            # Only redirect `type` output into %Z when type.redirection == 2048.
+            if self.redir == 2048:
+                self.z = "partial log before crash"
             if self.raise_on_exec:
                 raise RuntimeError("Origin C fault")
             return True
 
-    # Case 1: lt_int("type.redirection") fails -> never writes 2048!
+    # Case 1: lt_int("type.redirection") fails -> never writes 2048 and never wipes %Z!
     op_no_redir = _FakeOp(fail_redir_read=True, raise_on_exec=False)
     rt1 = EmbeddedOriginRuntime(op_module=op_no_redir)
     res1 = rt1.run_labtalk('type "hello";', capture_log=True)
     assert res1["ok"] is True
     assert 2048 not in op_no_redir.redir_writes
     assert op_no_redir.z == "prior"
+    assert op_no_redir.z_writes == []
+
+    # Case 1b: %Z read fails -> restores redirection, does not overwrite %Z with "".
+    op_no_z = _FakeOp(fail_z_read=True)
+    rt_no_z = EmbeddedOriginRuntime(op_module=op_no_z)
+    rt_no_z.run_labtalk('type "hello";', capture_log=True)
+    assert op_no_z.redir_writes == [2048, 1]
+    assert op_no_z.z_writes == []
 
     # Case 2: op.lt_exec() raises -> preserves %Z log, active_window, elapsed_ms, and restores.
     op_boom = _FakeOp(fail_redir_read=False, raise_on_exec=True)
@@ -637,8 +659,10 @@ def test_embedded_runtime_write_worksheet_in_place_and_tail_policy() -> None:
 
     col_a = _FakeCol([1.0, 2.0, 3.0, 4.0, 5.0], "X")
     col_b = _FakeCol([10.0, 20.0, 30.0, 40.0, 50.0], "Y")
+    col_c = _FakeCol(["old1", "old2"], "TextCol")
+    col_c.fmt = 1  # DF_TEXT
     col_d = _FakeCol([9.0, 9.0, 9.0, 9.0, 9.0], "Keep")
-    sheet = _FakeWksObj("Raw", [col_a, col_b, _FakeCol([]), col_d])
+    sheet = _FakeWksObj("Raw", [col_a, col_b, col_c, col_d])
     book = _FakeBook("Book24", [sheet])
     fake_op = type(
         "_Op",
@@ -650,12 +674,19 @@ def test_embedded_runtime_write_worksheet_in_place_and_tail_policy() -> None:
     )()
 
     rt = EmbeddedOriginRuntime(op_module=fake_op)
+    # Direct RPC callers cannot pass bool values either (M1).
+    with pytest.raises(ValueError, match="Boolean"):
+        rt.write_worksheet(book_name="Book24", columns=[{"index": 1, "values": [True]}])
+    with pytest.raises(ValueError, match="boolean"):
+        rt.write_worksheet(book_name="Book24", columns=[{"index": True, "values": [1.0]}])
+
     out = rt.write_worksheet(
         book_name="Book24",
         sheet_name="Raw",
         columns=[
             {"index": 1, "values": [100.0, 200.0], "designation": "X"},
             {"index": 2, "values": [1.5, None], "units": "eV"},
+            {"index": 3, "values": [None, None]},
         ],
         tail_policy="clear_target_cols",
     )
@@ -663,8 +694,11 @@ def test_embedded_runtime_write_worksheet_in_place_and_tail_policy() -> None:
     assert out["rows_written"] == 2
     assert out["endpoint_samples"][0] == {"index": 1, "first": 100.0, "mid": 100.0, "last": 200.0}
     assert out["endpoint_samples"][1] == {"index": 2, "first": 1.5, "mid": 1.5, "last": None}
+    assert out["endpoint_samples"][2] == {"index": 3, "first": None, "mid": None, "last": None}
     assert math.isnan(col_a.values[4])
     assert math.isnan(col_b.values[1]) and math.isnan(col_b.values[4])
+    # Existing DF_TEXT column + all-None payload writes "" instead of math.nan (M2).
+    assert col_c.values[:2] == ["", ""]
     assert col_d.values == [9.0, 9.0, 9.0, 9.0, 9.0]
     assert col_b.units == "eV"
     assert sheet.designations[0] == "X"

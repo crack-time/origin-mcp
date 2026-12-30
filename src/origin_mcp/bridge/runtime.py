@@ -149,8 +149,10 @@ class EmbeddedOriginRuntime:
         """
         import math
 
-        if start_row < 1:
-            raise ValueError("start_row must be >= 1.")
+        if isinstance(start_row, bool) or start_row < 1:
+            raise ValueError("start_row must be an integer >= 1.")
+        if sheet_index is not None and isinstance(sheet_index, bool):
+            raise ValueError("sheet_index cannot be a boolean.")
         if tail_policy not in ("clear_target_cols", "preserve_tail"):
             raise ValueError(
                 f"Invalid tail_policy {tail_policy!r}; expected 'clear_target_cols' "
@@ -217,7 +219,10 @@ class EmbeddedOriginRuntime:
         expected_len: int | None = None
         max_col_index = 0
         for col_spec in columns:
-            c_idx = int(col_spec["index"])
+            raw_idx = col_spec["index"]
+            if isinstance(raw_idx, bool):
+                raise ValueError("Column index cannot be a boolean.")
+            c_idx = int(raw_idx)
             if c_idx < 1:
                 raise ValueError(f"Column index must be >= 1, got {c_idx}.")
             if c_idx in seen_cols:
@@ -227,6 +232,12 @@ class EmbeddedOriginRuntime:
             vals = col_spec["values"]
             if not isinstance(vals, list) or len(vals) == 0:
                 raise ValueError(f"Column {c_idx} values must be a non-empty list.")
+            for row_offset, v in enumerate(vals):
+                if isinstance(v, bool):
+                    raise ValueError(
+                        f"Boolean value at column {c_idx} row {start_row + row_offset} "
+                        "is not supported."
+                    )
             if expected_len is None:
                 expected_len = len(vals)
             elif len(vals) != expected_len:
@@ -275,15 +286,17 @@ class EmbeddedOriginRuntime:
                 if v is not None
             )
             is_text = has_str and not has_num
-            py_vals = [("" if is_text else math.nan) if v is None else v for v in raw_vals]
             colobj = wks.obj[col0]
+            col_fmt: Any = None
+            with contextlib.suppress(Exception):
+                col_fmt = colobj.GetDataFormat()
+            col_is_text = is_text or (
+                not has_num and df_text_code is not None and col_fmt == df_text_code
+            )
+            py_vals = [("" if col_is_text else math.nan) if v is None else v for v in raw_vals]
             colobj.SetData(py_vals, start0)
 
             if tail_policy == "clear_target_cols" and rows_before > end_row_1based:
-                col_fmt: Any = None
-                with contextlib.suppress(Exception):
-                    col_fmt = colobj.GetDataFormat()
-                col_is_text = is_text or (df_text_code is not None and col_fmt == df_text_code)
                 tail_count = rows_before - end_row_1based
                 colobj.SetData(
                     ["" if col_is_text else math.nan] * tail_count, start0 + rows_written
@@ -411,7 +424,7 @@ class EmbeddedOriginRuntime:
             }
 
         old_redir: int | None = None
-        prev_z = ""
+        prev_z: str | None = None
         captured = ""
         ok = False
         caught_exc = None
@@ -419,26 +432,25 @@ class EmbeddedOriginRuntime:
         try:
             with contextlib.suppress(Exception):
                 old_redir = int(op.lt_int("type.redirection"))
-            with contextlib.suppress(Exception):
-                prev_z = str(op.get_lt_str("%Z") or "")
-
             if old_redir is not None:
+                with contextlib.suppress(Exception):
+                    prev_z = str(op.get_lt_str("%Z") or "")
                 op.lt_exec(f'%Z = ""; type.redirection = {_RDIR_REGISTER_Z};')
-            else:
-                op.lt_exec('%Z = "";')
             try:
                 ok = bool(op.lt_exec(script))
             except Exception as exc:
                 caught_exc = exc
             finally:
-                with contextlib.suppress(Exception):
-                    captured = str(op.get_lt_str("%Z") or "")
+                if old_redir is not None:
+                    with contextlib.suppress(Exception):
+                        captured = str(op.get_lt_str("%Z") or "")
         finally:
             if old_redir is not None:
                 with contextlib.suppress(Exception):
                     op.lt_exec(f"type.redirection = {old_redir};")
-            with contextlib.suppress(Exception):
-                op.set_lt_str("%Z", prev_z)
+                if prev_z is not None:
+                    with contextlib.suppress(Exception):
+                        op.set_lt_str("%Z", prev_z)
 
         elapsed_ms = (time.monotonic() - start) * 1000.0
         active_window = ""
