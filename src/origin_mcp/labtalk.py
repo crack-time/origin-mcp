@@ -29,7 +29,7 @@ PlotKind = Literal[
     "box",
     "polar_bar",
 ]
-LineStyle = Literal["solid", "dash", "dot", "dash_dot", "short_dash"]
+LineStyle = Literal["solid", "dash", "dot", "dash_dot", "dash_dot_dot", "short_dash"]
 AngularDirection = Literal["ccw", "cw"]
 
 PLOT_TYPE_IDS: dict[PlotKind, int] = {
@@ -52,7 +52,8 @@ LINE_STYLE_CODES: dict[LineStyle, int] = {
     "dash": 1,
     "dot": 2,
     "dash_dot": 3,
-    "short_dash": 4,
+    "dash_dot_dot": 4,
+    "short_dash": 5,
 }
 
 _HEX_COLOR_RE = re.compile(r"^#?(?P<hex>[0-9A-Fa-f]{6})$")
@@ -254,7 +255,7 @@ def build_curve_style_lines(
     - ``-pfb``: bar/column/pattern fill color
     - ``-pbc``: bar/column/pattern border color
     - ``-w``: line/border width in 1/500 pt
-    - ``-d``: line style code (0=solid, 1=dash, 2=dot, 3=dash_dot, 4=short_dash)
+    - ``-d``: line style code (0=solid, 1=dash, 2=dot, 3=dash_dot, 4=dash_dot_dot, 5=short_dash)
     - ``-vg``: bar/column/sector gap percentage in [0, 100)
     - ``-z``: symbol size in pt
     """

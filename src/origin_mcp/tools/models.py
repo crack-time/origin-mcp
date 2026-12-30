@@ -406,9 +406,11 @@ class PolarAxisSpec(BaseModel):
     angular_inc: float | None = Field(
         default=None, gt=0, description="Angular major tick interval (degrees)"
     )
-    angular_zero_deg: Literal[0, 90] = Field(
-        default=0,
-        description="Polar zero-degree anchor: 0 (+x, 3 o'clock) or 90 (+y, 12 o'clock)",
+    angular_zero_deg: float = Field(
+        default=0.0,
+        ge=-360.0,
+        le=360.0,
+        description="Polar zero-degree start angle in degrees (0 = +x / 3 o'clock, 90 = +y)",
     )
     angular_direction: AngularDirection = Field(
         default="ccw",
@@ -472,7 +474,8 @@ class PlotBindingSpec(BaseModel):
     )
     width_pt: float | None = Field(default=None, gt=0, description="Line or border width in pt")
     line_style: LineStyle | None = Field(
-        default=None, description="Line style: solid, dash, dot, dash_dot, short_dash"
+        default=None,
+        description="Line style: solid, dash, dot, dash_dot, dash_dot_dot, short_dash",
     )
     bar_gap_pct: float | None = Field(
         default=None, ge=0, lt=100, description="Bar/column/sector gap percentage in [0, 100)"
@@ -583,7 +586,8 @@ class CurveStyleSpec(BaseModel):
     )
     width_pt: float | None = Field(default=None, gt=0, description="Line width in pt, e.g. 1.05")
     line_style: LineStyle | None = Field(
-        default=None, description="Line style: solid, dash, dot, dash_dot, short_dash"
+        default=None,
+        description="Line style: solid, dash, dot, dash_dot, dash_dot_dot, short_dash",
     )
     bar_gap_pct: float | None = Field(
         default=None, ge=0, lt=100, description="Bar/column/sector gap percentage in [0, 100)"
@@ -632,7 +636,10 @@ class LayerStyleSpec(BaseModel):
     y_minor_ticks: int | None = Field(default=1, ge=0)
     x_reverse: bool | None = Field(
         default=None,
-        description="Reverse X/angular axis direction (False=CCW on polar, True=CW on polar)",
+        description=(
+            "Reverse cartesian X-axis orientation (not polar angular direction; "
+            "use PolarAxisSpec.angular_direction for polar CCW/CW)"
+        ),
     )
     x_show_labels: bool | None = None
     y_show_labels: bool | None = None

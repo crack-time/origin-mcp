@@ -2191,8 +2191,8 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
     script = runtime.executed_scripts[-1]
     assert "win -t p PolarThetaRBar;" in script
     assert "plotxy iy:=[Rose24]1!(A,B) plot:=230" in script
-    assert "layer -b pr 0;" in script
-    assert "layer.x.reverse = 0;" in script
+    assert "layer -z 0, 0;" in script
+    assert "layer -b pr" not in script
     assert "newbook hidden:=1;" in script
     assert "wks.maxrows = 361;" in script
     # Radial limits must be applied AFTER the reference circle plotxy.
@@ -2204,17 +2204,18 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
     assert res.verified_bindings[0].n_points == 24
     assert len(res.layer_scales) == 1
     assert res.layer_scales[0].is_polar is True
-    assert res.layer_scales[0].x_reverse == 0
     assert res.layer_scales[0].y_to == pytest.approx(2.0)
     assert len(res.reference_circles) == 1
     rc = res.reference_circles[0]
     assert rc.n_points == 361
+    assert rc.native_plot_type == 200
     assert rc.angular_first == pytest.approx(0.0)
     assert rc.angular_last == pytest.approx(360.0)
     assert rc.radius_mid == pytest.approx(1.0)
-    assert res.warnings == []
+    assert any("layer -z" in w for w in res.warnings)
 
-    # Independent radial vs angular tick styling in origin_style_layers(polar=True).
+    # Independent radial vs angular tick styling in origin_style_layers(polar=True):
+    # unset shared/default fields must NOT be emitted on polar layers.
     impl.origin_style_layers(
         client,
         graph_name=res.short_name,
@@ -2222,18 +2223,11 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
             LayerStyleSpec(
                 layer_index=1,
                 polar=True,
-                box_thickness_pt=None,
                 y_thickness_pt=0.8,
-                x_major_ticks=None,
-                x_minor_tick_dir=None,
                 y_major_ticks="in",
                 y_minor_tick_dir="none",
-                tick_length_pt=None,
-                minor_tick_length_pt=None,
                 y_tick_length_pt=2.5,
-                x_minor_ticks=None,
                 y_minor_ticks=0,
-                tick_label_pt=None,
                 y_tick_label_pt=8.0,
                 y_show_labels=True,
             )
@@ -2243,12 +2237,15 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
     assert "layer.y.thickness = 0.8;" in radial_only
     assert "layer.y.ticks = 1;" in radial_only
     assert "layer.y.tickLength = 2.5;" in radial_only
+    assert "layer.y.minorTicks = 0;" in radial_only
     assert "layer.y.label.pt = 8;" in radial_only
     assert "layer.y.showLabels = 1;" in radial_only
     # Angular axis and cartesian x2/y2 spines must NOT be touched!
     assert "layer.x.thickness" not in radial_only
     assert "layer.x.ticks" not in radial_only
     assert "layer.x.tickLength" not in radial_only
+    assert "layer.x.mtickLength" not in radial_only
+    assert "layer.x.minorTicks" not in radial_only
     assert "layer.x.showLabels" not in radial_only
     assert "layer.x.label.pt" not in radial_only
     assert "layer.x2." not in radial_only
@@ -2266,7 +2263,6 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
                 y_tick_length_pt=2.0,
                 x_tick_label_pt=9.0,
                 y_tick_label_pt=7.0,
-                x_reverse=True,
             )
         ],
     )
@@ -2275,7 +2271,8 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
     assert "layer.y.tickLength = 2;" in both_axes
     assert "layer.x.label.pt = 9;" in both_axes
     assert "layer.y.label.pt = 7;" in both_axes
-    assert "layer.x.reverse = 1;" in both_axes
+    assert "layer.x.ticks" not in both_axes
+    assert "layer.y.ticks" not in both_axes
 
 
 def test_polar_bar_incomplete_readback_and_layout_guards(
@@ -2415,3 +2412,35 @@ def test_polar_bar_incomplete_readback_and_layout_guards(
         ctx.setattr(runtime, "run_labtalk", clamp_radial)
         warned = impl.origin_compose_figure(client, layers=[polar_layer])
         assert any("radial_to" in w for w in warned.warnings)
+
+    # 6. polar_bar accepts resolved native_plot_type 203 (template-driven PolarThetaRBar).
+    runtime.inject_plot_type = 203
+    try:
+        resolved_203 = impl.origin_compose_figure(client, layers=[polar_layer])
+        assert resolved_203.verified_bindings[0].native_plot_type == 203
+    finally:
+        runtime.inject_plot_type = None
+
+    # 7. Reference circle with wrong native_plot_type (!= 200) -> DATA_BINDING_MISMATCH.
+    def wrong_ref_type(script: str, **kwargs: Any) -> dict[str, Any]:
+        out = dict(original_run(script, **kwargs))
+        fixed_lines = []
+        for ln in out["log"].splitlines():
+            if f"{_FS}REFCIRCLE{_FS}" in ln:
+                parts = ln.split(_FS)
+                parts[10] = "201"
+                fixed_lines.append(_FS.join(parts))
+            else:
+                fixed_lines.append(ln)
+        out["log"] = "\n".join(fixed_lines)
+        return out
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(runtime, "run_labtalk", wrong_ref_type)
+        with pytest.raises(OriginMCPError) as exc_rct:
+            impl.origin_compose_figure(client, layers=[polar_layer])
+        assert exc_rct.value.code == ErrorCode.DATA_BINDING_MISMATCH
+        assert any(
+            m["reason"] == "reference_circle_mismatch" and m["actual_native_plot_type"] == 201
+            for m in exc_rct.value.details["mismatches"]
+        )

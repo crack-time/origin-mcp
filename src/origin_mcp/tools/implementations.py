@@ -140,6 +140,12 @@ _KIND_TEMPLATES: dict[PlotKind, str] = {
     "box": "origin",
     "polar_bar": POLAR_BAR_TEMPLATE,
 }
+# PolarThetaRBar is template-driven (plot:=230), so Origin's `get %C -pt` readback
+# may report either the template ID (230) or the resolved bar/column ID (203).
+_EXPECTED_NATIVE_PLOT_IDS: dict[PlotKind, frozenset[int]] = {
+    kind: (frozenset({203, 230}) if kind == "polar_bar" else frozenset({pid}))
+    for kind, pid in PLOT_TYPE_IDS.items()
+}
 
 
 def _parse_sentinel_records(log_text: str) -> list[list[str]]:
@@ -2085,14 +2091,13 @@ def origin_compose_figure(
 
         if is_polar_figure:
             polar = spec.polar or PolarAxisSpec()
-            # Explicitly set polar zero angle (0 deg at +x or 90 deg at +y) and direction.
-            pr_mode = 1 if polar.angular_zero_deg == 90 else 0
-            lines.append(f"layer -b pr {pr_mode};")
+            # Explicitly set polar zero angle and angular direction independently via `layer -z`.
+            dir_code = 1 if polar.angular_direction == "cw" else 0
+            lines.append(f"layer -z {polar.angular_zero_deg:g}, {dir_code};")
             lines.append(f"layer.x.from = {polar.angular_from:g};")
             lines.append(f"layer.x.to = {polar.angular_to:g};")
             if polar.angular_inc is not None:
                 lines.append(f"layer.x.inc = {polar.angular_inc:g};")
-            lines.append(f"layer.x.reverse = {1 if polar.angular_direction == 'cw' else 0};")
 
             if polar.reference_circle is not None:
                 ref = polar.reference_circle
@@ -2240,14 +2245,19 @@ def origin_compose_figure(
                     {"layer": spec.layer_index, "plot": p_idx, "reason": "incomplete_readback"}
                 )
                 continue
-            if actual.native_plot_type != PLOT_TYPE_IDS[requested_kind]:
+            expected_native_ids = _EXPECTED_NATIVE_PLOT_IDS[requested_kind]
+            if actual.native_plot_type not in expected_native_ids:
                 mismatches.append(
                     {
                         "layer": spec.layer_index,
                         "plot": p_idx,
                         "reason": "plot_type_mismatch",
                         "requested_kind": requested_kind,
-                        "expected": PLOT_TYPE_IDS[requested_kind],
+                        "expected": (
+                            PLOT_TYPE_IDS[requested_kind]
+                            if len(expected_native_ids) == 1
+                            else sorted(expected_native_ids)
+                        ),
                         "actual": actual.native_plot_type,
                     }
                 )
@@ -2324,16 +2334,12 @@ def origin_compose_figure(
                 )
             else:
                 verified_scales.append(scale)
-                expected_rev = 1 if polar.angular_direction == "cw" else 0
-                if scale.x_reverse != expected_rev:
-                    mismatches.append(
-                        {
-                            "layer": spec.layer_index,
-                            "reason": "polar_direction_mismatch",
-                            "expected_x_reverse": expected_rev,
-                            "actual_x_reverse": scale.x_reverse,
-                        }
-                    )
+                warnings.append(
+                    f"Layer {spec.layer_index}: polar zero ({polar.angular_zero_deg:g} deg) "
+                    f"and direction ({polar.angular_direction}) were set via `layer -z`, "
+                    "which Origin LabTalk does not expose as a readable property; verify "
+                    "visually with origin_render_preview."
+                )
                 scale_tol = 1e-3
                 for label, exp_val, act_val in (
                     ("angular_from", polar.angular_from, scale.x_from),
@@ -2365,6 +2371,7 @@ def origin_compose_figure(
                     rc_tol = 1e-3
                     rc_bad = (
                         rc.plot_index != ref_plot_idx
+                        or rc.native_plot_type != 200
                         or rc.n_points != ref.n_points
                         or abs(rc.angular_first - polar.angular_from) > rc_tol
                         or abs(rc.angular_last - polar.angular_to) > rc_tol
@@ -2378,6 +2385,8 @@ def origin_compose_figure(
                                 "layer": spec.layer_index,
                                 "plot": ref_plot_idx,
                                 "reason": "reference_circle_mismatch",
+                                "expected_native_plot_type": 200,
+                                "actual_native_plot_type": rc.native_plot_type,
                                 "expected_n_points": ref.n_points,
                                 "actual_n_points": rc.n_points,
                                 "expected_radius": ref.radius,
@@ -2463,13 +2472,34 @@ def origin_style_layers(
     corner_checks: list[CornerTickCheckResult] = []
     warnings: list[str] = []
 
+    def _polar_aware(
+        layer_spec: LayerStyleSpec,
+        axis_field: str,
+        shared_field: str,
+    ) -> float | None:
+        if not layer_spec.polar:
+            axis_val: float | None = getattr(layer_spec, axis_field)
+            if axis_val is not None:
+                return axis_val
+            shared_val: float | None = getattr(layer_spec, shared_field)
+            return shared_val
+        explicit = layer_spec.model_fields_set
+        if axis_field in explicit:
+            val: float | None = getattr(layer_spec, axis_field)
+            return val
+        if shared_field in explicit:
+            sval: float | None = getattr(layer_spec, shared_field)
+            return sval
+        return None
+
     for spec in layers:
         lines.append(f"layer -s {spec.layer_index};")
         lines.append("layer.unit = 4;")
         lines.append("layer.fixed = 1;")
+        fields_set = spec.model_fields_set
 
-        x_th = spec.x_thickness_pt if spec.x_thickness_pt is not None else spec.box_thickness_pt
-        y_th = spec.y_thickness_pt if spec.y_thickness_pt is not None else spec.box_thickness_pt
+        x_th = _polar_aware(spec, "x_thickness_pt", "box_thickness_pt")
+        y_th = _polar_aware(spec, "y_thickness_pt", "box_thickness_pt")
         if x_th is not None:
             lines.append(f"layer.x.thickness = {x_th:g};")
         if y_th is not None:
@@ -2478,13 +2508,23 @@ def origin_style_layers(
             th = spec.box_thickness_pt
             lines.append(f"layer.x2.thickness = {th:g}; layer.y2.thickness = {th:g};")
 
-        if spec.x_major_ticks is not None or spec.x_minor_tick_dir is not None:
+        emit_x_ticks = (
+            ("x_major_ticks" in fields_set or "x_minor_tick_dir" in fields_set)
+            if spec.polar
+            else True
+        )
+        emit_y_ticks = (
+            ("y_major_ticks" in fields_set or "y_minor_tick_dir" in fields_set)
+            if spec.polar
+            else True
+        )
+        if emit_x_ticks and (spec.x_major_ticks is not None or spec.x_minor_tick_dir is not None):
             x_mask = tick_mode_to_bitmask(
                 spec.x_major_ticks or "none",
                 spec.x_minor_tick_dir or "none",
             )
             lines.append(f"layer.x.ticks = {x_mask};")
-        if spec.y_major_ticks is not None or spec.y_minor_tick_dir is not None:
+        if emit_y_ticks and (spec.y_major_ticks is not None or spec.y_minor_tick_dir is not None):
             y_mask = tick_mode_to_bitmask(
                 spec.y_major_ticks or "none",
                 spec.y_minor_tick_dir or "none",
@@ -2496,23 +2536,15 @@ def origin_style_layers(
             # hides top/right ticks and labels while preserving bottom/left tick labels.
             lines.append("layer.x2.ticks = 0; layer.y2.ticks = 0;")
 
-        x_tl = spec.x_tick_length_pt if spec.x_tick_length_pt is not None else spec.tick_length_pt
-        y_tl = spec.y_tick_length_pt if spec.y_tick_length_pt is not None else spec.tick_length_pt
+        x_tl = _polar_aware(spec, "x_tick_length_pt", "tick_length_pt")
+        y_tl = _polar_aware(spec, "y_tick_length_pt", "tick_length_pt")
         if x_tl is not None:
             lines.append(f"layer.x.tickLength = {x_tl:g};")
         if y_tl is not None:
             lines.append(f"layer.y.tickLength = {y_tl:g};")
 
-        x_mtl = (
-            spec.x_minor_tick_length_pt
-            if spec.x_minor_tick_length_pt is not None
-            else spec.minor_tick_length_pt
-        )
-        y_mtl = (
-            spec.y_minor_tick_length_pt
-            if spec.y_minor_tick_length_pt is not None
-            else spec.minor_tick_length_pt
-        )
+        x_mtl = _polar_aware(spec, "x_minor_tick_length_pt", "minor_tick_length_pt")
+        y_mtl = _polar_aware(spec, "y_minor_tick_length_pt", "minor_tick_length_pt")
         if x_mtl is not None:
             lines.append(f"layer.x.mtickLength = {x_mtl:g};")
         if y_mtl is not None:
@@ -2530,9 +2562,9 @@ def origin_style_layers(
             lines.append(f"layer.x.inc = {spec.x_inc:g};")
         if spec.y_inc is not None:
             lines.append(f"layer.y.inc = {spec.y_inc:g};")
-        if spec.x_minor_ticks is not None:
+        if spec.x_minor_ticks is not None and (not spec.polar or "x_minor_ticks" in fields_set):
             lines.append(f"layer.x.minorTicks = {spec.x_minor_ticks};")
-        if spec.y_minor_ticks is not None:
+        if spec.y_minor_ticks is not None and (not spec.polar or "y_minor_ticks" in fields_set):
             lines.append(f"layer.y.minorTicks = {spec.y_minor_ticks};")
         if spec.x_reverse is not None:
             lines.append(f"layer.x.reverse = {1 if spec.x_reverse else 0};")
@@ -2546,8 +2578,8 @@ def origin_style_layers(
         elif not spec.polar:
             lines.append("layer.y.showLabels = 1;")
 
-        x_lpt = spec.x_tick_label_pt if spec.x_tick_label_pt is not None else spec.tick_label_pt
-        y_lpt = spec.y_tick_label_pt if spec.y_tick_label_pt is not None else spec.tick_label_pt
+        x_lpt = _polar_aware(spec, "x_tick_label_pt", "tick_label_pt")
+        y_lpt = _polar_aware(spec, "y_tick_label_pt", "tick_label_pt")
         if x_lpt is not None:
             lines.append(f"layer.x.label.pt = {x_lpt:g};")
         if y_lpt is not None:

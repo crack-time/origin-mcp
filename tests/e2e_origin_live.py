@@ -22,6 +22,8 @@ from origin_mcp.tools.models import (
     LayerComposeSpec,
     LayerStyleSpec,
     PlotBindingSpec,
+    PolarAxisSpec,
+    PolarReferenceCircleSpec,
 )
 
 pytestmark = pytest.mark.live_origin
@@ -360,3 +362,173 @@ def test_live_origin_virtual_and_real_matrix_inspection(tmp_path: Path) -> None:
     assert mat.native_plot_type == 220 and mat.data_kind == "matrix"
     assert (mat.matrix_rows, mat.matrix_columns, mat.n_points) == (3, 3, 9)
     assert mat.sample_readback_complete and [s.value for s in mat.matrix_samples] == [1, 5, 9]
+
+
+def test_live_origin_structured_plots_and_polar_rose(tmp_path: Path) -> None:
+    """Live verification of 24-sector polar_bar rose + ref circle, horizontal bar, hist, and box."""
+    client = OriginBridgeClient()
+    status = impl.origin_status(client)
+    assert status.connected and status.instance_count == 1 and status.ui_healthy
+    target = status.instance_id
+    suffix = uuid.uuid4().hex[:6]
+    folder = f"/OriginMCP_E2E_Structured_{suffix}"
+
+    # 1. 24-sector pre-binned rose chart with constant-radius reference circle.
+    rose_csv = tmp_path / "rose24.csv"
+    rose_rows = ["Angle,Value"]
+    for i in range(24):
+        ang = 7.5 + 15.0 * i
+        val = 0.6 + 1.1 * (0.5 + 0.5 * math.cos(math.radians(2.0 * ang)))
+        rose_rows.append(f"{ang:.2f},{val:.4f}")
+    rose_csv.write_text("\n".join(rose_rows) + "\n", encoding="utf-8")
+    rose_book = impl.origin_import_table(
+        client, source_path=str(rose_csv), folder=folder, book_name=f"Rose{suffix}", target=target
+    )
+    rose_fig = impl.origin_compose_figure(
+        client,
+        folder=folder,
+        long_name="Live_24Sector_Rose",
+        target=target,
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=20.0,
+                top_mm=15.0,
+                width_mm=70.0,
+                height_mm=70.0,
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name=rose_book.short_name,
+                        x_col="A",
+                        y_col="B",
+                        plot_kind="polar_bar",
+                        fill_color_hex="#4C8EDA",
+                        border_color_hex="#1F3A5F",
+                        bar_gap_pct=0.0,
+                        expected_x_first=7.5,
+                        expected_x_last=352.5,
+                    )
+                ],
+                polar=PolarAxisSpec(
+                    angular_from=0.0,
+                    angular_to=360.0,
+                    angular_inc=30.0,
+                    angular_zero_deg=0.0,
+                    angular_direction="ccw",
+                    radial_from=0.0,
+                    radial_to=2.0,
+                    radial_inc=0.5,
+                    reference_circle=PolarReferenceCircleSpec(
+                        radius=1.0,
+                        color_hex="#333333",
+                        width_pt=0.8,
+                        line_style="dash",
+                        n_points=361,
+                    ),
+                ),
+            )
+        ],
+    )
+    assert rose_fig.verified_bindings[0].native_plot_type in {203, 230}
+    assert rose_fig.verified_bindings[0].n_points == 24
+    assert len(rose_fig.layer_scales) == 1 and rose_fig.layer_scales[0].is_polar
+    assert len(rose_fig.reference_circles) == 1
+    assert rose_fig.reference_circles[0].n_points == 361
+    impl.origin_style_layers(
+        client,
+        graph_name=rose_fig.short_name,
+        target=target,
+        layers=[
+            LayerStyleSpec(
+                layer_index=1,
+                polar=True,
+                x_tick_label_pt=8.5,
+                y_tick_label_pt=7.0,
+                y_major_ticks="in",
+                y_minor_tick_dir="none",
+            )
+        ],
+    )
+    rose_png = impl.origin_render_preview(
+        client,
+        graph_name=rose_fig.short_name,
+        target=target,
+        output_path=str(tmp_path / "rose24_preview.png"),
+        max_width_px=1200,
+    )
+    assert Path(rose_png.image_path).is_file() and rose_png.pixel_width > 0
+
+    # 2. Horizontal bar (215) with bar styling switches.
+    bar_csv = tmp_path / "hbar.csv"
+    bar_csv.write_text("Category,Score\n1,12.5\n2,18.0\n3,9.2\n4,21.4\n", encoding="utf-8")
+    bar_book = impl.origin_import_table(
+        client, source_path=str(bar_csv), folder=folder, book_name=f"HBar{suffix}", target=target
+    )
+    bar_fig = impl.origin_compose_figure(
+        client,
+        folder=folder,
+        long_name="Live_Horizontal_Bar",
+        target=target,
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=18.0,
+                top_mm=12.0,
+                width_mm=65.0,
+                height_mm=45.0,
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name=bar_book.short_name,
+                        x_col="A",
+                        y_col="B",
+                        plot_kind="bar",
+                        fill_color_hex="#E06C75",
+                        border_color_hex="#282C34",
+                        bar_gap_pct=20.0,
+                        expected_x_first=1.0,
+                        expected_x_last=4.0,
+                    )
+                ],
+            )
+        ],
+    )
+    assert bar_fig.verified_bindings[0].native_plot_type == 215
+    bar_insp = impl.origin_inspect_graph(client, graph_name=bar_fig.short_name, target=target)
+    assert bar_insp.complete and bar_insp.datasets[0].native_plot_type == 215
+
+    # 3. Univariate histogram (219) and box (206) compose + inspect.
+    dist_csv = tmp_path / "dist.csv"
+    dist_rows = ["Sample"] + [f"{10.0 + 2.5 * math.sin(i * 0.3):.4f}" for i in range(40)]
+    dist_csv.write_text("\n".join(dist_rows) + "\n", encoding="utf-8")
+    dist_book = impl.origin_import_table(
+        client, source_path=str(dist_csv), folder=folder, book_name=f"Dist{suffix}", target=target
+    )
+    for kind, expected_id in (("histogram", 219), ("box", 206)):
+        fig = impl.origin_compose_figure(
+            client,
+            folder=folder,
+            long_name=f"Live_{kind}",
+            target=target,
+            layers=[
+                LayerComposeSpec(
+                    layer_index=1,
+                    left_mm=18.0,
+                    top_mm=12.0,
+                    width_mm=65.0,
+                    height_mm=45.0,
+                    plots=[
+                        PlotBindingSpec(
+                            book_short_name=dist_book.short_name,
+                            y_col="A",
+                            plot_kind=kind,  # type: ignore[arg-type]
+                        )
+                    ],
+                )
+            ],
+        )
+        assert fig.verified_bindings[0].native_plot_type == expected_id
+        assert fig.verified_bindings[0].data_kind == "y"
+        insp = impl.origin_inspect_graph(client, graph_name=fig.short_name, target=target)
+        assert insp.complete
+        assert insp.datasets[0].native_plot_type == expected_id
+        assert insp.datasets[0].data_kind == "y"

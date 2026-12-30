@@ -275,7 +275,8 @@ def test_structured_plot_kind_commands_and_bar_column_switches() -> None:
     assert line_style_to_code("dash") == 1
     assert line_style_to_code("dot") == 2
     assert line_style_to_code("dash_dot") == 3
-    assert line_style_to_code("short_dash") == 4
+    assert line_style_to_code("dash_dot_dot") == 4
+    assert line_style_to_code("short_dash") == 5
 
     # Explicit X/Y binding for XY and polar_bar; (?, y) for univariate histogram/box.
     assert (
