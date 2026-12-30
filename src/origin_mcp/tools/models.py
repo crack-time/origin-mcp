@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from origin_mcp.labtalk import CornerTickCheckResult, TickDirection
 
@@ -243,6 +243,9 @@ class ImportTableResult(BaseModel):
     short_name: str
     long_name: str
     folder: str
+    sheet_name: str = ""
+    sheet_index: int = 1
+    sheet_count: int = 1
     rows: int
     cols: int
     columns: list[ColumnSummary] = Field(default_factory=list)
@@ -294,15 +297,74 @@ class RowRangeSpec(BaseModel):
         return self
 
 
+TailPolicy = Literal["clear_target_cols", "preserve_tail"]
+
+
+class WriteColumnSpec(BaseModel):
+    """Write cell values in-place into an existing worksheet column (preserves curve refs)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: int | str = Field(
+        description="Target 1-based column index or column letter (e.g. 1 or 'A')."
+    )
+    values: list[float | int | str | None] = Field(
+        min_length=1,
+        description=(
+            "Ordered cell values written starting at start_row "
+            "(None or NaN writes a missing cell; ±inf is rejected)."
+        ),
+    )
+    long_name: str | None = None
+    units: str | None = None
+    comments: str | None = None
+    designation: ColumnDesignation | None = None
+
+    @field_validator("column", mode="before")
+    @classmethod
+    def _reject_bool_column(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("column cannot be a boolean; pass a 1-based index or column letter.")
+        return value
+
+    @field_validator("values", mode="before")
+    @classmethod
+    def _reject_bool_values(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            for i, item in enumerate(value):
+                if isinstance(item, bool):
+                    raise ValueError(
+                        f"Boolean value at index {i} is not supported; pass numeric, string, "
+                        "or null."
+                    )
+        return value
+
+
+class ColumnEndpointSample(BaseModel):
+    """First, middle, and last values read back from a written worksheet column."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    index: int
+    letter: str
+    first: float | str | None = None
+    mid: float | str | None = None
+    last: float | str | None = None
+
+
 class EditWorksheetResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     book_name: str
     sheet_index: int
+    sheet_name: str = ""
     rows: int
     cols: int
     derived_columns_added: int
     rows_deleted: int
+    rows_written: int = 0
+    written_range: str | None = None
+    endpoint_samples: list[ColumnEndpointSample] = Field(default_factory=list)
     columns: list[ColumnSummary] = Field(default_factory=list)
 
 

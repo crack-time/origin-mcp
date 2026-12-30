@@ -634,6 +634,18 @@ def test_pill_right_click_menu_stops_server_and_clears_singleton(
         def eval_float(self, expr: str) -> float:
             return 0.0
 
+        def write_worksheet(
+            self,
+            *,
+            book_name: str,
+            columns: list[dict[str, Any]],
+            sheet_index: int | None = None,
+            sheet_name: str | None = None,
+            start_row: int = 1,
+            tail_policy: str = "clear_target_cols",
+        ) -> dict[str, Any]:
+            raise NotImplementedError
+
     class _FakeDispatcher(ThreadPumpDispatcher):
         main_hwnd = env.main_hwnd
 

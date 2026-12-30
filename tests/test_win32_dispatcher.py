@@ -219,6 +219,18 @@ def test_win32_binds_all_signatures_and_same_thread_submit_fast_path(
         def eval_float(self, expr: str) -> float:
             return 0.0
 
+        def write_worksheet(
+            self,
+            *,
+            book_name: str,
+            columns: list[dict[str, Any]],
+            sheet_index: int | None = None,
+            sheet_name: str | None = None,
+            start_row: int = 1,
+            tail_policy: str = "clear_target_cols",
+        ) -> dict[str, Any]:
+            raise NotImplementedError
+
     server = OriginBridgeServer(
         runtime=_MinRuntime(),
         dispatcher=disp,

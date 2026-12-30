@@ -30,6 +30,7 @@ from origin_mcp.tools.models import (
     LayerStyleSpec,
     PlotBindingSpec,
     RowRangeSpec,
+    WriteColumnSpec,
 )
 
 _FS = FIELD_SEP
@@ -204,6 +205,50 @@ class StrictMockOriginRuntime:
     def eval_float(self, expr: str) -> float:
         return 10.40
 
+    def write_worksheet(
+        self,
+        *,
+        book_name: str,
+        columns: list[dict[str, Any]],
+        sheet_index: int | None = None,
+        sheet_name: str | None = None,
+        start_row: int = 1,
+        tail_policy: str = "clear_target_cols",
+    ) -> dict[str, Any]:
+        """Minimal stub recording RPC calls and returning a deterministic response."""
+        call = {
+            "book_name": book_name,
+            "columns": columns,
+            "sheet_index": sheet_index,
+            "sheet_name": sheet_name,
+            "start_row": start_row,
+            "tail_policy": tail_policy,
+        }
+        self.write_worksheet_calls = getattr(self, "write_worksheet_calls", [])
+        self.write_worksheet_calls.append(call)
+        rows_written = len(columns[0]["values"])
+        mid_off = (rows_written - 1) // 2
+        resolved_idx = sheet_index if sheet_index is not None else 2
+        return {
+            "book_name": book_name,
+            "sheet_index": resolved_idx,
+            "sheet_name": sheet_name or "RawData",
+            "rows": start_row + rows_written - 1,
+            "cols": max(int(c["index"]) for c in columns),
+            "rows_written": rows_written,
+            "endpoint_samples": [
+                {
+                    "index": int(c["index"]),
+                    "first": c["values"][0],
+                    "mid": c["values"][mid_off],
+                    "last": c["values"][-1],
+                }
+                for c in columns
+            ],
+            "columns": [],
+            "active_window": book_name,
+        }
+
     def _validate_strict_labtalk(self, script: str) -> None:
         for reason, pat in self._FORBIDDEN_PATTERNS:
             if pat.search(script):
@@ -323,6 +368,9 @@ class StrictMockOriginRuntime:
                 "folder": self.active_folder,
                 "rows": len(data_rows),
                 "cols": cols_data,
+                "sheet_name": Path(win_path.replace("\\", "/")).stem,
+                "sheet_index": 1,
+                "sheet_count": 1,
             }
             self.active_window = real_short_name
             nrows = len(data_rows)
@@ -338,6 +386,9 @@ class StrictMockOriginRuntime:
                         self.active_folder,
                         str(nrows),
                         str(ncols),
+                        self.workbooks[real_short_name]["sheet_name"],
+                        "1",
+                        "1",
                     ]
                 )
             )
@@ -393,10 +444,31 @@ class StrictMockOriginRuntime:
                     )
                 )
 
+        # 3a. Read-only worksheet metadata check (simulates page.active save/loop/restore)
+        if f"{SENTINEL}{_FS}WKS_META" in script:
+            book = self.workbooks[self.active_window]
+            sheet_names = list(book.get("sheet_names") or [book.get("sheet_name") or "Sheet1"])
+            orig_active = int(book.get("active_sheet_index", 1))
+            if "int __orig_active = page.active;" in script:
+                book["active_sheet_index"] = orig_active
+            else:
+                book["active_sheet_index"] = len(sheet_names)
+            logs.append(_FS.join([SENTINEL, "WKS_META", self.active_window, str(len(sheet_names))]))
+            for s_idx, s_name in enumerate(sheet_names, start=1):
+                logs.append(_FS.join([SENTINEL, "SHEET", str(s_idx), s_name]))
+
         # 3. Edit worksheet
-        if f"{SENTINEL}{_FS}WKS" in script:
+        if f"{SENTINEL}{_FS}WKS{_FS}" in script:
             book = self.workbooks[self.active_window]
             rows_before = book["rows"]
+            sheet_names = list(book.get("sheet_names") or [book.get("sheet_name") or "Sheet1"])
+            pa_match = re.search(r"page\.active\s*=\s*(\d+);", script)
+            active_idx = int(pa_match.group(1)) if pa_match else 1
+            active_sheet_name = (
+                sheet_names[active_idx - 1]
+                if 1 <= active_idx <= len(sheet_names)
+                else sheet_names[0]
+            )
             added = script.count("wks.addcol();")
             for _ in range(added):
                 book["cols"].append(
@@ -440,6 +512,8 @@ class StrictMockOriginRuntime:
                         str(book["rows"]),
                         str(len(book["cols"])),
                         str(rows_before),
+                        active_sheet_name,
+                        str(active_idx),
                     ]
                 )
             )
@@ -1065,6 +1139,9 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     )
     assert imp.short_name == "NiDOS1"
     assert imp.long_name == "Ni | DOS"
+    assert imp.sheet_name == "staged_file"
+    assert imp.sheet_index == 1
+    assert imp.sheet_count == 1
     assert imp.columns[0].long_name == "|E - E_F|"
     assert imp.columns[1].long_name == "DOS | 0V"
     assert imp.rows == 3
@@ -1657,3 +1734,116 @@ def test_paged_project_listing_recovers_truncated_capture(mock_bridge_env: Any) 
     assert not failed["ok"]
     assert failed["error"]["code"] == "LABTALK_RUNTIME_ERROR"
     assert "incomplete" in failed["error"]["message"]
+
+
+def test_origin_edit_worksheet_bulk_write_and_sheet_validation(
+    mock_bridge_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Orchestration tests for bulk write forwarding, validation, active sheet, and upgrade err."""
+    from pydantic import ValidationError
+
+    client, runtime, *_ = mock_bridge_env
+    runtime.workbooks["Book24"] = {
+        "long_name": "MD Curve Data",
+        "folder": "/",
+        "rows": 900,
+        "sheet_names": ["Overview", "RawData"],
+        "active_sheet_index": 1,
+        "cols": [
+            {"long_name": "Time", "units": "ns", "comments": "", "type": 4, "values": [0.0]},
+        ],
+    }
+    scripts_before = len(runtime.executed_scripts)
+
+    # 1. Forwarding 821 rows across A:C by sheet_name produces zero LabTalk roundtrips.
+    xs: list[float | int | str | None] = [i * 0.1 for i in range(821)]
+    ys: list[float | int | str | None] = [i * 0.5 for i in range(821)]
+    zs: list[float | int | str | None] = [i * 1.25 for i in range(821)]
+    res = impl.origin_edit_worksheet(
+        client,
+        book_name="Book24",
+        sheet_name="RawData",
+        write_columns=[
+            WriteColumnSpec(column="A", values=xs),
+            WriteColumnSpec(column="B", values=ys),
+            WriteColumnSpec(column="C", values=zs),
+        ],
+    )
+    assert len(runtime.executed_scripts) == scripts_before
+    forwarded = runtime.write_worksheet_calls[-1]
+    assert forwarded["book_name"] == "Book24"
+    assert forwarded["sheet_name"] == "RawData"
+    assert forwarded["tail_policy"] == "clear_target_cols"
+    assert [c["index"] for c in forwarded["columns"]] == [1, 2, 3]
+    assert res.sheet_index == 2
+    assert res.sheet_name == "RawData"
+    assert res.rows_written == 821
+    assert res.written_range == "A1:C821"
+    assert [s.letter for s in res.endpoint_samples] == ["A", "B", "C"]
+    assert res.endpoint_samples[0].mid == pytest.approx(41.0)
+    assert res.endpoint_samples[2].last == pytest.approx(820 * 1.25)
+
+    # 2. Offset start_row / preserve_tail formatting and forwarding.
+    res_off = impl.origin_edit_worksheet(
+        client,
+        book_name="Book24",
+        sheet_index=2,
+        start_row=3,
+        tail_policy="preserve_tail",
+        write_columns=[
+            WriteColumnSpec(column="B", values=[10.0, 20.0, 30.0]),
+            WriteColumnSpec(column="C", values=[11.0, 21.0, 31.0]),
+        ],
+    )
+    assert res_off.written_range == "B3:C5"
+    assert runtime.write_worksheet_calls[-1]["start_row"] == 3
+    assert runtime.write_worksheet_calls[-1]["tail_policy"] == "preserve_tail"
+
+    # 3. Pydantic rejects bool in column and values (M1); _normalize rejects ragged/inf.
+    with pytest.raises(ValidationError):
+        WriteColumnSpec.model_validate({"column": True, "values": [1.0]})
+    with pytest.raises(ValidationError):
+        WriteColumnSpec.model_validate({"column": "A", "values": [True]})
+    with pytest.raises(OriginMCPError, match="Inconsistent column lengths"):
+        impl.origin_edit_worksheet(
+            client,
+            book_name="Book24",
+            write_columns=[
+                WriteColumnSpec(column="A", values=[1.0, 2.0]),
+                WriteColumnSpec(column="B", values=[3.0]),
+            ],
+        )
+    with pytest.raises(OriginMCPError, match="Non-finite"):
+        impl.origin_edit_worksheet(
+            client,
+            book_name="Book24",
+            write_columns=[WriteColumnSpec(column="A", values=[float("inf")])],
+        )
+
+    # 4. Failed LabTalk sheet check restores page.active (M3).
+    with pytest.raises(OriginMCPError, match="not found"):
+        impl.origin_edit_worksheet(
+            client,
+            book_name="Book24",
+            sheet_name="MissingSheet",
+            delete_rows=[],
+        )
+    assert runtime.workbooks["Book24"]["active_sheet_index"] == 1
+    assert "int __orig_active = page.active;" in runtime.executed_scripts[-1]
+    assert "page.active = __orig_active;" in runtime.executed_scripts[-1]
+
+    # 5. Clear upgrade error against an older bridge lacking write_worksheet RPC.
+    def _legacy_unknown(*args: Any, **kwargs: Any) -> Any:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "Unknown bridge RPC method: 'write_worksheet'.",
+        )
+
+    monkeypatch.setattr(OriginBridgeClient, "write_worksheet", _legacy_unknown)
+    with pytest.raises(OriginMCPError, match="Upgrade the Windows Bridge"):
+        impl.origin_edit_worksheet(
+            client,
+            book_name="Book24",
+            write_columns=[WriteColumnSpec(column="A", values=[1.0])],
+        )

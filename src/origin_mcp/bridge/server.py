@@ -565,6 +565,54 @@ class OriginBridgeServer:
                     self._update_cached_meta(active_window=str(result["active_window"]))
                 return self._ok_response(request_id, result), False
 
+            if method == "write_worksheet":
+                book_name = params.get("book_name")
+                columns = params.get("columns")
+                sheet_index = params.get("sheet_index")
+                sheet_name = params.get("sheet_name")
+                start_row = params.get("start_row", 1)
+                tail_policy = params.get("tail_policy", "clear_target_cols")
+                if not isinstance(book_name, str) or not book_name.strip():
+                    raise WireError("INVALID_REQUEST", "'book_name' must be a non-empty string.")
+                if not isinstance(columns, list) or not columns:
+                    raise WireError("INVALID_REQUEST", "'columns' must be a non-empty list.")
+                if sheet_index is not None and (
+                    isinstance(sheet_index, bool) or not isinstance(sheet_index, int)
+                ):
+                    raise WireError("INVALID_REQUEST", "'sheet_index' must be an integer or null.")
+                if sheet_name is not None and not isinstance(sheet_name, str):
+                    raise WireError("INVALID_REQUEST", "'sheet_name' must be a string or null.")
+                if isinstance(start_row, bool) or not isinstance(start_row, int) or start_row < 1:
+                    raise WireError("INVALID_REQUEST", "'start_row' must be an integer >= 1.")
+                if tail_policy not in ("clear_target_cols", "preserve_tail"):
+                    raise WireError(
+                        "INVALID_REQUEST",
+                        "'tail_policy' must be 'clear_target_cols' or 'preserve_tail'.",
+                    )
+                write_fn = getattr(self._runtime, "write_worksheet", None)
+                if not callable(write_fn):
+                    raise WireError(
+                        "INVALID_REQUEST",
+                        "Origin runtime does not support native 'write_worksheet'.",
+                    )
+                try:
+                    result = self._dispatcher.submit(
+                        lambda: write_fn(
+                            book_name=book_name,
+                            columns=columns,
+                            sheet_index=sheet_index,
+                            sheet_name=sheet_name,
+                            start_row=start_row,
+                            tail_policy=tail_policy,
+                        ),
+                        timeout=ui_timeout,
+                    )
+                except ValueError as exc:
+                    raise WireError("INVALID_REQUEST", str(exc)) from exc
+                if isinstance(result, dict) and result.get("active_window"):
+                    self._update_cached_meta(active_window=str(result["active_window"]))
+                return self._ok_response(request_id, result), False
+
             if method == "eval_labtalk":
                 expr = params.get("expr")
                 kind = str(params.get("kind", "str"))
@@ -616,10 +664,15 @@ class OriginBridgeServer:
         except WireError:
             raise
         except Exception as exc:
+            err_details: dict[str, Any] = {"method": method}
+            for attr in ("log", "active_window", "elapsed_ms"):
+                val = getattr(exc, attr, None)
+                if val is not None:
+                    err_details[attr] = val
             raise WireError(
                 "LABTALK_RUNTIME_ERROR",
                 f"Origin runtime error during '{method}': {exc}",
-                details={"method": method},
+                details=err_details,
             ) from exc
 
         raise WireError("INVALID_REQUEST", f"Unknown bridge RPC method: {method!r}.")

@@ -16,7 +16,7 @@ from origin_mcp import __version__
 from origin_mcp.bridge.installer import install_bridge_apps
 from origin_mcp.bridge.uninstall import uninstall_bridge_apps
 from origin_mcp.bridge.wire import BRIDGE_VERSION, DEFAULT_BRIDGE_PORT
-from origin_mcp.bridge_client import OriginBridgeClient
+from origin_mcp.bridge_client import OriginBridgeClient, build_no_live_instances_error
 from origin_mcp.paths import (
     ENV_APPS_DIR,
     default_apps_dir,
@@ -203,6 +203,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "pinned_handshake_mode": explicit_hs is not None,
         "pruned_stale_files": [],
         "pruned_stale_count": 0,
+        "unreachable_files": [],
+        "unreachable_details": [],
         "instance_count": 0,
         "instances": [],
         "bridge_heartbeat": None,
@@ -228,7 +230,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             if _parse_version_tuple(hb.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
                 warnings.append(
                     f"Legacy Origin bridge v{hb.bridge_version} detected (pid:{hb.pid}); "
-                    "follow the v0.4.0 installation instructions and reopen Origin."
+                    "follow the v0.5.0 installation instructions and reopen Origin."
                 )
             report["healthy"] = bool(st.connected and st.ui_healthy)
         except OriginMCPError as exc:
@@ -240,22 +242,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     disc = client.discover_instances(include_status=True, prune_stale=True, status_timeout_s=4.0)
     report["pruned_stale_files"] = [str(p) for p in disc.pruned_files]
     report["pruned_stale_count"] = len(disc.pruned_files)
+    report["unreachable_files"] = [str(p) for p in disc.unreachable_files]
+    report["unreachable_details"] = [f.to_dict() for f in disc.unreachable_details]
     report["instance_count"] = len(disc.instances)
     report["instances"] = [inst.to_brief_dict() for inst in disc.instances]
 
     if not disc.instances:
-        err = OriginMCPError(
-            ErrorCode.BRIDGE_UNREACHABLE,
-            "No live Origin bridge instances found.",
-            details={
-                "instances_dir": str(instances_dir),
-                "handshake_path": str(hs_path),
-                "pruned_stale_count": len(disc.pruned_files),
-            },
+        err = build_no_live_instances_error(
+            client,
+            disc,
             hint=(
                 "Open Windows Origin 2026/2027 using the registered profile. "
                 "Verify the registered profile and startup handler."
-            ),
+            )
+            if not disc.unreachable_files
+            else None,
         )
         report["error"] = err.to_dict()
         print(json.dumps(report, indent=2))
@@ -265,7 +266,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         if _parse_version_tuple(inst.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
             warnings.append(
                 f"Legacy Origin bridge v{inst.bridge_version} detected on {inst.instance_id} "
-                f"({inst.project_name}); follow the v0.4.0 installation instructions and reopen "
+                f"({inst.project_name}); follow the v0.5.0 installation instructions and reopen "
                 "that Origin instance for automatic startup."
             )
         if inst.heartbeat.ui_blocked:

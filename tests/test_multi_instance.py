@@ -37,7 +37,7 @@ from origin_mcp.bridge_client import (
 )
 from origin_mcp.cli import build_parser
 from origin_mcp.cli import main as cli_main
-from origin_mcp.protocol import ErrorCode, HandshakeInfo, OriginMCPError
+from origin_mcp.protocol import BridgeResponse, ErrorCode, HandshakeInfo, OriginMCPError
 from origin_mcp.tools import implementations as impl
 from origin_mcp.tools.models import LabelSpec
 from test_floating_pill import _FakePillWin32Env
@@ -123,7 +123,7 @@ def test_per_pid_registry_isolation_and_pinned_env_override(
         assert hs1.is_file()
         assert hs2.is_file()
         assert not legacy.exists()
-        assert info1["bridge_version"] == BRIDGE_VERSION == "0.4.0"
+        assert info1["bridge_version"] == BRIDGE_VERSION == "0.5.0"
         assert info1["instance_id"] == "pid:10101"
         assert info1["initial_project_path"] == r"D:\exp\A.opju"
         assert info2["port"] != info1["port"]
@@ -892,7 +892,7 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert disc_calls == 1
         doc = json.loads(capsys.readouterr().out)
         assert doc["healthy"] is True
-        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.4.0"
+        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.5.0"
         assert doc["instance_count"] == 2
         assert doc["pruned_stale_count"] == 1
         assert not stale_hs.exists()
@@ -1148,3 +1148,145 @@ def test_uninstall_stops_only_bridges_in_the_verified_profile(
     finally:
         a.stop()
         b.stop()
+
+
+def test_discovery_retry_failure_details_and_for_target_skips_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Timeout retry, structured unreachable_details, aligned doctor errors, lean for_target."""
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
+
+    inst_dir = tmp_path / "origin-mcp" / "instances"
+    inst_dir.mkdir(parents=True)
+    legacy_hs = tmp_path / "origin-mcp" / "bridge.json"
+
+    s1, _, _ = _start_mock_instance(inst_dir, pid=41001, project_path=r"D:\exp\only.opju")
+    try:
+        client = OriginBridgeClient(instances_dir=inst_dir, legacy_handshake_path=legacy_hs)
+        assert client._discovery_timeout_s >= 2.5
+        assert client._heartbeat_timeout_s >= 2.5
+
+        # 1. Transient single TimeoutError on heartbeat is retried once and succeeds.
+        real_raw_rpc = client._raw_rpc
+        hb_calls = 0
+
+        def _flaky_hb(hs: HandshakeInfo, method: str, *args: Any, **kwargs: Any) -> Any:
+            nonlocal hb_calls
+            if method == "heartbeat":
+                hb_calls += 1
+                if hb_calls == 1:
+                    raise TimeoutError("simulated transient stall")
+            return real_raw_rpc(hs, method, *args, **kwargs)
+
+        with monkeypatch.context() as flaky_ctx:
+            flaky_ctx.setattr(client, "_raw_rpc", _flaky_hb)
+            disc = client.discover_instances(include_status=False, prune_stale=False)
+        assert [i.pid for i in disc.instances] == [41001]
+        assert hb_calls == 2
+
+        # 2. Persistent timeout exhausts 1 retry, reports structured details, omits legacy path.
+        hb_calls = 0
+
+        def _always_timeout(
+            _self: OriginBridgeClient,
+            hs: HandshakeInfo,
+            method: str,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            nonlocal hb_calls
+            if method == "heartbeat":
+                hb_calls += 1
+                raise TimeoutError("persistent stall")
+            return real_raw_rpc(hs, method, *args, **kwargs)
+
+        with monkeypatch.context() as timeout_ctx:
+            timeout_ctx.setattr(
+                bridge_client_mod.OriginBridgeClient,
+                "_raw_rpc",
+                _always_timeout,
+            )
+            with pytest.raises(OriginMCPError) as exc_ft:
+                client.for_target(None)
+            assert hb_calls == 2
+            assert exc_ft.value.code == ErrorCode.BRIDGE_UNREACHABLE
+            assert "timed out" in exc_ft.value.message.lower()
+            assert "legacy_handshake_path" not in exc_ft.value.details
+            assert exc_ft.value.details["unreachable_files"] == [str(s1.handshake_path)]
+            assert exc_ft.value.details["unreachable_details"][0]["reason"] == "timeout"
+
+            # origin_status and doctor emit the exact same empty-instance details schema.
+            with pytest.raises(OriginMCPError) as exc_st:
+                impl.origin_status(client)
+            assert exc_st.value.details == exc_ft.value.details
+
+            assert cli_main(["doctor"]) == 1
+        doc_out = json.loads(capsys.readouterr().out)
+        assert doc_out["error"]["details"] == exc_ft.value.details
+        assert "pruned_stale_count" not in doc_out["error"]["details"]
+        assert "legacy_handshake_path" not in doc_out["error"]["details"]
+
+        # 3. AUTH_FAILED and ECONNREFUSED are NOT retried.
+        auth_calls = 0
+
+        def _auth_fail(hs: HandshakeInfo, method: str, *args: Any, **kwargs: Any) -> Any:
+            nonlocal auth_calls
+            auth_calls += 1
+            return BridgeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                request_id="r1",
+                ok=False,
+                error=OriginMCPError(ErrorCode.AUTH_FAILED, "bad token").to_payload(),
+            )
+
+        monkeypatch.setattr(client, "_raw_rpc", _auth_fail)
+        auth_disc = client.discover_instances(include_status=False, prune_stale=False)
+        assert auth_calls == 1
+        assert auth_disc.unreachable_details[0].reason == "auth_failed"
+
+        refused_calls = 0
+
+        def _refused(hs: HandshakeInfo, method: str, *args: Any, **kwargs: Any) -> Any:
+            nonlocal refused_calls
+            refused_calls += 1
+            raise OriginMCPError(
+                ErrorCode.BRIDGE_UNREACHABLE,
+                "refused",
+                details={"connection_refused": True},
+            )
+
+        monkeypatch.setattr(client, "_raw_rpc", _refused)
+        ref_disc = client.discover_instances(include_status=False, prune_stale=False)
+        assert refused_calls == 1
+        assert ref_disc.unreachable_details[0].reason == "connection_refused"
+
+        # 4. for_target skips UI-thread `status` RPC for single instance & explicit pid:<N>.
+        methods_seen: list[str] = []
+
+        def _spy_rpc(hs: HandshakeInfo, method: str, *args: Any, **kwargs: Any) -> Any:
+            methods_seen.append(method)
+            return real_raw_rpc(hs, method, *args, **kwargs)
+
+        monkeypatch.setattr(client, "_raw_rpc", _spy_rpc)
+        client.for_target(None)
+        assert methods_seen == ["heartbeat"]
+        methods_seen.clear()
+        client.for_target("pid:41001")
+        assert methods_seen == ["heartbeat"]
+
+        # With 2 live instances, direct pid: skips status while name matching queries status.
+        s2, _, _ = _start_mock_instance(inst_dir, pid=41002, project_path=r"D:\exp\second.opju")
+        try:
+            methods_seen.clear()
+            client.for_target("pid:41002")
+            assert "status" not in methods_seen
+            methods_seen.clear()
+            client.for_target("second.opju")
+            assert "status" in methods_seen
+        finally:
+            s2.stop()
+    finally:
+        s1.stop()
