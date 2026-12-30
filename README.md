@@ -125,6 +125,11 @@ replaying stale content. A retained handler or unknown App file is reported
 as incomplete, not silently deleted. If a stopped Bridge handshake remains locked,
 unlock it and retry; only the recorded, unchanged handshake can be removed.
 
+See [typed plotting](docs/typed-plotting.md) for structured `plot_kind` options
+(`line`, `scatter`, `line_symbol`, `column`, `bar`, `area`, `histogram`, `box`, and
+pre-binned `polar_bar` rose charts with optional reference circles and independent
+angular/radial tick styling).
+
 See the [v0.5.0 release notes](docs/release-notes-v0.5.0.md) for discovery, bulk-write,
 import/error-capture changes, and upgrade instructions. Earlier installation and migration
 history is in [v0.4.0 release notes](docs/release-notes-v0.4.0.md). The event mechanism is

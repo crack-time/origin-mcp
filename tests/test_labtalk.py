@@ -5,13 +5,16 @@ from __future__ import annotations
 import pytest
 
 from origin_mcp.labtalk import (
+    PLOT_TYPE_IDS,
     assert_labtalk_safe,
+    build_curve_style_lines,
     build_export_graph_script,
     build_import_table_script,
     build_inspect_graph_script,
     build_list_project_script,
     build_merge_graph_list,
     build_pfit2l_script,
+    build_plot_command,
     check_labtalk_safety,
     column_index_to_letter,
     column_letter_to_index,
@@ -20,9 +23,11 @@ from origin_mcp.labtalk import (
     escape_labtalk_string,
     hex_to_labtalk_color,
     hex_to_rgb,
+    line_style_to_code,
     mm_to_page_units,
     normalize_template_name,
     page_units_to_mm,
+    plot_kind_to_id,
     pt_to_curve_width,
     sanitize_labtalk_identifier,
     sanitize_template_name,
@@ -248,3 +253,71 @@ def test_lt012_comment_quote_and_debug_line_masking() -> None:
         'type "ready";\r\npage.height /* a\r\ncomment;\r\n*/ =756; page.height\r\n=757;'
     )
     assert [(i.rule_id, i.line) for i in issues] == [("LT012", 2), ("LT012", 4)]
+
+
+def test_structured_plot_kind_commands_and_bar_column_switches() -> None:
+    expected_ids = {
+        "line": 200,
+        "scatter": 201,
+        "line_symbol": 202,
+        "column": 203,
+        "area": 204,
+        "box": 206,
+        "bar": 215,
+        "histogram": 219,
+        "polar_bar": 230,
+    }
+    assert expected_ids == PLOT_TYPE_IDS
+    for kind, pid in expected_ids.items():
+        assert plot_kind_to_id(kind) == pid  # type: ignore[arg-type]
+
+    assert line_style_to_code("solid") == 0
+    assert line_style_to_code("dash") == 1
+    assert line_style_to_code("dot") == 2
+    assert line_style_to_code("dash_dot") == 3
+    assert line_style_to_code("short_dash") == 4
+
+    # Explicit X/Y binding for XY and polar_bar; (?, y) for univariate histogram/box.
+    assert (
+        build_plot_command(book_short_name="Data1", x_col="A", y_col="B", plot_kind="bar")
+        == "plotxy iy:=[Data1]1!(A,B) plot:=215 ogl:=[%(__gn$)]1! legend:=0;"
+    )
+    assert (
+        build_plot_command(book_short_name="Rose1", x_col="A", y_col="B", plot_kind="polar_bar")
+        == "plotxy iy:=[Rose1]1!(A,B) plot:=230 ogl:=[%(__gn$)]1! legend:=0;"
+    )
+    assert (
+        build_plot_command(book_short_name="Stats1", x_col="A", y_col="B", plot_kind="histogram")
+        == "plotxy iy:=[Stats1]1!(?,B) plot:=219 ogl:=[%(__gn$)]1! legend:=0;"
+    )
+    assert (
+        build_plot_command(book_short_name="Stats1", x_col="A", y_col="C", plot_kind="box")
+        == "plotxy iy:=[Stats1]1!(?,C) plot:=206 ogl:=[%(__gn$)]1! legend:=0;"
+    )
+
+    # Verify Origin's documented bar/column styling switches (-c, -pfb, -pbc, -w, -d, -vg, -z).
+    lines = build_curve_style_lines(
+        plot_index=2,
+        color_hex="#1A73E8",
+        fill_color_hex="#4C8EDA",
+        border_color_hex="#112233",
+        width_pt=1.2,
+        line_style="dash",
+        bar_gap_pct=20.0,
+        symbol_size_pt=6.0,
+    )
+    assert lines == [
+        "layer.plot = 2;",
+        "set %C -c color(26,115,232);",
+        "set %C -pfb color(76,142,218);",
+        "set %C -pbc color(17,34,51);",
+        "set %C -w 600;",
+        "set %C -d 1;",
+        "set %C -vg 20;",
+        "set %C -z 6;",
+    ]
+    assert build_curve_style_lines(plot_index=1) == []
+    with pytest.raises(ValueError, match="bar_gap_pct"):
+        build_curve_style_lines(plot_index=1, bar_gap_pct=100.0)
+    with pytest.raises(ValueError, match="symbol_size_pt"):
+        build_curve_style_lines(plot_index=1, symbol_size_pt=0.0)

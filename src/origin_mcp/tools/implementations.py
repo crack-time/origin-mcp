@@ -22,10 +22,15 @@ from origin_mcp.bridge_client import (
 )
 from origin_mcp.labtalk import (
     FIELD_SEP,
+    PLOT_TYPE_IDS,
+    POLAR_BAR_TEMPLATE,
+    POLAR_PLOT_KINDS,
     SENTINEL,
+    UNIVARIATE_PLOT_KINDS,
     CornerTickCheckResult,
     assert_labtalk_safe,
     build_activate_window_lines,
+    build_curve_style_lines,
     build_ensure_folder_lines,
     build_export_graph_script,
     build_import_table_script,
@@ -33,14 +38,13 @@ from origin_mcp.labtalk import (
     build_list_project_script,
     build_merge_graph_list,
     build_pfit2l_script,
+    build_plot_command,
     column_index_to_letter,
     column_letter_to_index,
     compute_physical_offset_y,
     escape_labtalk_string,
-    hex_to_labtalk_color,
     normalize_template_name,
     page_units_to_mm,
-    pt_to_curve_width,
     sanitize_labtalk_identifier,
     sanitize_template_name,
     tick_mode_to_bitmask,
@@ -74,6 +78,7 @@ from origin_mcp.tools.models import (
     LabelSpec,
     LayerComposeSpec,
     LayerInfo,
+    LayerScaleInfo,
     LayerStyleSpec,
     MatrixSample,
     MergeDirection,
@@ -84,7 +89,9 @@ from origin_mcp.tools.models import (
     PlaceLabelsResult,
     PlotKind,
     PlottedDatasetInfo,
+    PolarAxisSpec,
     ProjectListing,
+    ReferenceCircleInfo,
     RenderPreviewResult,
     RowRangeSpec,
     RunLabTalkResult,
@@ -110,15 +117,6 @@ _CODE_DESIGNATION = {v: k for k, v in _DESIGNATION_CODE.items()}
 
 _PREVIEW_MAX_FILES = 50
 
-# Native XY types only; special shapes are intentionally not accepted as XY.
-_PLOT_TYPE_IDS: dict[PlotKind, int] = {
-    "line": 200,
-    "scatter": 201,
-    "line_symbol": 202,
-    "column": 203,
-    "area": 204,
-    "bar": 215,
-}
 _TEMPLATE_PLOT_KINDS: dict[str, PlotKind] = {
     "origin": "line",
     "line": "line",
@@ -127,6 +125,9 @@ _TEMPLATE_PLOT_KINDS: dict[str, PlotKind] = {
     "column": "column",
     "bar": "bar",
     "area": "area",
+    "hist": "histogram",
+    "box": "box",
+    "polarthetarbar": "polar_bar",
 }
 _KIND_TEMPLATES: dict[PlotKind, str] = {
     "line": "line",
@@ -135,6 +136,9 @@ _KIND_TEMPLATES: dict[PlotKind, str] = {
     "column": "column",
     "bar": "bar",
     "area": "area",
+    "histogram": "origin",
+    "box": "origin",
+    "polar_bar": POLAR_BAR_TEMPLATE,
 }
 
 
@@ -315,7 +319,7 @@ def _parse_xy_plot_record(rec: list[str], *, xyz: bool = False) -> PlottedDatase
 
 
 def _parse_y_plot_record(rec: list[str]) -> PlottedDatasetInfo:
-    if len(rec) < 3 or rec[0] != "PLOTY":
+    if len(rec) < 3 or rec[0] not in ("PLOTY", "BINDY"):
         raise ValueError("Invalid Y-only plot record")
     li, pi = (_record_int(val) for val in rec[1:3])
     if li is None or pi is None or li < 1 or pi < 1:
@@ -1793,6 +1797,86 @@ def origin_edit_worksheet(
 # ---------------------------------------------------------------------------
 
 
+def _parse_scale_record(rec: list[str]) -> LayerScaleInfo | None:
+    """Strictly parse a ``SCALE`` sentinel record; return None if truncated or non-finite."""
+    if len(rec) < 10 or rec[0] != "SCALE":
+        return None
+    li = _record_int(rec[1])
+    x_from = _optional_float(rec[2])
+    x_to = _optional_float(rec[3])
+    x_inc = _optional_float(rec[4])
+    y_from = _optional_float(rec[5])
+    y_to = _optional_float(rec[6])
+    y_inc = _optional_float(rec[7])
+    x_rev = _record_int(rec[8])
+    is_polar = _record_int(rec[9])
+    if (
+        li is None
+        or li < 1
+        or x_from is None
+        or x_to is None
+        or x_inc is None
+        or y_from is None
+        or y_to is None
+        or y_inc is None
+        or x_rev is None
+        or is_polar is None
+    ):
+        return None
+    return LayerScaleInfo(
+        layer_index=li,
+        x_from=x_from,
+        x_to=x_to,
+        x_inc=x_inc,
+        y_from=y_from,
+        y_to=y_to,
+        y_inc=y_inc,
+        x_reverse=x_rev,
+        is_polar=bool(is_polar),
+    )
+
+
+def _parse_ref_circle_record(rec: list[str]) -> ReferenceCircleInfo | None:
+    """Strictly parse a ``REFCIRCLE`` sentinel record; return None if truncated or non-finite."""
+    if len(rec) < 10 or rec[0] != "REFCIRCLE":
+        return None
+    li = _record_int(rec[1])
+    pi = _record_int(rec[2])
+    n_pts = _record_int(rec[3])
+    a_first = _optional_float(rec[4])
+    a_last = _optional_float(rec[5])
+    r_first = _optional_float(rec[6])
+    r_mid = _optional_float(rec[7])
+    r_last = _optional_float(rec[8])
+    native = _record_int(rec[9])
+    if (
+        li is None
+        or li < 1
+        or pi is None
+        or pi < 1
+        or n_pts is None
+        or n_pts <= 0
+        or a_first is None
+        or a_last is None
+        or r_first is None
+        or r_mid is None
+        or r_last is None
+        or native is None
+    ):
+        return None
+    return ReferenceCircleInfo(
+        layer_index=li,
+        plot_index=pi,
+        n_points=n_pts,
+        angular_first=a_first,
+        angular_last=a_last,
+        radius_first=r_first,
+        radius_mid=r_mid,
+        radius_last=r_last,
+        native_plot_type=native,
+    )
+
+
 def origin_compose_figure(
     client: OriginBridgeClient,
     *,
@@ -1825,8 +1909,6 @@ def origin_compose_figure(
     safe_template = sanitize_template_name(template)
     template_key = normalize_template_name(safe_template)
     if template_key in {
-        "hist",
-        "box",
         "violin",
         "pie",
         "heatmap",
@@ -1834,7 +1916,6 @@ def origin_compose_figure(
         "contour",
         "ternary",
         "polar",
-        "polarthetarbar",
         "polar_bar",
         "polarxrytheta",
         "radar",
@@ -1860,20 +1941,70 @@ def origin_compose_figure(
         raise OriginMCPError(
             ErrorCode.INVALID_REQUEST,
             f"Template '{safe_template}' requires specialized plot data, "
-            "not the structured XY composer.",
+            "not the structured composer.",
             hint=(
-                "Use origin_run_labtalk with the appropriate native plotting function; "
-                "no graph was created."
+                "Use origin_run_labtalk with the appropriate native plotting function "
+                "(or plot_kind='polar_bar' with default template='origin'); no graph was created."
             ),
         )
     template_kind = _TEMPLATE_PLOT_KINDS.get(template_key, "line")
-    # A non-default explicit kind selects its matching template when all requests
-    # agree. Mixed XY plots retain the supplied template and use indexed additions.
+
+    # Resolve effective plot kinds and validate univariate/polar invariants upfront.
     requested_kinds = {p.plot_kind or template_kind for layer in layers for p in layer.plots}
-    if template_key == "origin" and len(requested_kinds) == 1:
+    for spec in layers:
+        for plot in spec.plots:
+            eff_kind = plot.plot_kind or template_kind
+            if eff_kind in UNIVARIATE_PLOT_KINDS and any(
+                v is not None
+                for v in (plot.expected_x_first, plot.expected_x_mid, plot.expected_x_last)
+            ):
+                raise OriginMCPError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"Univariate plot_kind '{eff_kind}' has no X column; "
+                    "expected_x_first/expected_x_mid/expected_x_last are not supported.",
+                    details={"layer_index": spec.layer_index, "plot_kind": eff_kind},
+                )
+
+    has_polar_plot = any(k in POLAR_PLOT_KINDS for k in requested_kinds)
+    has_non_polar_plot = any(k not in POLAR_PLOT_KINDS for k in requested_kinds)
+    has_polar_config = any(s.polar is not None for s in layers)
+    is_polar_template = template_key == "polarthetarbar"
+    is_polar_figure = has_polar_plot or has_polar_config or is_polar_template
+
+    if is_polar_figure:
+        if has_non_polar_plot:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "Mixed polar and cartesian plots cannot be composed in a single figure.",
+                hint=(
+                    "Compose polar and cartesian panels as separate graphs, then combine them "
+                    "with origin_merge_graphs."
+                ),
+            )
+        if len(layers) > 1 or max(spec.layer_index for spec in layers) > 1:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "Multi-layer polar figures are not supported in origin_compose_figure.",
+                hint=(
+                    "Compose each polar panel as a single-layer graph, then combine them "
+                    "with origin_merge_graphs."
+                ),
+            )
+        if template_key not in {"origin", "polarthetarbar"}:
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"Template '{safe_template}' is incompatible with polar_bar plots.",
+                hint=(
+                    "Omit template (defaults to PolarThetaRBar) or pass template='PolarThetaRBar'."
+                ),
+            )
+        if template_key == "origin":
+            safe_template = POLAR_BAR_TEMPLATE
+    elif template_key == "origin" and len(requested_kinds) == 1:
         only_kind = next(iter(requested_kinds))
         if only_kind != "line":
             safe_template = _KIND_TEMPLATES[only_kind]
+
     bound = client.for_target(target)
     ordered = sorted(layers, key=lambda spec: spec.layer_index)
     max_layer = max(spec.layer_index for spec in ordered)
@@ -1905,26 +2036,120 @@ def origin_compose_figure(
             _, y_letter = _resolve_col_letter(plot.y_col)
             _, x_letter = _resolve_col_letter(plot.x_col)
             requested_kind = plot.plot_kind or template_kind
-            native_type = _PLOT_TYPE_IDS[requested_kind]
-            # Always bind X explicitly, even A: Origin's implicit associated-X
-            # selection is not guaranteed to be the caller's requested column.
             lines.append(
-                f"plotxy iy:=[{plot.book_short_name}]1!({x_letter},{y_letter}) "
-                f"plot:={native_type} ogl:=[%(__gn$)]{spec.layer_index}! legend:=0;"
+                build_plot_command(
+                    book_short_name=plot.book_short_name,
+                    x_col=x_letter,
+                    y_col=y_letter,
+                    plot_kind=requested_kind,
+                    layer_index=spec.layer_index,
+                )
             )
+            try:
+                style_lines = build_curve_style_lines(
+                    plot_index=p_idx,
+                    color_hex=plot.color_hex,
+                    fill_color_hex=plot.fill_color_hex,
+                    border_color_hex=plot.border_color_hex,
+                    width_pt=plot.width_pt,
+                    line_style=plot.line_style,
+                    bar_gap_pct=plot.bar_gap_pct,
+                    symbol_size_pt=plot.symbol_size_pt,
+                )
+            except ValueError as exc:
+                raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
+            lines.extend(style_lines)
 
             # Read each plot immediately: indexed ranges distinguish shared Y
             # datasets, and a later native abort still leaves verified progress.
             lines.append(f"range __dp = {p_idx};")
-            lines.append(f"range -wx __rx = {p_idx};")
-            lines.append(f"range -wy __ry = {p_idx};")
             lines.append("int __pt; get __dp -pt __pt;")
-            lines.append("int __npts = __ry.GetSize();")
-            lines.append("int __mid = max(1, int((__npts + 1) / 2));")
+            if requested_kind in UNIVARIATE_PLOT_KINDS:
+                lines.append(f"range -w __ry = {p_idx};")
+                lines.append("int __npts = __ry.GetSize();")
+                lines.append("int __mid = max(1, int((__npts + 1) / 2));")
+                lines.append(
+                    f'type "{SENTINEL}{fs}BINDY{fs}{spec.layer_index}{fs}{p_idx}{fs}%(__ry){fs}'
+                    f'$(__npts){fs}$(__ry[1]){fs}$(__ry[__mid]){fs}$(__ry[__npts]){fs}$(__pt)";'
+                )
+            else:
+                lines.append(f"range -wx __rx = {p_idx};")
+                lines.append(f"range -wy __ry = {p_idx};")
+                lines.append("int __npts = __ry.GetSize();")
+                lines.append("int __mid = max(1, int((__npts + 1) / 2));")
+                lines.append(
+                    f'type "{SENTINEL}{fs}BIND{fs}{spec.layer_index}{fs}{p_idx}{fs}%(__rx){fs}'
+                    f"%(__ry){fs}$(__npts){fs}$(__rx[1]){fs}$(__ry[1]){fs}"
+                    f'$(__rx[__mid]){fs}$(__ry[__mid]){fs}$(__rx[__npts]){fs}$(__ry[__npts]){fs}$(__pt)";'
+                )
+
+        if is_polar_figure:
+            polar = spec.polar or PolarAxisSpec()
+            # Explicitly set polar zero angle (0 deg at +x or 90 deg at +y) and direction.
+            pr_mode = 1 if polar.angular_zero_deg == 90 else 0
+            lines.append(f"layer -b pr {pr_mode};")
+            lines.append(f"layer.x.from = {polar.angular_from:g};")
+            lines.append(f"layer.x.to = {polar.angular_to:g};")
+            if polar.angular_inc is not None:
+                lines.append(f"layer.x.inc = {polar.angular_inc:g};")
+            lines.append(f"layer.x.reverse = {1 if polar.angular_direction == 'cw' else 0};")
+
+            if polar.reference_circle is not None:
+                ref = polar.reference_circle
+                ref_plot_idx = len(spec.plots) + 1
+                span = polar.angular_to - polar.angular_from
+                denom = ref.n_points - 1
+                lines.append("newbook hidden:=1;")
+                lines.append("string __refbk$ = page.name$;")
+                lines.append("wks.ncols = 2;")
+                lines.append(f"wks.maxrows = {ref.n_points};")
+                lines.append(f"for (int __ri = 1; __ri <= {ref.n_points}; __ri++) {{")
+                lines.append(
+                    f"    col(1)[__ri] = {polar.angular_from:g} + "
+                    f"(__ri - 1) * ({span:g}) / {denom};"
+                )
+                lines.append(f"    col(2)[__ri] = {ref.radius:g};")
+                lines.append("}")
+                lines.append("win -a %(__gn$);")
+                lines.append(f"layer -s {spec.layer_index};")
+                lines.append(
+                    f"plotxy iy:=[%(__refbk$)]1!(A,B) plot:=200 "
+                    f"ogl:=[%(__gn$)]{spec.layer_index}! legend:=0;"
+                )
+                try:
+                    ref_style_lines = build_curve_style_lines(
+                        plot_index=ref_plot_idx,
+                        color_hex=ref.color_hex,
+                        width_pt=ref.width_pt,
+                        line_style=ref.line_style,
+                    )
+                except ValueError as exc:
+                    raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
+                lines.extend(ref_style_lines)
+                lines.append(f"range __rcp = {ref_plot_idx};")
+                lines.append(f"range -wx __rcx = {ref_plot_idx};")
+                lines.append(f"range -wy __rcy = {ref_plot_idx};")
+                lines.append("int __rcpt; get __rcp -pt __rcpt;")
+                lines.append("int __rcn = __rcy.GetSize();")
+                lines.append("int __rcmid = max(1, int((__rcn + 1) / 2));")
+                lines.append(
+                    f'type "{SENTINEL}{fs}REFCIRCLE{fs}{spec.layer_index}{fs}{ref_plot_idx}{fs}'
+                    f"$(__rcn){fs}$(__rcx[1]){fs}$(__rcx[__rcn]){fs}"
+                    f'$(__rcy[1]){fs}$(__rcy[__rcmid]){fs}$(__rcy[__rcn]){fs}$(__rcpt)";'
+                )
+
+            # Apply explicit radial limits/interval AFTER all plots (including reference circle)
+            # so Origin's auto-rescale from adding overlays cannot override them.
+            if polar.radial_from is not None:
+                lines.append(f"layer.y.from = {polar.radial_from:g};")
+            if polar.radial_to is not None:
+                lines.append(f"layer.y.to = {polar.radial_to:g};")
+            if polar.radial_inc is not None:
+                lines.append(f"layer.y.inc = {polar.radial_inc:g};")
             lines.append(
-                f'type "{SENTINEL}{fs}BIND{fs}{spec.layer_index}{fs}{p_idx}{fs}%(__rx){fs}'
-                f"%(__ry){fs}$(__npts){fs}$(__rx[1]){fs}$(__ry[1]){fs}"
-                f'$(__rx[__mid]){fs}$(__ry[__mid]){fs}$(__rx[__npts]){fs}$(__ry[__npts]){fs}$(__pt)";'
+                f'type "{SENTINEL}{fs}SCALE{fs}{spec.layer_index}{fs}'
+                f"$(layer.x.from){fs}$(layer.x.to){fs}$(layer.x.inc){fs}"
+                f'$(layer.y.from){fs}$(layer.y.to){fs}$(layer.y.inc){fs}$(layer.x.reverse){fs}1";'
             )
 
     if fit_page:
@@ -1955,6 +2180,9 @@ def origin_compose_figure(
 
     composed_rec: list[str] | None = None
     bindings_by_key: dict[tuple[int, int], PlottedDatasetInfo] = {}
+    scales_by_layer: dict[int, LayerScaleInfo] = {}
+    ref_circles_by_layer: dict[int, ReferenceCircleInfo] = {}
+    warnings: list[str] = []
 
     for rec in records:
         kind = rec[0] if rec else ""
@@ -1966,8 +2194,24 @@ def origin_compose_figure(
                 bindings_by_key[(binding.layer_index, binding.plot_index)] = binding
             except ValueError:
                 continue
+        elif kind == "BINDY":
+            try:
+                binding = _parse_y_plot_record(rec)
+                bindings_by_key[(binding.layer_index, binding.plot_index)] = binding
+            except ValueError:
+                continue
+        elif kind == "SCALE":
+            parsed_scale = _parse_scale_record(rec)
+            if parsed_scale is not None:
+                scales_by_layer[parsed_scale.layer_index] = parsed_scale
+        elif kind == "REFCIRCLE":
+            parsed_rc = _parse_ref_circle_record(rec)
+            if parsed_rc is not None:
+                ref_circles_by_layer[parsed_rc.layer_index] = parsed_rc
 
     verified: list[PlottedDatasetInfo] = []
+    verified_scales: list[LayerScaleInfo] = []
+    verified_ref_circles: list[ReferenceCircleInfo] = []
     mismatches: list[dict[str, Any]] = []
     for spec in ordered:
         for p_idx, plot in enumerate(spec.plots, start=1):
@@ -1988,6 +2232,7 @@ def origin_compose_figure(
             expected_y_ref = f"{plot.book_short_name}_{expected_y_col}"
             expected_x_ref = f"{plot.book_short_name}_{expected_x_col}"
             requested_kind = plot.plot_kind or template_kind
+            is_univariate = requested_kind in UNIVARIATE_PLOT_KINDS
             actual.requested_plot_kind = requested_kind
             before = len(mismatches)
             if not actual.sample_readback_complete:
@@ -1995,14 +2240,14 @@ def origin_compose_figure(
                     {"layer": spec.layer_index, "plot": p_idx, "reason": "incomplete_readback"}
                 )
                 continue
-            if actual.native_plot_type != _PLOT_TYPE_IDS[requested_kind]:
+            if actual.native_plot_type != PLOT_TYPE_IDS[requested_kind]:
                 mismatches.append(
                     {
                         "layer": spec.layer_index,
                         "plot": p_idx,
                         "reason": "plot_type_mismatch",
                         "requested_kind": requested_kind,
-                        "expected": _PLOT_TYPE_IDS[requested_kind],
+                        "expected": PLOT_TYPE_IDS[requested_kind],
                         "actual": actual.native_plot_type,
                     }
                 )
@@ -2016,7 +2261,7 @@ def origin_compose_figure(
                         "actual": actual.y_dataset,
                     }
                 )
-            elif actual.x_dataset.lower() != expected_x_ref.lower():
+            elif not is_univariate and actual.x_dataset.lower() != expected_x_ref.lower():
                 mismatches.append(
                     {
                         "layer": spec.layer_index,
@@ -2039,12 +2284,17 @@ def origin_compose_figure(
                 )
             else:
                 sample_map = {pt.position: pt for pt in actual.samples}
-                checks = [
-                    ("x_first", plot.expected_x_first, sample_map["first"].x),
-                    ("x_mid", plot.expected_x_mid, sample_map["mid"].x),
+                checks: list[tuple[str, float | None, float | None]] = [
                     ("y_mid", plot.expected_y_mid, sample_map["mid"].y),
-                    ("x_last", plot.expected_x_last, sample_map["last"].x),
                 ]
+                if not is_univariate:
+                    checks.extend(
+                        [
+                            ("x_first", plot.expected_x_first, sample_map["first"].x),
+                            ("x_mid", plot.expected_x_mid, sample_map["mid"].x),
+                            ("x_last", plot.expected_x_last, sample_map["last"].x),
+                        ]
+                    )
                 for field_label, expected_val, actual_val in checks:
                     if expected_val is not None and (
                         actual_val is None or abs(actual_val - expected_val) > plot.tolerance
@@ -2061,6 +2311,83 @@ def origin_compose_figure(
                         )
             if len(mismatches) == before:
                 verified.append(actual)
+
+        if is_polar_figure:
+            polar = spec.polar or PolarAxisSpec()
+            scale = scales_by_layer.get(spec.layer_index)
+            if scale is None:
+                mismatches.append(
+                    {
+                        "layer": spec.layer_index,
+                        "reason": "incomplete_scale_readback",
+                    }
+                )
+            else:
+                verified_scales.append(scale)
+                expected_rev = 1 if polar.angular_direction == "cw" else 0
+                if scale.x_reverse != expected_rev:
+                    mismatches.append(
+                        {
+                            "layer": spec.layer_index,
+                            "reason": "polar_direction_mismatch",
+                            "expected_x_reverse": expected_rev,
+                            "actual_x_reverse": scale.x_reverse,
+                        }
+                    )
+                scale_tol = 1e-3
+                for label, exp_val, act_val in (
+                    ("angular_from", polar.angular_from, scale.x_from),
+                    ("angular_to", polar.angular_to, scale.x_to),
+                    ("angular_inc", polar.angular_inc, scale.x_inc),
+                    ("radial_from", polar.radial_from, scale.y_from),
+                    ("radial_to", polar.radial_to, scale.y_to),
+                    ("radial_inc", polar.radial_inc, scale.y_inc),
+                ):
+                    if exp_val is not None and abs(act_val - exp_val) > scale_tol:
+                        warnings.append(
+                            f"Layer {spec.layer_index} polar {label}: "
+                            f"requested {exp_val:g}, Origin readback {act_val:g}."
+                        )
+
+            if polar.reference_circle is not None:
+                ref = polar.reference_circle
+                ref_plot_idx = len(spec.plots) + 1
+                rc = ref_circles_by_layer.get(spec.layer_index)
+                if rc is None:
+                    mismatches.append(
+                        {
+                            "layer": spec.layer_index,
+                            "plot": ref_plot_idx,
+                            "reason": "incomplete_reference_circle_readback",
+                        }
+                    )
+                else:
+                    rc_tol = 1e-3
+                    rc_bad = (
+                        rc.plot_index != ref_plot_idx
+                        or rc.n_points != ref.n_points
+                        or abs(rc.angular_first - polar.angular_from) > rc_tol
+                        or abs(rc.angular_last - polar.angular_to) > rc_tol
+                        or abs(rc.radius_first - ref.radius) > rc_tol
+                        or abs(rc.radius_mid - ref.radius) > rc_tol
+                        or abs(rc.radius_last - ref.radius) > rc_tol
+                    )
+                    if rc_bad:
+                        mismatches.append(
+                            {
+                                "layer": spec.layer_index,
+                                "plot": ref_plot_idx,
+                                "reason": "reference_circle_mismatch",
+                                "expected_n_points": ref.n_points,
+                                "actual_n_points": rc.n_points,
+                                "expected_radius": ref.radius,
+                                "actual_radii": [rc.radius_first, rc.radius_mid, rc.radius_last],
+                                "expected_angular_span": [polar.angular_from, polar.angular_to],
+                                "actual_angular_span": [rc.angular_first, rc.angular_last],
+                            }
+                        )
+                    else:
+                        verified_ref_circles.append(rc)
 
     if failure is not None or composed_rec is None:
         created = next(
@@ -2105,6 +2432,9 @@ def origin_compose_figure(
         width_mm=round(_safe_page_units_to_mm(_safe_float(composed_rec[4]), unit), 3),
         height_mm=round(_safe_page_units_to_mm(_safe_float(composed_rec[5]), unit), 3),
         verified_bindings=verified,
+        layer_scales=verified_scales,
+        reference_circles=verified_ref_circles,
+        warnings=warnings,
     )
 
 
@@ -2121,7 +2451,7 @@ def origin_style_layers(
     check_corner_minor_ticks: bool = False,
     target: str | None = None,
 ) -> StyleLayersResult:
-    """Apply declarative publication-grade styling across layers."""
+    """Apply declarative publication-grade styling across layers (cartesian or polar)."""
     if not layers:
         raise OriginMCPError(
             ErrorCode.INVALID_REQUEST,
@@ -2138,27 +2468,55 @@ def origin_style_layers(
         lines.append("layer.unit = 4;")
         lines.append("layer.fixed = 1;")
 
-        if spec.box_thickness_pt is not None:
+        x_th = spec.x_thickness_pt if spec.x_thickness_pt is not None else spec.box_thickness_pt
+        y_th = spec.y_thickness_pt if spec.y_thickness_pt is not None else spec.box_thickness_pt
+        if x_th is not None:
+            lines.append(f"layer.x.thickness = {x_th:g};")
+        if y_th is not None:
+            lines.append(f"layer.y.thickness = {y_th:g};")
+        if spec.closed_box and not spec.polar and spec.box_thickness_pt is not None:
             th = spec.box_thickness_pt
-            lines.append(f"layer.x.thickness = {th:g}; layer.y.thickness = {th:g};")
-            if spec.closed_box:
-                lines.append(f"layer.x2.thickness = {th:g}; layer.y2.thickness = {th:g};")
+            lines.append(f"layer.x2.thickness = {th:g}; layer.y2.thickness = {th:g};")
 
-        x_mask = tick_mode_to_bitmask(spec.x_major_ticks, spec.x_minor_tick_dir)
-        y_mask = tick_mode_to_bitmask(spec.y_major_ticks, spec.y_minor_tick_dir)
-        lines.append(f"layer.x.ticks = {x_mask}; layer.y.ticks = {y_mask};")
-        if spec.closed_box:
+        if spec.x_major_ticks is not None or spec.x_minor_tick_dir is not None:
+            x_mask = tick_mode_to_bitmask(
+                spec.x_major_ticks or "none",
+                spec.x_minor_tick_dir or "none",
+            )
+            lines.append(f"layer.x.ticks = {x_mask};")
+        if spec.y_major_ticks is not None or spec.y_minor_tick_dir is not None:
+            y_mask = tick_mode_to_bitmask(
+                spec.y_major_ticks or "none",
+                spec.y_minor_tick_dir or "none",
+            )
+            lines.append(f"layer.y.ticks = {y_mask};")
+        if spec.closed_box and not spec.polar:
             # Note: Do NOT set `layer.x2.showLabels = 0` — in Origin 2027 it aliases and hides
             # primary `layer.x.showLabels`! Setting `x2.ticks = 0` / `y2.ticks = 0` cleanly
             # hides top/right ticks and labels while preserving bottom/left tick labels.
             lines.append("layer.x2.ticks = 0; layer.y2.ticks = 0;")
 
-        if spec.tick_length_pt is not None:
-            tl = spec.tick_length_pt
-            lines.append(f"layer.x.tickLength = {tl:g}; layer.y.tickLength = {tl:g};")
-        if spec.minor_tick_length_pt is not None:
-            mtl = spec.minor_tick_length_pt
-            lines.append(f"layer.x.mtickLength = {mtl:g}; layer.y.mtickLength = {mtl:g};")
+        x_tl = spec.x_tick_length_pt if spec.x_tick_length_pt is not None else spec.tick_length_pt
+        y_tl = spec.y_tick_length_pt if spec.y_tick_length_pt is not None else spec.tick_length_pt
+        if x_tl is not None:
+            lines.append(f"layer.x.tickLength = {x_tl:g};")
+        if y_tl is not None:
+            lines.append(f"layer.y.tickLength = {y_tl:g};")
+
+        x_mtl = (
+            spec.x_minor_tick_length_pt
+            if spec.x_minor_tick_length_pt is not None
+            else spec.minor_tick_length_pt
+        )
+        y_mtl = (
+            spec.y_minor_tick_length_pt
+            if spec.y_minor_tick_length_pt is not None
+            else spec.minor_tick_length_pt
+        )
+        if x_mtl is not None:
+            lines.append(f"layer.x.mtickLength = {x_mtl:g};")
+        if y_mtl is not None:
+            lines.append(f"layer.y.mtickLength = {y_mtl:g};")
 
         if spec.x_from is not None:
             lines.append(f"layer.x.from = {spec.x_from:g};")
@@ -2176,41 +2534,45 @@ def origin_style_layers(
             lines.append(f"layer.x.minorTicks = {spec.x_minor_ticks};")
         if spec.y_minor_ticks is not None:
             lines.append(f"layer.y.minorTicks = {spec.y_minor_ticks};")
+        if spec.x_reverse is not None:
+            lines.append(f"layer.x.reverse = {1 if spec.x_reverse else 0};")
 
         if spec.x_show_labels is not None:
             lines.append(f"layer.x.showLabels = {1 if spec.x_show_labels else 0};")
-        else:
+        elif not spec.polar:
             lines.append("layer.x.showLabels = 1;")
         if spec.y_show_labels is not None:
             lines.append(f"layer.y.showLabels = {1 if spec.y_show_labels else 0};")
-        else:
+        elif not spec.polar:
             lines.append("layer.y.showLabels = 1;")
-        if spec.tick_label_pt is not None:
-            pt = spec.tick_label_pt
-            lines.append(f"layer.x.label.pt = {pt:g}; layer.y.label.pt = {pt:g};")
+
+        x_lpt = spec.x_tick_label_pt if spec.x_tick_label_pt is not None else spec.tick_label_pt
+        y_lpt = spec.y_tick_label_pt if spec.y_tick_label_pt is not None else spec.tick_label_pt
+        if x_lpt is not None:
+            lines.append(f"layer.x.label.pt = {x_lpt:g};")
+        if y_lpt is not None:
+            lines.append(f"layer.y.label.pt = {y_lpt:g};")
 
         for curve in spec.curves:
-            lines.append(f"layer.plot = {curve.plot_index};")
-            if curve.color_hex is not None:
-                try:
-                    lt_col = hex_to_labtalk_color(curve.color_hex)
-                except ValueError as exc:
-                    raise OriginMCPError(
-                        ErrorCode.INVALID_REQUEST,
-                        str(exc),
-                        details={"color_hex": curve.color_hex},
-                    ) from exc
-                lines.append(f"set %C -c {lt_col};")
-            if curve.width_pt is not None:
-                try:
-                    lt_w = pt_to_curve_width(curve.width_pt)
-                except ValueError as exc:
-                    raise OriginMCPError(
-                        ErrorCode.INVALID_REQUEST,
-                        str(exc),
-                        details={"width_pt": curve.width_pt},
-                    ) from exc
-                lines.append(f"set %C -w {lt_w};")
+            try:
+                lines.extend(
+                    build_curve_style_lines(
+                        plot_index=curve.plot_index,
+                        color_hex=curve.color_hex,
+                        fill_color_hex=curve.fill_color_hex,
+                        border_color_hex=curve.border_color_hex,
+                        width_pt=curve.width_pt,
+                        line_style=curve.line_style,
+                        bar_gap_pct=curve.bar_gap_pct,
+                        symbol_size_pt=curve.symbol_size_pt,
+                    )
+                )
+            except ValueError as exc:
+                raise OriginMCPError(
+                    ErrorCode.INVALID_REQUEST,
+                    str(exc),
+                    details={"plot_index": curve.plot_index},
+                ) from exc
 
         if spec.remove_default_titles:
             lines.append("if (exist(xb, 16) == 16) { label -r xb; }")

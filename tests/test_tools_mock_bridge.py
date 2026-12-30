@@ -29,6 +29,8 @@ from origin_mcp.tools.models import (
     LayerComposeSpec,
     LayerStyleSpec,
     PlotBindingSpec,
+    PolarAxisSpec,
+    PolarReferenceCircleSpec,
     RowRangeSpec,
     WriteColumnSpec,
 )
@@ -586,16 +588,31 @@ class StrictMockOriginRuntime:
                     layers[curr_layer]["width"] = float(gm.group(3))
                     layers[curr_layer]["height"] = float(gm.group(4))
                 pxy = re.search(
-                    r"plotxy\s+iy:=\[([A-Za-z0-9_]+)\]1!\(([A-Z]+),([A-Z]+)\)\s+plot:=(\d+)",
+                    r"plotxy\s+iy:=\[([A-Za-z0-9_]+)\]1!\(([A-Z]+|\?),([A-Z]+)\)\s+plot:=(\d+)",
                     line,
                 )
                 if pxy:
                     bk, xc, yc = pxy.group(1), pxy.group(2), pxy.group(3)
                     actual_y = self.inject_stale_dataset or f"{bk}_{yc}"
-                    layers[curr_layer]["plots"].append(
-                        (getattr(self, "inject_stale_x", None) or f"{bk}_{xc}", actual_y)
+                    actual_x = (
+                        "" if xc == "?" else (getattr(self, "inject_stale_x", None) or f"{bk}_{xc}")
                     )
+                    layers[curr_layer]["plots"].append((actual_x, actual_y))
                     layers[curr_layer]["plot_types"].append(int(pxy.group(4)))
+                for attr, prop in (
+                    ("x_from", r"layer\.x\.from"),
+                    ("x_to", r"layer\.x\.to"),
+                    ("x_inc", r"layer\.x\.inc"),
+                    ("y_from", r"layer\.y\.from"),
+                    ("y_to", r"layer\.y\.to"),
+                    ("y_inc", r"layer\.y\.inc"),
+                    ("x_reverse", r"layer\.x\.reverse"),
+                ):
+                    sm = re.search(rf"{prop}\s*=\s*([\d.-]+);", line)
+                    if sm:
+                        layers[curr_layer][attr] = (
+                            int(float(sm.group(1))) if attr == "x_reverse" else float(sm.group(1))
+                        )
 
             logs.append(_FS.join([SENTINEL, "CREATED", gname]))
             self.graphs[gname] = {
@@ -628,8 +645,48 @@ class StrictMockOriginRuntime:
                         getattr(self, "inject_plot_type", None) or ldata["plot_types"][pi - 1]
                     )
                     book_ref, y_col = y_ds.rsplit("_", 1)
-                    _, x_col = x_ds.rsplit("_", 1)
                     book_obj = self.workbooks.get(book_ref)
+                    if not x_ds:
+                        if book_obj is not None:
+                            y_idx = ord(y_col.upper()) - ord("A")
+                            ys = book_obj["cols"][y_idx]["values"]
+                            npts = len(ys)
+                            mid = (npts - 1) // 2
+                            logs.append(
+                                _FS.join(
+                                    [
+                                        SENTINEL,
+                                        "BINDY",
+                                        str(li),
+                                        str(pi),
+                                        f'[{book_ref}]Sheet1!{y_col}"Y data"',
+                                        str(npts),
+                                        str(ys[0]),
+                                        str(ys[mid]),
+                                        str(ys[-1]),
+                                        str(native_type),
+                                    ]
+                                )
+                            )
+                        else:
+                            logs.append(
+                                _FS.join(
+                                    [
+                                        SENTINEL,
+                                        "BINDY",
+                                        str(li),
+                                        str(pi),
+                                        y_ds,
+                                        "3",
+                                        "0.0",
+                                        "1.0",
+                                        "2.0",
+                                        str(native_type),
+                                    ]
+                                )
+                            )
+                        continue
+                    _, x_col = x_ds.rsplit("_", 1)
                     if book_obj is not None:
                         x_idx = ord(x_col.upper()) - ord("A")
                         y_idx = ord(y_col.upper()) - ord("A")
@@ -678,6 +735,47 @@ class StrictMockOriginRuntime:
                                 ]
                             )
                         )
+                if f"{SENTINEL}{_FS}REFCIRCLE{_FS}{li}{_FS}" in script:
+                    rc_n = re.search(r"wks\.maxrows\s*=\s*(\d+);", script)
+                    rc_r = re.search(r"col\(2\)\[__ri\]\s*=\s*([\d.-]+);", script)
+                    rc_pi = len(ldata["plots"]) + 1
+                    n_rc = int(rc_n.group(1)) if rc_n else 361
+                    rad = float(rc_r.group(1)) if rc_r else 1.0
+                    logs.append(
+                        _FS.join(
+                            [
+                                SENTINEL,
+                                "REFCIRCLE",
+                                str(li),
+                                str(rc_pi),
+                                str(n_rc),
+                                str(ldata["x_from"]),
+                                str(ldata["x_to"]),
+                                str(rad),
+                                str(rad),
+                                str(rad),
+                                "200",
+                            ]
+                        )
+                    )
+                if f"{SENTINEL}{_FS}SCALE{_FS}{li}{_FS}" in script:
+                    logs.append(
+                        _FS.join(
+                            [
+                                SENTINEL,
+                                "SCALE",
+                                str(li),
+                                str(ldata["x_from"]),
+                                str(ldata["x_to"]),
+                                str(ldata["x_inc"]),
+                                str(ldata["y_from"]),
+                                str(ldata["y_to"]),
+                                str(ldata["y_inc"]),
+                                str(ldata.get("x_reverse", 0)),
+                                "1",
+                            ]
+                        )
+                    )
 
         # 5. Inspect graph
         if f"{SENTINEL}{_FS}PAGE" in script:
@@ -760,7 +858,9 @@ class StrictMockOriginRuntime:
 
             logs.append(_FS.join([SENTINEL, "INSPECT_END"]))
 
-        if f"{SENTINEL}{_FS}PLOT{_FS}" in script and f"{SENTINEL}{_FS}PAGE" not in script:
+        if (
+            f"{SENTINEL}{_FS}PLOT{_FS}" in script or f"{SENTINEL}{_FS}PLOTY{_FS}" in script
+        ) and f"{SENTINEL}{_FS}PAGE" not in script:
             li_match = re.search(r"layer -s (\d+);", script)
             pi_match = re.search(r"range __dp = (\d+);", script)
             assert li_match and pi_match
@@ -768,32 +868,50 @@ class StrictMockOriginRuntime:
             layer = self.graphs[self.active_window]["layers"][li]
             x_ds, y_ds = layer["plots"][pi - 1]
             book_ref, y_col = y_ds.rsplit("_", 1)
-            _, x_col = x_ds.rsplit("_", 1)
             book = self.workbooks[book_ref]
-            xs = book["cols"][ord(x_col) - ord("A")]["values"]
             ys = book["cols"][ord(y_col) - ord("A")]["values"]
-            mid = (len(xs) - 1) // 2
+            mid = (len(ys) - 1) // 2
             typ = layer.get("plot_types", [200] * len(layer["plots"]))[pi - 1]
-            logs.append(
-                _FS.join(
-                    [
-                        SENTINEL,
-                        "PLOT",
-                        str(li),
-                        str(pi),
-                        x_ds,
-                        y_ds,
-                        str(len(xs)),
-                        str(xs[0]),
-                        str(ys[0]),
-                        str(xs[mid]),
-                        str(ys[mid]),
-                        str(xs[-1]),
-                        str(ys[-1]),
-                        str(typ),
-                    ]
+            if f"{SENTINEL}{_FS}PLOTY{_FS}" in script:
+                logs.append(
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "PLOTY",
+                            str(li),
+                            str(pi),
+                            y_ds,
+                            str(len(ys)),
+                            str(ys[0]),
+                            str(ys[mid]),
+                            str(ys[-1]),
+                            str(typ),
+                        ]
+                    )
                 )
-            )
+            else:
+                _, x_col = x_ds.rsplit("_", 1)
+                xs = book["cols"][ord(x_col) - ord("A")]["values"]
+                logs.append(
+                    _FS.join(
+                        [
+                            SENTINEL,
+                            "PLOT",
+                            str(li),
+                            str(pi),
+                            x_ds,
+                            y_ds,
+                            str(len(xs)),
+                            str(xs[0]),
+                            str(ys[0]),
+                            str(xs[mid]),
+                            str(ys[mid]),
+                            str(xs[-1]),
+                            str(ys[-1]),
+                            str(typ),
+                        ]
+                    )
+                )
 
         # 6. Style layers completion sentinel
         if f"{SENTINEL}{_FS}STYLED" in script:
@@ -1640,12 +1758,19 @@ def test_native_plot_kind_and_same_y_different_x(
     ]
     mcp = create_server(client=client)
     for suffix in ("", ".otp", ".OTPU"):
-        for template, native in (("ScAtTeR", 201), ("BAR", 215)):
+        for template, native in (
+            ("ScAtTeR", 201),
+            ("BAR", 215),
+            ("BOX", 206),
+            ("HIST", 219),
+            ("PolarThetaRBar", 230),
+        ):
             resp = _call_mcp_tool(
                 mcp, "origin_compose_figure", {"layers": layers, "template": template + suffix}
             )
+            assert resp["ok"], resp
             assert resp["data"]["verified_bindings"][0]["native_plot_type"] == native
-        for template in ("box", "hist", "polar_bar", "polarthetarbar"):
+        for template in ("violin", "pie", "polar", "polar_bar", "heatmap", "gl3d"):
             n = len(runtime.executed_scripts)
             resp = _call_mcp_tool(
                 mcp, "origin_compose_figure", {"layers": layers, "template": template + suffix}
@@ -1847,3 +1972,446 @@ def test_origin_edit_worksheet_bulk_write_and_sheet_validation(
             book_name="Book24",
             write_columns=[WriteColumnSpec(column="A", values=[1.0])],
         )
+
+
+def test_structured_histogram_box_bar_column_and_univariate_guards(
+    mock_bridge_env: Any,
+) -> None:
+    """Verify bar/column styling switches, histogram/box indexed readback, and univariate guards."""
+    from pydantic import ValidationError
+
+    client, runtime, *_ = mock_bridge_env
+    assert len(TOOL_NAMES) == 12
+
+    # 1. Horizontal bar (215) and column (203) with verified -pfb / -pbc / -vg / -w switches.
+    bar_res = impl.origin_compose_figure(
+        client,
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=15,
+                top_mm=10,
+                width_mm=60,
+                height_mm=40,
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name="FeDOS1",
+                        x_col="A",
+                        y_col="B",
+                        plot_kind="bar",
+                        fill_color_hex="#4C8EDA",
+                        border_color_hex="#1F3A5F",
+                        width_pt=1.0,
+                        bar_gap_pct=25.0,
+                        expected_x_first=-5.0,
+                        expected_y_mid=3.2,
+                    )
+                ],
+            )
+        ],
+    )
+    bar_script = runtime.executed_scripts[-1]
+    assert "win -t p bar;" in bar_script
+    assert "plotxy iy:=[FeDOS1]1!(A,B) plot:=215" in bar_script
+    assert "set %C -pfb color(76,142,218);" in bar_script
+    assert "set %C -pbc color(31,58,95);" in bar_script
+    assert "set %C -vg 25;" in bar_script
+    assert "set %C -w 500;" in bar_script
+    assert bar_res.verified_bindings[0].native_plot_type == 215
+    assert bar_res.verified_bindings[0].requested_plot_kind == "bar"
+
+    col_res = impl.origin_compose_figure(
+        client,
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=15,
+                top_mm=10,
+                width_mm=60,
+                height_mm=40,
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name="FeDOS1",
+                        x_col="A",
+                        y_col="C",
+                        plot_kind="column",
+                    )
+                ],
+            )
+        ],
+    )
+    assert col_res.verified_bindings[0].native_plot_type == 203
+    impl.origin_style_layers(
+        client,
+        graph_name=col_res.short_name,
+        layers=[
+            LayerStyleSpec(
+                layer_index=1,
+                curves=[
+                    CurveStyleSpec(
+                        plot_index=1,
+                        fill_color_hex="#E06C75",
+                        border_color_hex="#282C34",
+                        bar_gap_pct=15.0,
+                    )
+                ],
+            )
+        ],
+    )
+    style_script = runtime.executed_scripts[-1]
+    assert "set %C -pfb color(224,108,117);" in style_script
+    assert "set %C -pbc color(40,44,52);" in style_script
+    assert "set %C -vg 15;" in style_script
+
+    # 2. Univariate histogram (219) and box (206) compose + inspect.
+    for kind, expected_id in (("histogram", 219), ("box", 206)):
+        uni_res = impl.origin_compose_figure(
+            client,
+            layers=[
+                LayerComposeSpec(
+                    layer_index=1,
+                    left_mm=15,
+                    top_mm=10,
+                    width_mm=60,
+                    height_mm=40,
+                    plots=[
+                        PlotBindingSpec(
+                            book_short_name="FeDOS1",
+                            y_col="B",
+                            plot_kind=kind,  # type: ignore[arg-type]
+                            expected_y_mid=3.2,
+                        )
+                    ],
+                )
+            ],
+        )
+        uni_script = runtime.executed_scripts[-1]
+        assert f"plotxy iy:=[FeDOS1]1!(?,B) plot:={expected_id}" in uni_script
+        assert "BINDY" in uni_script
+        assert uni_res.verified_bindings[0].native_plot_type == expected_id
+        assert uni_res.verified_bindings[0].data_kind == "y"
+        assert uni_res.verified_bindings[0].requested_plot_kind == kind
+        inspected = impl.origin_inspect_graph(client, graph_name=uni_res.short_name)
+        assert inspected.complete
+        assert inspected.datasets[0].native_plot_type == expected_id
+        assert inspected.datasets[0].data_kind == "y"
+        assert inspected.datasets[0].y_col == "B"
+
+    # 3. Univariate expected_x_* rejection (both explicit plot_kind and template-inferred).
+    with pytest.raises(ValidationError, match="expected_x"):
+        PlotBindingSpec(
+            book_short_name="FeDOS1",
+            y_col="B",
+            plot_kind="histogram",
+            expected_x_first=0.0,
+        )
+    with pytest.raises(OriginMCPError) as exc:
+        impl.origin_compose_figure(
+            client,
+            template="box",
+            layers=[
+                LayerComposeSpec(
+                    layer_index=1,
+                    left_mm=10,
+                    top_mm=10,
+                    width_mm=40,
+                    height_mm=40,
+                    plots=[
+                        PlotBindingSpec(
+                            book_short_name="FeDOS1",
+                            y_col="B",
+                            expected_x_last=5.0,
+                        )
+                    ],
+                )
+            ],
+        )
+    assert exc.value.code == ErrorCode.INVALID_REQUEST
+
+
+def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
+    mock_bridge_env: Any,
+) -> None:
+    """Verify 24-sector pre-binned polar_bar, explicit zero/direction, ref circle, & polar ticks."""
+    client, runtime, *_ = mock_bridge_env
+    angles = [7.5 + 15.0 * i for i in range(24)]
+    radii = [0.5 + 0.1 * (i % 8) for i in range(24)]
+    runtime.workbooks["Rose24"] = {
+        "long_name": "24-Sector Rose",
+        "folder": "/",
+        "rows": 24,
+        "cols": [
+            {"long_name": "Angle", "units": "deg", "comments": "", "type": 4, "values": angles},
+            {"long_name": "Value", "units": "a.u.", "comments": "", "type": 1, "values": radii},
+        ],
+    }
+
+    res = impl.origin_compose_figure(
+        client,
+        layers=[
+            LayerComposeSpec(
+                layer_index=1,
+                left_mm=20,
+                top_mm=15,
+                width_mm=70,
+                height_mm=70,
+                plots=[
+                    PlotBindingSpec(
+                        book_short_name="Rose24",
+                        x_col="A",
+                        y_col="B",
+                        plot_kind="polar_bar",
+                        fill_color_hex="#4C8EDA",
+                        border_color_hex="#1F3A5F",
+                        bar_gap_pct=0.0,
+                        expected_x_first=7.5,
+                        expected_x_last=352.5,
+                    )
+                ],
+                polar=PolarAxisSpec(
+                    angular_from=0.0,
+                    angular_to=360.0,
+                    angular_inc=30.0,
+                    angular_zero_deg=0,
+                    angular_direction="counterclockwise",  # type: ignore[arg-type]
+                    radial_from=0.0,
+                    radial_to=2.0,
+                    radial_inc=0.5,
+                    reference_circle=PolarReferenceCircleSpec(
+                        radius=1.0,
+                        color_hex="#333333",
+                        width_pt=0.8,
+                        line_style="dash",
+                        n_points=361,
+                    ),
+                ),
+            )
+        ],
+    )
+    script = runtime.executed_scripts[-1]
+    assert "win -t p PolarThetaRBar;" in script
+    assert "plotxy iy:=[Rose24]1!(A,B) plot:=230" in script
+    assert "layer -b pr 0;" in script
+    assert "layer.x.reverse = 0;" in script
+    assert "newbook hidden:=1;" in script
+    assert "wks.maxrows = 361;" in script
+    # Radial limits must be applied AFTER the reference circle plotxy.
+    ref_plot_pos = script.index("plotxy iy:=[%(__refbk$)]1!(A,B) plot:=200")
+    radial_to_pos = script.index("layer.y.to = 2;")
+    assert radial_to_pos > ref_plot_pos
+
+    assert res.verified_bindings[0].native_plot_type == 230
+    assert res.verified_bindings[0].n_points == 24
+    assert len(res.layer_scales) == 1
+    assert res.layer_scales[0].is_polar is True
+    assert res.layer_scales[0].x_reverse == 0
+    assert res.layer_scales[0].y_to == pytest.approx(2.0)
+    assert len(res.reference_circles) == 1
+    rc = res.reference_circles[0]
+    assert rc.n_points == 361
+    assert rc.angular_first == pytest.approx(0.0)
+    assert rc.angular_last == pytest.approx(360.0)
+    assert rc.radius_mid == pytest.approx(1.0)
+    assert res.warnings == []
+
+    # Independent radial vs angular tick styling in origin_style_layers(polar=True).
+    impl.origin_style_layers(
+        client,
+        graph_name=res.short_name,
+        layers=[
+            LayerStyleSpec(
+                layer_index=1,
+                polar=True,
+                box_thickness_pt=None,
+                y_thickness_pt=0.8,
+                x_major_ticks=None,
+                x_minor_tick_dir=None,
+                y_major_ticks="in",
+                y_minor_tick_dir="none",
+                tick_length_pt=None,
+                minor_tick_length_pt=None,
+                y_tick_length_pt=2.5,
+                x_minor_ticks=None,
+                y_minor_ticks=0,
+                tick_label_pt=None,
+                y_tick_label_pt=8.0,
+                y_show_labels=True,
+            )
+        ],
+    )
+    radial_only = runtime.executed_scripts[-1]
+    assert "layer.y.thickness = 0.8;" in radial_only
+    assert "layer.y.ticks = 1;" in radial_only
+    assert "layer.y.tickLength = 2.5;" in radial_only
+    assert "layer.y.label.pt = 8;" in radial_only
+    assert "layer.y.showLabels = 1;" in radial_only
+    # Angular axis and cartesian x2/y2 spines must NOT be touched!
+    assert "layer.x.thickness" not in radial_only
+    assert "layer.x.ticks" not in radial_only
+    assert "layer.x.tickLength" not in radial_only
+    assert "layer.x.showLabels" not in radial_only
+    assert "layer.x.label.pt" not in radial_only
+    assert "layer.x2." not in radial_only
+    assert "layer.y2." not in radial_only
+
+    # Separate non-equal angular vs radial styling in one call.
+    impl.origin_style_layers(
+        client,
+        graph_name=res.short_name,
+        layers=[
+            LayerStyleSpec(
+                layer_index=1,
+                polar=True,
+                x_tick_length_pt=4.0,
+                y_tick_length_pt=2.0,
+                x_tick_label_pt=9.0,
+                y_tick_label_pt=7.0,
+                x_reverse=True,
+            )
+        ],
+    )
+    both_axes = runtime.executed_scripts[-1]
+    assert "layer.x.tickLength = 4;" in both_axes
+    assert "layer.y.tickLength = 2;" in both_axes
+    assert "layer.x.label.pt = 9;" in both_axes
+    assert "layer.y.label.pt = 7;" in both_axes
+    assert "layer.x.reverse = 1;" in both_axes
+
+
+def test_polar_bar_incomplete_readback_and_layout_guards(
+    mock_bridge_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Incomplete sector/scale/ref-circle readback and multi-layer/mixed polar must fail loudly."""
+    client, runtime, *_ = mock_bridge_env
+    polar_layer = LayerComposeSpec(
+        layer_index=1,
+        left_mm=15,
+        top_mm=15,
+        width_mm=60,
+        height_mm=60,
+        plots=[
+            PlotBindingSpec(book_short_name="FeDOS1", x_col="A", y_col="B", plot_kind="polar_bar")
+        ],
+        polar=PolarAxisSpec(
+            radial_from=0.0,
+            radial_to=4.0,
+            reference_circle=PolarReferenceCircleSpec(radius=1.5, n_points=181),
+        ),
+    )
+
+    # 1. Multi-layer polar and mixed polar+cartesian rejected with origin_merge_graphs hint.
+    with pytest.raises(OriginMCPError) as exc_mix:
+        impl.origin_compose_figure(
+            client,
+            layers=[
+                LayerComposeSpec(
+                    layer_index=1,
+                    left_mm=10,
+                    top_mm=10,
+                    width_mm=50,
+                    height_mm=50,
+                    plots=[
+                        PlotBindingSpec(book_short_name="FeDOS1", y_col="B", plot_kind="polar_bar"),
+                        PlotBindingSpec(book_short_name="FeDOS1", y_col="C", plot_kind="line"),
+                    ],
+                )
+            ],
+        )
+    assert exc_mix.value.code == ErrorCode.INVALID_REQUEST
+    assert exc_mix.value.hint and "origin_merge_graphs" in exc_mix.value.hint
+
+    with pytest.raises(OriginMCPError) as exc_multi:
+        impl.origin_compose_figure(
+            client,
+            layers=[
+                polar_layer,
+                LayerComposeSpec(
+                    layer_index=2,
+                    left_mm=90,
+                    top_mm=15,
+                    width_mm=60,
+                    height_mm=60,
+                    plots=[
+                        PlotBindingSpec(
+                            book_short_name="FeDOS1", x_col="A", y_col="C", plot_kind="polar_bar"
+                        )
+                    ],
+                ),
+            ],
+        )
+    assert exc_multi.value.code == ErrorCode.INVALID_REQUEST
+    assert exc_multi.value.hint and "origin_merge_graphs" in exc_multi.value.hint
+
+    original_run = runtime.run_labtalk
+
+    # 2. Truncated/missing SCALE readback -> DATA_BINDING_MISMATCH.
+    def drop_scale(script: str, **kwargs: Any) -> dict[str, Any]:
+        out = dict(original_run(script, **kwargs))
+        out["log"] = "\n".join(ln for ln in out["log"].splitlines() if f"{_FS}SCALE{_FS}" not in ln)
+        return out
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(runtime, "run_labtalk", drop_scale)
+        with pytest.raises(OriginMCPError) as exc_sc:
+            impl.origin_compose_figure(client, layers=[polar_layer])
+        assert exc_sc.value.code == ErrorCode.DATA_BINDING_MISMATCH
+        assert any(
+            m["reason"] == "incomplete_scale_readback" for m in exc_sc.value.details["mismatches"]
+        )
+
+    # 3. Missing REFCIRCLE readback -> DATA_BINDING_MISMATCH.
+    def drop_ref(script: str, **kwargs: Any) -> dict[str, Any]:
+        out = dict(original_run(script, **kwargs))
+        out["log"] = "\n".join(
+            ln for ln in out["log"].splitlines() if f"{_FS}REFCIRCLE{_FS}" not in ln
+        )
+        return out
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(runtime, "run_labtalk", drop_ref)
+        with pytest.raises(OriginMCPError) as exc_rc:
+            impl.origin_compose_figure(client, layers=[polar_layer])
+        assert exc_rc.value.code == ErrorCode.DATA_BINDING_MISMATCH
+        assert any(
+            m["reason"] == "incomplete_reference_circle_readback"
+            for m in exc_rc.value.details["mismatches"]
+        )
+
+    # 4. Truncated sector BIND record -> DATA_BINDING_MISMATCH.
+    def truncate_bind(script: str, **kwargs: Any) -> dict[str, Any]:
+        out = dict(original_run(script, **kwargs))
+        fixed_lines = []
+        for ln in out["log"].splitlines():
+            if f"{_FS}BIND{_FS}" in ln:
+                fixed_lines.append(_FS.join(ln.split(_FS)[:6]))
+            else:
+                fixed_lines.append(ln)
+        out["log"] = "\n".join(fixed_lines)
+        return out
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(runtime, "run_labtalk", truncate_bind)
+        with pytest.raises(OriginMCPError) as exc_b:
+            impl.origin_compose_figure(client, layers=[polar_layer])
+        assert exc_b.value.code == ErrorCode.DATA_BINDING_MISMATCH
+        assert any(m["reason"] == "incomplete_readback" for m in exc_b.value.details["mismatches"])
+
+    # 5. Clamped radial_to from Origin surfaces a clear warning rather than silent drop.
+    def clamp_radial(script: str, **kwargs: Any) -> dict[str, Any]:
+        out = dict(original_run(script, **kwargs))
+        fixed_lines = []
+        for ln in out["log"].splitlines():
+            if f"{_FS}SCALE{_FS}" in ln:
+                parts = ln.split(_FS)
+                parts[7] = "5.0"  # y_to clamped from 4.0 to 5.0
+                fixed_lines.append(_FS.join(parts))
+            else:
+                fixed_lines.append(ln)
+        out["log"] = "\n".join(fixed_lines)
+        return out
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(runtime, "run_labtalk", clamp_radial)
+        warned = impl.origin_compose_figure(client, layers=[polar_layer])
+        assert any("radial_to" in w for w in warned.warnings)
