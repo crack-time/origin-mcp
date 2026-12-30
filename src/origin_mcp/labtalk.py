@@ -222,13 +222,14 @@ def build_plot_command(
 ) -> str:
     """Build deterministic ``plotxy`` LabTalk command with explicit X/Y binding.
 
-    Univariate kinds (``histogram``, ``box``) bind ``(?, y_col)``; all XY and polar
+    Univariate kinds (``histogram``, ``box``) bind a single column ``iy:=[Book]1!y_col``
+    (compatible with both X- and Y-designated columns in live Origin); all XY and polar
     kinds bind ``(x_col, y_col)`` explicitly so Origin never guesses the X column.
     """
     plot_id = plot_kind_to_id(plot_kind)
     if plot_kind in UNIVARIATE_PLOT_KINDS:
         return (
-            f"plotxy iy:=[{book_short_name}]1!(?,{y_col}) "
+            f"plotxy iy:=[{book_short_name}]1!{y_col} "
             f"plot:={plot_id} ogl:=[%({graph_var}$)]{layer_index}! legend:=0;"
         )
     return (

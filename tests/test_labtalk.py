@@ -278,7 +278,7 @@ def test_structured_plot_kind_commands_and_bar_column_switches() -> None:
     assert line_style_to_code("dash_dot_dot") == 4
     assert line_style_to_code("short_dash") == 5
 
-    # Explicit X/Y binding for XY and polar_bar; (?, y) for univariate histogram/box.
+    # Explicit X/Y binding for XY and polar_bar; single-column iy for univariate histogram/box.
     assert (
         build_plot_command(book_short_name="Data1", x_col="A", y_col="B", plot_kind="bar")
         == "plotxy iy:=[Data1]1!(A,B) plot:=215 ogl:=[%(__gn$)]1! legend:=0;"
@@ -289,11 +289,11 @@ def test_structured_plot_kind_commands_and_bar_column_switches() -> None:
     )
     assert (
         build_plot_command(book_short_name="Stats1", x_col="A", y_col="B", plot_kind="histogram")
-        == "plotxy iy:=[Stats1]1!(?,B) plot:=219 ogl:=[%(__gn$)]1! legend:=0;"
+        == "plotxy iy:=[Stats1]1!B plot:=219 ogl:=[%(__gn$)]1! legend:=0;"
     )
     assert (
         build_plot_command(book_short_name="Stats1", x_col="A", y_col="C", plot_kind="box")
-        == "plotxy iy:=[Stats1]1!(?,C) plot:=206 ogl:=[%(__gn$)]1! legend:=0;"
+        == "plotxy iy:=[Stats1]1!C plot:=206 ogl:=[%(__gn$)]1! legend:=0;"
     )
 
     # Verify Origin's documented bar/column styling switches (-c, -pfb, -pbc, -w, -d, -vg, -z).

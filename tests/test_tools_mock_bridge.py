@@ -588,17 +588,19 @@ class StrictMockOriginRuntime:
                     layers[curr_layer]["width"] = float(gm.group(3))
                     layers[curr_layer]["height"] = float(gm.group(4))
                 pxy = re.search(
-                    r"plotxy\s+iy:=\[([A-Za-z0-9_]+)\]1!\(([A-Z]+|\?),([A-Z]+)\)\s+plot:=(\d+)",
+                    r"plotxy\s+iy:=\[([A-Za-z0-9_]+)\]1!(?:\(([A-Z]+|\?),([A-Z]+)\)|([A-Z]+))\s+plot:=(\d+)",
                     line,
                 )
                 if pxy:
-                    bk, xc, yc = pxy.group(1), pxy.group(2), pxy.group(3)
+                    bk = pxy.group(1)
+                    xc = pxy.group(2) if pxy.group(2) is not None else "?"
+                    yc = pxy.group(3) if pxy.group(3) is not None else pxy.group(4)
                     actual_y = self.inject_stale_dataset or f"{bk}_{yc}"
                     actual_x = (
                         "" if xc == "?" else (getattr(self, "inject_stale_x", None) or f"{bk}_{xc}")
                     )
                     layers[curr_layer]["plots"].append((actual_x, actual_y))
-                    layers[curr_layer]["plot_types"].append(int(pxy.group(4)))
+                    layers[curr_layer]["plot_types"].append(int(pxy.group(5)))
                 for attr, prop in (
                     ("x_from", r"layer\.x\.from"),
                     ("x_to", r"layer\.x\.to"),
@@ -2086,7 +2088,7 @@ def test_structured_histogram_box_bar_column_and_univariate_guards(
             ],
         )
         uni_script = runtime.executed_scripts[-1]
-        assert f"plotxy iy:=[FeDOS1]1!(?,B) plot:={expected_id}" in uni_script
+        assert f"plotxy iy:=[FeDOS1]1!B plot:={expected_id}" in uni_script
         assert "BINDY" in uni_script
         assert uni_res.verified_bindings[0].native_plot_type == expected_id
         assert uni_res.verified_bindings[0].data_kind == "y"
@@ -2193,7 +2195,8 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
     assert "plotxy iy:=[Rose24]1!(A,B) plot:=230" in script
     assert "layer -z 0, 0;" in script
     assert "layer -b pr" not in script
-    assert "newbook hidden:=1;" in script
+    assert "newbook;" in script
+    assert "win -ch 1;" in script
     assert "wks.maxrows = 361;" in script
     # Radial limits must be applied AFTER the reference circle plotxy.
     ref_plot_pos = script.index("plotxy iy:=[%(__refbk$)]1!(A,B) plot:=200")

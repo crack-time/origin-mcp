@@ -2104,7 +2104,7 @@ def origin_compose_figure(
                 ref_plot_idx = len(spec.plots) + 1
                 span = polar.angular_to - polar.angular_from
                 denom = ref.n_points - 1
-                lines.append("newbook hidden:=1;")
+                lines.append("newbook;")
                 lines.append("string __refbk$ = page.name$;")
                 lines.append("wks.ncols = 2;")
                 lines.append(f"wks.maxrows = {ref.n_points};")
@@ -2115,6 +2115,7 @@ def origin_compose_figure(
                 )
                 lines.append(f"    col(2)[__ri] = {ref.radius:g};")
                 lines.append("}")
+                lines.append("win -ch 1;")
                 lines.append("win -a %(__gn$);")
                 lines.append(f"layer -s {spec.layer_index};")
                 lines.append(
