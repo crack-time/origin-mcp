@@ -624,6 +624,8 @@ def test_target_matching_precedence_and_duplicate_filename_disambiguation(
         # Disambiguate by full Windows path, WSL path, unique suffix, PID, bare int, and port!
         assert impl.origin_status(client, target=r"D:\exp1\test.opju").pid == 8101
         assert impl.origin_status(client, target="/mnt/d/exp2/test.opju").pid == 8102
+        assert impl.origin_status(client, target="/mnt/d/Exp2/Test.opju").pid == 8102
+        assert impl.origin_status(client, target="/mnt/D/EXP2/TEST.OPJU").pid == 8102
         assert impl.origin_status(client, target="exp1/test.opju").pid == 8101
         assert impl.origin_status(client, target="exp2/test").pid == 8102
         assert impl.origin_status(client, target="pid:8101").pid == 8101
@@ -633,10 +635,11 @@ def test_target_matching_precedence_and_duplicate_filename_disambiguation(
         assert impl.origin_status(client, target="电输运").pid == 8103
 
         # Non-existent target raises ORIGIN_TARGET_NOT_FOUND with available_instances
-        with pytest.raises(OriginMCPError) as nf_exc:
-            impl.origin_list_project(client, target="nonexistent.opju")
-        assert nf_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
-        assert len(nf_exc.value.details["available_instances"]) == 5
+        for missing in ("nonexistent.opju", "/mnt/d/Other/Test.opju"):
+            with pytest.raises(OriginMCPError) as nf_exc:
+                impl.origin_list_project(client, target=missing)
+            assert nf_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
+            assert len(nf_exc.value.details["available_instances"]) == 5
     finally:
         srv1.stop()
         srv2.stop()

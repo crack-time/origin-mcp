@@ -95,7 +95,7 @@ def _normalize_match_path(raw: str) -> str:
     wsl_match = _WSL_DRIVE_PREFIX_RE.match(text)
     if wsl_match is not None:
         drive = wsl_match.group("drive").lower()
-        rest = (wsl_match.group("rest") or "").replace("\\", "/").lstrip("/")
+        rest = (wsl_match.group("rest") or "").replace("\\", "/").lstrip("/").lower()
         return f"{drive}:/{rest}".rstrip("/") if rest else f"{drive}:"
     return text.replace("\\", "/").rstrip("/").lower()
 
