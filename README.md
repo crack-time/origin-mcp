@@ -31,6 +31,8 @@ origin-mcp --version
 
 Identify the intended Windows Origin User Files Folder (%Y) and Apps directory (%@A).
 Ask if the profile is ambiguous; do not guess another user's directory.
+One Windows user can bind one User Files Folder. If already bound to another,
+complete the original uninstall before switching.
 Inspect the origin-mcp entry in my actual MCP client configuration. Remove any
 legacy --handshake <path> or --handshake=<path> argument and
 ORIGIN_MCP_BRIDGE_HANDSHAKE environment variable (including inherited Windows/WSL
@@ -60,7 +62,9 @@ Existing Origin.ini settings and other startup handlers are preserved.
 The installer checks the actual per-Windows-user LocalApplicationData/OriginLab/Apps
 directory and rejects inconsistent `--apps-dir` or `ORIGIN_MCP_APPS_DIR` overrides
 before registration. Closing one window clears only its own handshake; the
-automatic floating pill is informational.
+automatic floating pill is informational. The recorded installation binding
+allows repeated installation for the same directory only. Status is read-only;
+there is no public Bridge pause command.
 
 ## Upgrade from an older installation
 
@@ -113,7 +117,8 @@ retrying. Uninstallation does not remove Origin or its projects. If an open
 Gallery still caches its entry, verify it on the next normal launch, without
 forcing Origin to close. A locked INI or Gallery registry fails without
 replaying stale content. A retained handler or unknown App file is reported
-as incomplete, not silently deleted.
+as incomplete, not silently deleted. If a stopped Bridge handshake remains locked,
+unlock it and retry; only the recorded, unchanged handshake can be removed.
 
 See the [v0.4.0 release notes (draft)](docs/release-notes-v0.4.0.md) for compatibility,
 migration and the remaining release verification gate. The event mechanism is

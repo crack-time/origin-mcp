@@ -154,7 +154,6 @@ def _cmd_status(args: argparse.Namespace) -> int:
         st = origin_status(
             client,
             target=args.target,
-            stop_bridge=bool(args.stop),
             timeout_s=float(args.timeout),
         )
     except OriginMCPError as exc:
@@ -361,17 +360,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_uninstall.set_defaults(func=_cmd_uninstall_bridge)
 
-    p_status = sub.add_parser("status", help="Inspect live Origin bridge status or stop it.")
+    p_status = sub.add_parser("status", help="Inspect live Origin bridge status.")
     p_status.add_argument("--handshake", default=argparse.SUPPRESS)
     p_status.add_argument(
         "--target",
         default=None,
-        help=(
-            "Target Origin instance selector (project name, full path, 'pid:<N>', 'port:<N>', "
-            "or 'all' when combined with --stop)."
-        ),
+        help=("Target Origin instance selector (project name, full path, 'pid:<N>', 'port:<N>')."),
     )
-    p_status.add_argument("--stop", action="store_true", help="Stop the running Origin bridge.")
     p_status.add_argument("--timeout", type=float, default=5.0)
     p_status.set_defaults(func=_cmd_status)
 

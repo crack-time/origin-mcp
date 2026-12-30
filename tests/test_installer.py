@@ -21,6 +21,7 @@ import pytest
 from origin_mcp import __version__
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
+from origin_mcp.bridge.installation import BINDING_FILE
 from origin_mcp.bridge.installer import (
     APP_NAME,
     START_APP_NAME,
@@ -721,3 +722,44 @@ def test_uninstall_preserves_unrecognized_app_content(
     assert user_file.read_bytes() == b"user content"
     assert (installed.app_dir / "package.ini").exists()
     assert ini.read_bytes() == original
+
+
+def test_install_binds_one_profile_until_full_uninstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    apps = tmp_path / "Apps"
+    a, b = tmp_path / "Profile A", tmp_path / "Profile B"
+    original = b"[Config]\nOgs1=UserEvent\n"
+    for profile in (a, b):
+        profile.mkdir()
+        (profile / "Origin.ini").write_bytes(original)
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    base = ["install-bridge", "--replace", "--auto-start", "--apps-dir", str(apps)]
+    assert cli_main([*base, "--origin-user-files", str(a)]) == 0
+    capsys.readouterr()
+    # Equivalent spelling must satisfy filesystem identity, not string equality.
+    assert cli_main([*base, "--origin-user-files", str(a / ".." / a.name)]) == 0
+    capsys.readouterr()
+    before_ini = (a / "Origin.ini").read_bytes()
+    before_app = {p.relative_to(apps): p.read_bytes() for p in apps.rglob("*") if p.is_file()}
+    assert cli_main([*base, "--origin-user-files", str(b)]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "fully uninstall" in error["message"]
+    assert (a / "Origin.ini").read_bytes() == before_ini
+    assert (a / EVENT_FILE).exists()
+    assert (b / "Origin.ini").read_bytes() == original
+    assert not (b / EVENT_FILE).exists()
+    assert {
+        p.relative_to(apps): p.read_bytes() for p in apps.rglob("*") if p.is_file()
+    } == before_app
+    uninstall = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files"]
+    assert cli_main([*uninstall, str(b)]) == 1
+    assert json.loads(capsys.readouterr().err)["failed_step"] == "scope"
+    assert cli_main([*uninstall, str(a)]) == 0
+    capsys.readouterr()
+    assert not (apps / BINDING_FILE).exists()
+    assert cli_main([*base, "--origin-user-files", str(b)]) == 0
+    assert (b / EVENT_FILE).exists() and not (a / EVENT_FILE).exists()

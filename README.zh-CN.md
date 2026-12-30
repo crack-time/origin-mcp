@@ -29,6 +29,7 @@ origin-mcp --version
 
 核实目标 Windows Origin 的 User Files Folder（%Y）和实际 Apps 目录（%@A）。
 若配置文件不明确，询问我，不要猜测其他用户的目录。
+同一个 Windows 用户只绑定一个 User Files Folder；若已绑定其他目录，先完整卸载原安装。
 检查实际 MCP 客户端中 origin-mcp 的配置，仅去掉旧 --handshake <path> 或
 --handshake=<path> 参数及 ORIGIN_MCP_BRIDGE_HANDSHAKE 环境变量（含 Windows/WSL
 继承值），保留其他参数、环境和无关配置。
@@ -55,6 +56,7 @@ Bridge，保留 Origin.ini 和其他启动事件。安装器核对当前 Windows
 LocalApplicationData/OriginLab/Apps 目录，不一致的 `--apps-dir` 或
 `ORIGIN_MCP_APPS_DIR` 在注册前报错。各窗口使用按 PID 隔离的认证握手；
 关闭一个窗口只清理该窗口的握手。自动模式下浮标仅显示状态。
+安装记录只允许同一实际目录重复安装；status 仅用于查询，不提供公开暂停功能。
 
 ## 从旧版替换升级
 
@@ -94,7 +96,8 @@ uv tool uninstall origin-mcp
 同一目录，或存在无法核实作用域的握手记录，卸载会报错，处理后再重试。不会卸载 Origin
 或修改项目。若当前窗口仍缓存 Gallery 图标，下次正常打开时核对，不强制关闭 Origin。
 INI 或 Gallery 注册文件被锁时不会重放旧快照；启动脚本或无法确认归属的 App 文件
-若被保留，则报告卸载未完成，不会静默删除。
+若被保留，则报告卸载未完成，不会静默删除。已确认停止的 Bridge 若握手文件被锁，
+解除锁定后重试；只清理记录中未被替换的握手文件。
 
 兼容性、升级步骤与待完成的发布验收参见 [v0.4.0 Release 说明草稿](docs/release-notes-v0.4.0.md)。
 Origin 官方事件机制：[On Starting or Exiting Origin](https://docs.originlab.com/labtalk/guide/on-starting-origin/)。

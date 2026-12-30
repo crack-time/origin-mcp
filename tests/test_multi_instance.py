@@ -863,53 +863,14 @@ def test_accidental_mutation_guard_sticky_selection_and_zero_silent_fallback(
         assert len(rt_b.executed_scripts) == 1
         assert client.selected_target == "pid:9101"
 
-        # 4. Owner Decision #3: stop_bridge=True STILL requires explicit target even with sticky!
-        with pytest.raises(OriginMCPError) as stop_ambig:
-            impl.origin_status(client, stop_bridge=True)
-        assert stop_ambig.value.code == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
-        assert srv_a.is_running and srv_b.is_running
-
-        # 5. H2 regression: closing Origin A clears selection and BOTH run_labtalk AND
-        # origin_status(stop_bridge=True) REFUSE silent fallback to Origin B!
+        # Closing the sticky target must never silently route a write elsewhere.
         srv_a.stop()
-        with pytest.raises(OriginMCPError) as stop_stale:
-            impl.origin_status(client, stop_bridge=True)
-        assert stop_stale.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
-        assert stop_stale.value.details["cleared_target"] == "pid:9101"
+        with pytest.raises(OriginMCPError) as stale_exc:
+            impl.origin_run_labtalk(client, script='type "must_not_hit_b";')
+        assert stale_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
         assert client.selected_target is None
-        assert srv_b.is_running is True
-
-        # Re-select Origin C, stop A/C path check via explicit target & target='all'
-        s_c, _, _ = _start_mock_instance(inst_dir, pid=9103, project_path=r"D:\p\three.opju")
-        try:
-            st_one = impl.origin_status(client, target="three.opju", stop_bridge=True)
-            assert st_one.stopped is True
-            assert st_one.connected is True
-            assert [x.pid for x in st_one.stopped_instances] == [9103]
-            deadline = time.monotonic() + 2.0
-            while s_c.is_running and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert not s_c.is_running
-            assert srv_b.is_running
-
-            # Sticky refusal on run_labtalk when sticky target exits
-            impl.origin_status(client, target="test.opju", select=True)
-            s_d, _, _ = _start_mock_instance(inst_dir, pid=9104, project_path=r"D:\p\four.opju")
-            try:
-                srv_b.stop()
-                with pytest.raises(OriginMCPError) as stale_exc:
-                    impl.origin_run_labtalk(client, script='type "must_not_hit_d";')
-                assert stale_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
-                assert client.selected_target is None
-
-                st_all = impl.origin_status(client, target="all", stop_bridge=True)
-                assert st_all.stopped is True
-                assert st_all.connected is False
-                assert [x.pid for x in st_all.stopped_instances] == [9104]
-            finally:
-                s_d.stop()
-        finally:
-            s_c.stop()
+        assert srv_b.is_running
+        assert len(rt_b.executed_scripts) == 1
     finally:
         srv_a.stop()
         srv_b.stop()
@@ -1107,12 +1068,12 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         t_out = json.loads(capsys.readouterr().out)
         assert t_out["data"]["pid"] == 9501
 
-        # 4. status --stop without --target MUST fail with AMBIGUOUS_ORIGIN_TARGET
-        rc_amb = cli_main(["status", "--stop"])
-        assert rc_amb == 1
-        amb_out = json.loads(capsys.readouterr().out)
-        assert amb_out["ok"] is False
-        assert amb_out["error"]["code"] == "AMBIGUOUS_ORIGIN_TARGET"
+        # Public status no longer offers a pause operation.
+        with pytest.raises(SystemExit) as rejected:
+            cli_main(["status", "--stop"])
+        assert rejected.value.code == 2
+        assert s1.is_running and s2.is_running
+        capsys.readouterr()
 
         # 5. Mocked native Windows doctor check (no wslpath)
         monkeypatch.setattr(sys, "platform", "win32")
@@ -1123,13 +1084,6 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert win_doc["instance_count"] == 2
         assert win_doc["healthy"] is True
 
-        # 6. status --stop --target all cleanly stops both
-        rc_stop_all = cli_main(["status", "--stop", "--target", "all"])
-        assert rc_stop_all == 0
-        stop_out = json.loads(capsys.readouterr().out)
-        assert stop_out["ok"] is True
-        assert stop_out["data"]["stopped"] is True
-        assert len(stop_out["data"]["stopped_instances"]) == 2
     finally:
         s1.stop()
         s2.stop()
@@ -1215,8 +1169,8 @@ def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
         assert starts[0].is_running and not dialogs
         # Explicit RPC stop disconnects only that instance; repeating the hook
         # in this process (for example a system recompile) cannot reconnect.
-        stopped = impl.origin_status(client, target=f"pid:{os.getpid()}", stop_bridge=True)
-        assert stopped.stopped
+        stopped = client.for_target(f"pid:{os.getpid()}").stop_bridge()
+        assert stopped["stopped"] is True
         deadline = time.monotonic() + 3
         while starts[0].handshake_path.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -1248,14 +1202,16 @@ def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
         srv_a.stop()
 
 
-@pytest.mark.parametrize("shared_apps", [False, True])
+@pytest.mark.parametrize("mode", ["other_apps", "shared_apps", "locked", "replaced"])
 def test_uninstall_stops_only_bridges_in_the_verified_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    shared_apps: bool,
+    mode: str,
 ) -> None:
     from origin_mcp import paths as paths_mod
+
+    shared_apps = mode == "shared_apps"
 
     apps, uff = tmp_path / "Apps", tmp_path / "User Files"
     other_apps = apps if shared_apps else tmp_path / "Other Apps"
@@ -1297,9 +1253,43 @@ def test_uninstall_stops_only_bridges_in_the_verified_profile(
         automatic=True,
     )
     try:
-        rc = cli_main(
-            ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
-        )
+        command = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
+        if mode in ("locked", "replaced"):
+            saved = a.handshake_path.read_bytes()
+            other_saved = b.handshake_path.read_bytes()
+            unlink = Path.unlink
+
+            def locked_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+                if path == a.handshake_path:
+                    raise PermissionError("Windows sharing violation")
+                unlink(path, *args, **kwargs)
+
+            with monkeypatch.context() as locked:
+                locked.setattr(Path, "unlink", locked_unlink)
+                assert cli_main(command) == 1
+                partial = json.loads(capsys.readouterr().err)
+                assert partial["failed_step"] == "running_bridges"
+                assert partial["stopped_pids"] == [30101]
+                assert partial["steps"]["startup_registration"] == "complete"
+                deadline = time.monotonic() + 3
+                while a.is_running and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert not a.is_running and a.handshake_path.read_bytes() == saved
+                assert b.is_running and b.handshake_path.read_bytes() == other_saved
+            if mode == "replaced":
+                replacement = json.loads(saved)
+                replacement["token"] = "e" * 64
+                a.handshake_path.write_text(json.dumps(replacement), encoding="utf-8")
+                new_bytes = a.handshake_path.read_bytes()
+                assert cli_main(command) == 1
+                failure = json.loads(capsys.readouterr().err)
+                assert "replaced" in failure["error"]["message"]
+                assert a.handshake_path.read_bytes() == new_bytes
+                assert b.handshake_path.read_bytes() == other_saved
+                # The replacement is unknown to the uninstall; simulated owner
+                # removes its own entry before retrying.
+                a.handshake_path.unlink()
+        rc = cli_main(command)
         captured = capsys.readouterr()
         if shared_apps:
             assert rc == 1

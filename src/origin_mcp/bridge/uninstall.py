@@ -10,7 +10,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from origin_mcp.bridge.autostart import _atomic_write
+from origin_mcp.bridge.installation import Installation, StopReceipt, plain_bytes, portable_path
 from origin_mcp.bridge.installer import (
     _BRIDGE_MODULES,
     APP_NAME,
@@ -21,7 +24,7 @@ from origin_mcp.bridge.installer import (
 )
 from origin_mcp.bridge_client import DiscoveredInstance, OriginBridgeClient
 from origin_mcp.paths import ENV_APPS_DIR, default_apps_dir, to_local_path, verify_origin_apps_dir
-from origin_mcp.protocol import ErrorCode, OriginMCPError
+from origin_mcp.protocol import ErrorCode, HandshakeInfo, OriginMCPError
 
 _STEPS = (
     "scope",
@@ -112,6 +115,89 @@ def _scoped_instances(
             )
         selected.append(instance)
     return selected
+
+
+def _finish_stopped_handshakes(
+    installation: Installation, client: OriginBridgeClient, report: dict[str, Any]
+) -> None:
+    """Retry only verified stop receipts, never prune arbitrary unreachable files."""
+    if installation.state is None or not installation.state.stopped:
+        return
+    discovery = client.discover_instances(include_status=False, prune_stale=False)
+    for receipt in list(installation.state.stopped):
+        # Restrict the recorded path to this invocation's actual registry.
+        expected = client.instances_dir / f"bridge-{receipt.pid}.json"
+        path = to_local_path(receipt.path)
+        allowed = (expected, client.legacy_handshake_path)
+        if not any(
+            portable_path(candidate) == receipt.path
+            or (
+                path.name == candidate.name
+                and path.parent.is_dir()
+                and candidate.parent.is_dir()
+                and path.parent.samefile(candidate.parent)
+            )
+            for candidate in allowed
+        ):
+            raise _failure(
+                "Stopped Bridge receipt belongs to a different registry; retained",
+                path=str(path),
+            )
+        raw = plain_bytes(path)
+        if raw is not None:
+            if not receipt.matches(raw) or any(
+                instance.pid == receipt.pid for instance in discovery.instances
+            ):
+                raise _failure(
+                    "Stopped Bridge handshake was replaced or is live; retained",
+                    pid=receipt.pid,
+                    path=str(path),
+                )
+            # Check the exact authenticated snapshot again immediately before
+            # removing it. A locked or changed file remains for a safe retry.
+            if plain_bytes(path) != raw:
+                raise _failure("Stopped Bridge handshake changed; retained", path=str(path))
+            path.unlink(missing_ok=True)
+            report["removed_paths"].append(str(path))
+        report["stopped_pids"].append(receipt.pid)
+        installation.state.stopped.remove(receipt)
+        installation.save()
+
+
+def _stop_scoped_instance(
+    installation: Installation,
+    client: OriginBridgeClient,
+    instance: DiscoveredInstance,
+    report: dict[str, Any],
+) -> None:
+    path = instance.handshake_path
+    raw = plain_bytes(path)
+    if raw is None:
+        raise _failure("Target handshake disappeared before stop; retry scope verification")
+    try:
+        snapshot = HandshakeInfo.model_validate_json(raw)
+    except ValidationError as exc:
+        raise _failure("Cannot verify target handshake before stop", path=str(path)) from exc
+    if snapshot != instance.handshake:
+        raise _failure("Target handshake changed before stop; retained", path=str(path))
+    receipt = StopReceipt.from_snapshot(path, instance.pid, raw)
+    result = client.pin_instance(instance).stop_bridge()
+    if result.get("stopped") is not True:
+        raise _failure("Could not confirm Bridge stop", pid=instance.pid)
+    report["stopped_pids"].append(instance.pid)
+    # Persist confirmation before inspecting the file. A Windows sharing lock
+    # may prevent removal even after the server acknowledges and shuts down.
+    assert installation.state is not None
+    installation.state.stopped.append(receipt)
+    installation.save()
+    if _entry(path) is not None:
+        raise _failure(
+            "Bridge stop acknowledged, but owned handshake remains; unlock and retry",
+            pid=instance.pid,
+            path=str(path),
+        )
+    installation.state.stopped.remove(receipt)
+    installation.save()
 
 
 def _remove_app_registration(apps_dir: Path) -> None:
@@ -272,8 +358,17 @@ def uninstall_bridge_apps(
             raise _failure(
                 "Uninstall requires per-PID discovery; remove legacy fixed handshake settings first"
             )
+        installation = Installation(apps_dir, origin_user_files)
+        # A prior authenticated stop may leave its exact registry file locked.
+        # Finish those receipts before requiring ordinary live scope checks.
+        if installation.state is not None and installation.state.stopped:
+            step = "running_bridges"
+            _finish_stopped_handshakes(installation, client, report)
+            step = "scope"
         # Fail closed before changing a shared installation used by another profile.
         _scoped_instances(client, origin_user_files, apps_dir)
+        if installation.state is None and apps_dir.is_dir():
+            installation.reserve(origin_user_files)
         steps[step] = "complete"
         step = "startup_registration"
         event, retained = revoke_bridge_autostart(origin_user_files)
@@ -283,17 +378,7 @@ def uninstall_bridge_apps(
         steps["startup_handler"] = "failed" if retained else "complete"
         step = "running_bridges"
         for instance in _scoped_instances(client, origin_user_files, apps_dir):
-            pinned = client.pin_instance(instance)
-            result = pinned.stop_bridge()
-            if result.get("stopped") is not True:
-                raise _failure("Could not confirm Bridge stop", pid=instance.pid)
-            report["stopped_pids"].append(instance.pid)
-            if _entry(instance.handshake_path) is not None:
-                raise _failure(
-                    "Bridge stop acknowledged, but owned handshake remains",
-                    pid=instance.pid,
-                    path=str(instance.handshake_path),
-                )
+            _stop_scoped_instance(installation, client, instance, report)
         if _scoped_instances(client, origin_user_files, apps_dir):
             raise _failure("A target Bridge restarted during uninstall; retry after it stops")
         steps[step] = "complete"
@@ -309,6 +394,10 @@ def uninstall_bridge_apps(
         steps[step] = "complete"
         step = "bridge_files"
         _remove_bridge_files(apps_dir, report["removed_paths"])
+        had_binding = installation.original is not None
+        installation.remove()
+        if had_binding:
+            report["removed_paths"].append(str(installation.path))
         steps[step] = "complete"
         report["ok"] = True
     except (OriginMCPError, OSError, UnicodeError, configparser.Error) as exc:

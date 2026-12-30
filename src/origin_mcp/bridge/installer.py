@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from origin_mcp.bridge.autostart import prepare_autostart
+from origin_mcp.bridge.installation import Installation
 from origin_mcp.bridge.wire import (
     BRIDGE_VERSION,
     DEFAULT_BRIDGE_PORT,
@@ -828,6 +829,17 @@ def install_bridge_apps(
         # existing override was a filesystem alias of that directory.
         apps_dir = confirmed_apps_dir
         app_dir = apps_dir / APP_NAME
+    try:
+        installation = Installation(apps_dir, origin_user_files)
+        if installation.state is not None and installation.state.stopped:
+            raise OriginMCPError(
+                ErrorCode.PATH_STAGING_ERROR,
+                "An uninstall is incomplete; retry uninstall-bridge before installing.",
+            )
+    except OSError as exc:
+        raise OriginMCPError(
+            ErrorCode.PATH_STAGING_ERROR, f"Cannot verify installation: {exc}"
+        ) from exc
     apps_dir.mkdir(parents=True, exist_ok=True)
     candidates = [
         app_dir,
@@ -851,6 +863,13 @@ def install_bridge_apps(
             ),
         )
 
+    if auto_start is True and origin_user_files is not None:
+        try:
+            installation.reserve(origin_user_files)
+        except OSError as exc:
+            raise OriginMCPError(
+                ErrorCode.PATH_STAGING_ERROR, f"Cannot record Origin profile binding: {exc}"
+            ) from exc
     win_handshake = _normalize_windows_handshake(handshake_path)
 
     removed: list[Path] = []

@@ -941,6 +941,7 @@ def test_fastmcp_exposes_exact_12_tools_and_call_tool_error_boundary(
         if tool.name == "origin_status":
             assert "select" in props
             assert "clear_selection" in props
+            assert "stop_bridge" not in props
 
     # Real FastMCP call_tool success: list project with `|` in Long Names (H10)
     listing_resp = _call_mcp_tool(mcp, "origin_list_project", {})

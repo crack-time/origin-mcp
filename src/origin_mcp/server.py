@@ -76,17 +76,15 @@ def create_server(
         target: str | None = None,
         select: bool = False,
         clear_selection: bool = False,
-        stop_bridge: bool = False,
         timeout_s: float = 5.0,
     ) -> dict[str, Any]:
-        """Inspect all live Origin instances, select a session default, or stop target bridge(s)."""
+        """Inspect all live Origin instances or select a session default."""
         return _execute_tool(
             lambda: impl.origin_status(
                 bridge_client,
                 target=target,
                 select=select,
                 clear_selection=clear_selection,
-                stop_bridge=stop_bridge,
                 timeout_s=timeout_s,
             )
         )

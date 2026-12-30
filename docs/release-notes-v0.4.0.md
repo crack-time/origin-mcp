@@ -18,16 +18,22 @@ activated by the installer. Registration is intended for the next launch.
   Legacy fixed --handshake / ORIGIN_MCP_BRIDGE_HANDSHAKE client settings are
   incompatible with automatic startup; remove them during upgrade.
 - In automatic mode the status pill is informational; the Gallery button does
-  not stop an active automatic Bridge. Explicit target-specific RPC stop is
-  available, and a stopped process does not automatically restart the Bridge.
-  Subsequent Origin launches retain the explicit profile opt-in.
+  not stop an active automatic Bridge. The public CLI status --stop option and
+  MCP origin_status(stop_bridge=True) parameter are removed (breaking change).
+  Only the full uninstall operation stops scoped Bridges; normal window closure
+  cleans up its own handshake.
 - Invalid ports are rejected before UI resource creation. Port 0 still requests
   a system-assigned port; valid occupied ports retain the ephemeral fallback.
+- One installation per Windows user binds one Origin User Files Folder.
+  Reinstalling for the same actual directory is supported; changing profiles
+  requires complete uninstall first.
 - Full removal replaces the separate startup opt-out. Use uninstall-bridge
   before removing the MCP client entry or package. The command revokes only
   the managed startup event, stops scoped Bridges, and removes the owned
   Gallery registration and App files. Sharing conflicts fail without replaying
   stale INI or Gallery registry snapshots; partial progress is reported.
+  An acknowledged stop with a locked handshake records ownership for retry;
+  changed registrations are retained with a diagnostic.
 
 ## Migration from the previous stable release
 
@@ -68,7 +74,7 @@ activated by the installer. Registration is intended for the next launch.
 - WSL (Python 3.12): locked local source install and wheel build/install report
   origin-mcp 0.4.0; wheel metadata and embedded Bridge both match (earlier candidate).
   Latest uninstall candidate: Ruff lint, format, strict mypy, git diff --check and
-  pytest passed (71 passed, 3 skipped).
+  pytest passed on the single-profile / stop-retry candidate (74 passed, 3 skipped).
 - Native Windows (Python 3.13): installed the built candidate wheel in a scratch
   target; actual Known Folder lookup, fresh 0.4.0 App and startup registration;
   replaced the real App generated from the existing v0.3.0 tag (Bridge 0.2.0)
