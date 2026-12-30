@@ -44,18 +44,6 @@ class OriginInstanceSummary(BaseModel):
     handshake_path: str = ""
 
 
-class StoppedInstanceResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    instance_id: str
-    pid: int
-    port: int
-    project_path: str = ""
-    project_name: str = "(untitled)"
-    stopped: bool = True
-    error: str | None = None
-
-
 class StatusResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -81,7 +69,6 @@ class StatusResult(BaseModel):
     selected_target: str | None = None
     selection_required: bool = False
     instances: list[OriginInstanceSummary] = Field(default_factory=list)
-    stopped_instances: list[StoppedInstanceResult] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

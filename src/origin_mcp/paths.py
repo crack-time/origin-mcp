@@ -388,6 +388,88 @@ def default_handshake_path() -> Path:
     return default_windows_temp_dir() / "origin-mcp" / "bridge.json"
 
 
+def origin_profile_apps_dir() -> Path:
+    """Resolve Origin's actual per-Windows-user %@A directory, ignoring installer overrides.
+
+    OriginLab places Apps under LocalApplicationData. In WSL use Windows'
+    own known-folder lookup, not a guessed Linux/Windows account name.
+    """
+    if is_windows():
+        # Use the Windows known-folder API rather than a potentially stale or
+        # overridden LOCALAPPDATA environment variable in the MCP process.
+        try:
+            win_dll = getattr(ctypes, "WinDLL", None)
+            if win_dll is None:
+                raise OSError("Windows ctypes loader unavailable")
+            shell32 = win_dll("shell32", use_last_error=True)
+            get_folder = shell32.SHGetFolderPathW
+            get_folder.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_wchar_p,
+            ]
+            get_folder.restype = ctypes.c_long
+            buf = ctypes.create_unicode_buffer(260)
+            # CSIDL_LOCAL_APPDATA, SHGFP_TYPE_CURRENT.
+            if get_folder(None, 0x001C, None, 0, buf) == 0 and is_windows_path(buf.value):
+                return Path(buf.value) / "OriginLab" / "Apps"
+        except (AttributeError, OSError):
+            pass
+    elif is_wsl():
+        # Explicit UTF-8 output survives non-ASCII Windows account/profile paths.
+        command = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "[Environment]::GetFolderPath('LocalApplicationData')"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                capture_output=True,
+                encoding="utf-8",
+                timeout=10,
+                check=True,
+            )
+            local = proc.stdout.strip()
+            if is_windows_path(local):
+                return to_local_path(local) / "OriginLab" / "Apps"
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            pass
+    raise OriginMCPError(
+        ErrorCode.PATH_STAGING_ERROR,
+        "Cannot verify Origin's Windows LocalApplicationData Apps directory for auto-start.",
+        hint="Run the installer as the Windows user who runs Origin (native Windows or WSL).",
+    )
+
+
+def verify_origin_apps_dir(apps_dir: Path, *, expected: Path | None = None) -> Path:
+    """Validate and return the confirmed Origin %@A directory for actual installation."""
+    expected = origin_profile_apps_dir() if expected is None else expected
+    actual = apps_dir.resolve()
+    wanted = expected.resolve()
+    actual_exists, wanted_exists = actual.exists(), wanted.exists()
+    same = False
+    if actual_exists and wanted_exists:
+        # Path equality alone is case-insensitive on Windows, even where the
+        # underlying directory is case-sensitive. Use filesystem identity.
+        with contextlib.suppress(OSError):
+            same = actual.samefile(wanted)
+    elif not actual_exists and not wanted_exists:
+        # No identity can yet be checked. Require exact resolved spelling and
+        # never silently create a case-alias directory different from %@A.
+        same = str(actual) == str(wanted)
+    if not same:
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "Auto-start requires the target Origin user's actual Apps directory.",
+            details={"requested_apps_dir": str(apps_dir), "origin_apps_dir": str(expected)},
+            hint="Remove the --apps-dir / ORIGIN_MCP_APPS_DIR override or use the directory "
+            "reported by Origin's %@A= command.",
+        )
+    return wanted
+
+
 def default_apps_dir() -> Path:
     """Return the default OriginLab Apps directory."""
     override = (os.environ.get(ENV_APPS_DIR) or "").strip()

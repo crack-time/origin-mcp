@@ -88,7 +88,6 @@ from origin_mcp.tools.models import (
     RunLabTalkResult,
     SampledPoint,
     StatusResult,
-    StoppedInstanceResult,
     StyleLayersResult,
     WorkbookSummary,
 )
@@ -459,21 +458,14 @@ def origin_status(
     target: str | None = None,
     select: bool = False,
     clear_selection: bool = False,
-    stop_bridge: bool = False,
     timeout_s: float = 5.0,
 ) -> StatusResult:
-    """Check bridge connectivity, inspect all live Origin instances, select, or stop bridges."""
+    """Check bridge connectivity, inspect all live Origin instances, or select a session target."""
     if select and clear_selection:
         raise OriginMCPError(
             ErrorCode.INVALID_REQUEST,
             "Cannot set both select=True and clear_selection=True in the same call.",
         )
-    if select and stop_bridge:
-        raise OriginMCPError(
-            ErrorCode.INVALID_REQUEST,
-            "Cannot set both select=True and stop_bridge=True in the same call.",
-        )
-
     if clear_selection:
         client.clear_selection()
 
@@ -483,41 +475,6 @@ def origin_status(
         handshake = client.load_handshake()
         hb = client.heartbeat(timeout=min(timeout_s, 2.0))
         inst_id = f"pid:{hb.pid}"
-        fallback_proj = hb.last_project_path or handshake.initial_project_path
-        fallback_name = extract_project_name(fallback_proj, window_title=hb.window_title)
-
-        if stop_bridge:
-            client.stop_bridge(timeout=min(timeout_s, 3.0))
-            stopped_item = StoppedInstanceResult(
-                instance_id=inst_id,
-                pid=hb.pid,
-                port=handshake.port,
-                project_path=fallback_proj,
-                project_name=fallback_name,
-                stopped=True,
-            )
-            return StatusResult(
-                connected=False,
-                stopped=True,
-                instance_id=inst_id,
-                origin_version=hb.origin_version,
-                project_path=fallback_proj,
-                project_name=fallback_name,
-                ui_healthy=not hb.ui_blocked,
-                ui_blocked=hb.ui_blocked,
-                modal_dialog_title=hb.modal_dialog_title,
-                queue_depth=hb.queue_depth,
-                uptime_s=hb.uptime_s,
-                host=handshake.host,
-                port=handshake.port,
-                pid=hb.pid,
-                handshake_path=str(client.handshake_path),
-                instance_count=0,
-                selected_target=None,
-                selection_required=False,
-                instances=[],
-                stopped_instances=[stopped_item],
-            )
 
         if hb.ui_blocked:
             raise OriginMCPError(
@@ -527,10 +484,7 @@ def origin_status(
                     + (f": {hb.modal_dialog_title!r}" if hb.modal_dialog_title else ".")
                 ),
                 details={"heartbeat": hb.model_dump(mode="json")},
-                hint=(
-                    "Dismiss the modal dialog inside Origin, then retry or call "
-                    "origin_status(stop_bridge=True) before closing Origin."
-                ),
+                hint="Dismiss the modal dialog inside Origin, then retry.",
             )
 
         st = client.status(timeout=timeout_s)
@@ -601,141 +555,9 @@ def origin_status(
                 "pruned_stale_files": [str(p) for p in report.pruned_files],
             },
             hint=(
-                "Start the bridge inside Windows Origin 2026/2027 via the "
-                "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
+                "Open Origin using the registered User Files Folder, "
+                "or check the installation with origin-mcp doctor."
             ),
-        )
-
-    # Handle graceful stop_bridge=True (requires explicit target when 2+ instances are live!)
-    if stop_bridge:
-        if target is not None and target.strip().lower() == "all":
-            stopped_results: list[StoppedInstanceResult] = []
-            remaining_instances: list[DiscoveredInstance] = []
-            for inst in report.instances:
-                try:
-                    client.pin_instance(inst).stop_bridge(timeout=min(timeout_s, 3.0))
-                    stopped_results.append(
-                        StoppedInstanceResult(
-                            instance_id=inst.instance_id,
-                            pid=inst.pid,
-                            port=inst.port,
-                            project_path=inst.project_path,
-                            project_name=inst.project_name,
-                            stopped=True,
-                        )
-                    )
-                except OriginMCPError as exc:
-                    stopped_results.append(
-                        StoppedInstanceResult(
-                            instance_id=inst.instance_id,
-                            pid=inst.pid,
-                            port=inst.port,
-                            project_path=inst.project_path,
-                            project_name=inst.project_name,
-                            stopped=False,
-                            error=exc.message,
-                        )
-                    )
-                    remaining_instances.append(inst)
-            client.clear_selection()
-            remaining_summaries = [
-                _instance_to_summary(inst, is_selected=False) for inst in remaining_instances
-            ]
-            all_stopped = all(item.stopped for item in stopped_results)
-            return StatusResult(
-                connected=bool(remaining_instances),
-                stopped=all_stopped,
-                instance_count=len(remaining_instances),
-                selected_target=None,
-                selection_required=len(remaining_instances) >= 2,
-                instances=remaining_summaries,
-                stopped_instances=stopped_results,
-            )
-
-        if target is None:
-            # Verify sticky selection BEFORE auto-selecting report.instances[0] so an exited
-            # sticky target NEVER silently falls back to stopping another Origin window.
-            _, stale_cleared_id = client.resolve_selected(report.instances)
-            if stale_cleared_id is not None:
-                raise OriginMCPError(
-                    ErrorCode.ORIGIN_TARGET_NOT_FOUND,
-                    (
-                        f"Previously selected Origin instance '{stale_cleared_id}' is no longer "
-                        "running; selection was cleared and stop_bridge did not fall back."
-                    ),
-                    details={
-                        "cleared_target": stale_cleared_id,
-                        "available_instances": [inst.to_brief_dict() for inst in report.instances],
-                    },
-                    hint=(
-                        "Inspect the remaining open project(s) with origin_status() and pass "
-                        "target='...' explicitly to stop a different Origin window."
-                    ),
-                )
-
-        if target is None and len(report.instances) >= 2:
-            raise OriginMCPError(
-                ErrorCode.AMBIGUOUS_ORIGIN_TARGET,
-                (
-                    f"Multiple Origin instances ({len(report.instances)}) are running; "
-                    "origin_status(stop_bridge=True) requires an explicit target."
-                ),
-                details={
-                    "instance_count": len(report.instances),
-                    "selected_target": client.selected_target,
-                    "instances": [
-                        inst.to_brief_dict(is_selected=client.is_selected(inst))
-                        for inst in report.instances
-                    ],
-                },
-                hint=(
-                    "Pass target='<project_name|full_path|pid:N|port:N>' to stop one Origin "
-                    "window, or target='all' to stop every connected Origin bridge."
-                ),
-            )
-
-        matched = report.instances[0] if target is None else match_target(report.instances, target)
-        client.pin_instance(matched).stop_bridge(timeout=min(timeout_s, 3.0))
-        if client.is_selected(matched):
-            client.clear_selection()
-
-        remaining = [
-            inst
-            for inst in report.instances
-            if (inst.pid, inst.handshake.token) != (matched.pid, matched.handshake.token)
-        ]
-        remaining_summaries = [
-            _instance_to_summary(inst, is_selected=client.is_selected(inst)) for inst in remaining
-        ]
-        stopped_item = StoppedInstanceResult(
-            instance_id=matched.instance_id,
-            pid=matched.pid,
-            port=matched.port,
-            project_path=matched.project_path,
-            project_name=matched.project_name,
-            stopped=True,
-        )
-        return StatusResult(
-            connected=bool(remaining),
-            stopped=True,
-            instance_id=matched.instance_id,
-            origin_version=matched.origin_version,
-            project_path=matched.project_path,
-            project_name=matched.project_name,
-            ui_healthy=not matched.heartbeat.ui_blocked,
-            ui_blocked=matched.heartbeat.ui_blocked,
-            modal_dialog_title=matched.heartbeat.modal_dialog_title,
-            queue_depth=matched.heartbeat.queue_depth,
-            uptime_s=matched.heartbeat.uptime_s,
-            host=matched.host,
-            port=matched.port,
-            pid=matched.pid,
-            handshake_path=str(matched.handshake_path),
-            instance_count=len(remaining),
-            selected_target=client.selected_target,
-            selection_required=len(remaining) >= 2 and client.selected_target is None,
-            instances=remaining_summaries,
-            stopped_instances=[stopped_item],
         )
 
     # Read-only status / instance listing / sticky target selection
@@ -764,10 +586,7 @@ def origin_status(
                     "heartbeat": matched.heartbeat.model_dump(mode="json"),
                     "instances": [s.model_dump(mode="json") for s in summaries],
                 },
-                hint=(
-                    "Dismiss the modal dialog inside Origin, then retry or call "
-                    f"origin_status(target='{matched.instance_id}', stop_bridge=True)."
-                ),
+                hint="Dismiss the modal dialog inside Origin, then retry.",
             )
         if select:
             client.select_instance(matched)
@@ -813,10 +632,7 @@ def status_from_discovery(
                     "heartbeat": only.heartbeat.model_dump(mode="json"),
                     "instances": [s.model_dump(mode="json") for s in summaries],
                 },
-                hint=(
-                    "Dismiss the modal dialog inside Origin, then retry or call "
-                    "origin_status(stop_bridge=True) before closing Origin."
-                ),
+                hint="Dismiss the modal dialog inside Origin, then retry.",
             )
         if select:
             client.select_instance(only)

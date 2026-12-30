@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION: int = 1
-BRIDGE_VERSION: str = "0.2.0"
+BRIDGE_VERSION: str = "0.4.0"
 DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
 DEFAULT_BRIDGE_PORT: int = 47631
 MAX_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
@@ -128,6 +128,19 @@ def _normalize_drive_only(value: str) -> str:
     if len(value) == 2 and value[0].isalpha() and value[1] == ":":
         return f"{value}\\"
     return value
+
+
+def validate_bridge_port(value: int | str) -> int:
+    """Port 0 requests an OS-assigned port; all other ports must be 1..65535."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("Bridge port must be an integer in 0..65535 (0 = automatic)")
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Bridge port must be an integer in 0..65535 (0 = automatic)") from exc
+    if not 0 <= port <= 65535:
+        raise ValueError("Bridge port must be in 0..65535 (0 = automatic)")
+    return port
 
 
 def default_bridge_temp_dir() -> Path:

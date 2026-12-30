@@ -1,4 +1,4 @@
-"""Strict mock-Win32 tests for the Origin-owned FloatingStatusPill and toggle_bridge lifecycle."""
+"""Strict mock-Win32 tests for the Origin-owned FloatingStatusPill lifecycle."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from origin_mcp.bridge import server as bridge_server
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
@@ -598,7 +600,10 @@ def test_pill_dpi_tracking_drag_and_owner_exit() -> None:
         pill.destroy()
 
 
-def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path) -> None:
+@pytest.mark.parametrize("automatic", [False, True])
+def test_pill_right_click_menu_stops_server_and_clears_singleton(
+    tmp_path: Path, automatic: bool
+) -> None:
     """Right-click menu defers stop off WM_RBUTTONUP (M3), ignores corrupt files (L4)."""
     env = _FakePillWin32Env()
     inst_dir = tmp_path / "instances"
@@ -648,6 +653,7 @@ def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path)
         pid=7701,
         handshake_path=hs_path,
         status_indicator=ind,
+        automatic=automatic,
     )
     info = server.start()
     bridge_server._ACTIVE_BRIDGE = server
@@ -659,6 +665,14 @@ def test_pill_right_click_menu_stops_server_and_clears_singleton(tmp_path: Path)
         env.menu_return_cmd = FloatingStatusPill.CMD_STOP
         env.send(pill_hwnd, FloatingStatusPill.WM_RBUTTONUP)
         assert (pill_hwnd, FloatingStatusPill.WM_NULL, 0, 0) in env.posted_messages
+
+        if automatic:
+            assert server.is_running and hs_path.exists()
+            items = next(iter(env.menus_created.values()))
+            assert all(cmd != FloatingStatusPill.CMD_STOP for _, cmd, _ in items)
+            # Owner close, not a manual context-menu stop, tears it down.
+            env.main_valid = False
+            env.send(pill_hwnd, FloatingStatusPill.WM_TIMER)
 
         # Wait briefly for deferred daemon stop thread (M3) to tear down server & post destroy.
         deadline = time.monotonic() + 2.0

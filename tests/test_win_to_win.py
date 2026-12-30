@@ -11,7 +11,6 @@ import socket
 import stat
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -317,20 +316,20 @@ def test_windows_install_bridge_replace_and_atomic_retries(
     (apps_dir / f"{START_APP_NAME}.opx").write_bytes(b"legacy")
 
     custom_hs = "C:/Users/alice/AppData/Local/Temp/origin-mcp/bridge.json"
-    rc = cli_main(["install-bridge", "--replace", "--port", "47688", "--handshake", custom_hs])
+    assert (
+        cli_main(["install-bridge", "--replace", "--port", "47688", "--handshake", custom_hs]) == 1
+    )
+    assert "fixed handshake" in json.loads(capsys.readouterr().err)["error"]["message"]
+    rc = cli_main(["install-bridge", "--replace", "--port", "47688"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["runtime_mode"] == "win-to-win"
     assert not (apps_dir / START_APP_NAME).exists()
-    toggle_py = (apps_dir / APP_NAME / "toggle_bridge.py").read_text(encoding="utf-8")
-    assert r"C:\\Users\\alice\\AppData\\Local\\Temp\\origin-mcp\\bridge.json" in toggle_py
-    assert "/mnt/c/" not in toggle_py
-    raw_opx = (apps_dir / "OPXList.xml").read_bytes()
-    assert b"\n" not in raw_opx.replace(b"\r\n", b"")
-    assert {
-        p.attrib["Label"] for p in ET.parse(apps_dir / "OPXList.xml").getroot().findall("Package")
-    } == {APP_NAME}
+    assert not (apps_dir / APP_NAME / "toggle_bridge.py").exists()
+    assert not (apps_dir / APP_NAME / "AppIcon.png").exists()
+    assert (apps_dir / APP_NAME / "bridge.ini").exists()
+    assert not (apps_dir / "OPXList.xml").exists()
 
     # Transient PermissionError retries on os.replace
     real_replace = os.replace

@@ -95,7 +95,7 @@ def _normalize_match_path(raw: str) -> str:
     wsl_match = _WSL_DRIVE_PREFIX_RE.match(text)
     if wsl_match is not None:
         drive = wsl_match.group("drive").lower()
-        rest = (wsl_match.group("rest") or "").replace("\\", "/").lstrip("/")
+        rest = (wsl_match.group("rest") or "").replace("\\", "/").lstrip("/").lower()
         return f"{drive}:/{rest}".rstrip("/") if rest else f"{drive}:"
     return text.replace("\\", "/").rstrip("/").lower()
 
@@ -579,8 +579,8 @@ class OriginBridgeClient:
                     "connection_refused": _is_connection_refused(exc),
                 },
                 hint=(
-                    "Ensure Origin 2026/2027 is open and click 'Origin MCP Bridge' "
-                    "in Origin's Apps Gallery."
+                    "Open Origin using the registered User Files Folder. "
+                    "Check the installation with origin-mcp doctor."
                 ),
             ) from exc
 
@@ -878,8 +878,8 @@ class OriginBridgeClient:
                     f"Origin bridge at pinned handshake '{hs_path}' is not reachable.",
                     details={"handshake_path": str(hs_path)},
                     hint=(
-                        "Ensure Origin 2026/2027 is open and click 'Origin MCP Bridge' "
-                        "in Origin's Apps Gallery."
+                        "Open Origin using the registered User Files Folder. "
+                        "Check the installation with origin-mcp doctor."
                     ),
                 )
             matched = match_target(report.instances, target)
@@ -897,8 +897,8 @@ class OriginBridgeClient:
                     "pruned_stale_files": [str(p) for p in report.pruned_files],
                 },
                 hint=(
-                    "Start the bridge inside Windows Origin 2026/2027 via the "
-                    "'Origin MCP Bridge' App icon, or set ORIGIN_MCP_BRIDGE_HANDSHAKE."
+                    "Open Windows Origin 2026/2027 using the registered profile. "
+                    "Check the installation with origin-mcp doctor."
                 ),
             )
 
@@ -1102,8 +1102,8 @@ class OriginBridgeClient:
                 },
                 hint=(
                     "Origin is alive but its UI thread is blocked (typically by a modal dialog). "
-                    "Dismiss the dialog in Origin, then retry or call "
-                    "origin_status(stop_bridge=True) before closing Origin."
+                    "Dismiss the dialog in Origin, then retry. Save any project changes "
+                    "and close Origin normally if needed; reopening starts the Bridge."
                 ),
             ) from exc
 

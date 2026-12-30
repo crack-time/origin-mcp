@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from origin_mcp import bridge_client as bridge_client_mod
+from origin_mcp.bridge import server as bridge_server_mod
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.installer import APP_NAME, install_bridge_apps
 from origin_mcp.bridge.server import (
@@ -24,7 +25,12 @@ from origin_mcp.bridge.server import (
     stop_bridge,
 )
 from origin_mcp.bridge.ux import BridgeStatusIndicator, FloatingStatusPill
-from origin_mcp.bridge.wire import BRIDGE_VERSION, PROTOCOL_VERSION, write_handshake_atomic
+from origin_mcp.bridge.wire import (
+    BRIDGE_VERSION,
+    PROTOCOL_VERSION,
+    validate_bridge_port,
+    write_handshake_atomic,
+)
 from origin_mcp.bridge_client import (
     OriginBridgeClient,
     _safe_unlink_if_unchanged,
@@ -63,6 +69,7 @@ def _start_mock_instance(
     project_path: str,
     handshake_path: Path | None = None,
     runtime: _ProjectMockRuntime | None = None,
+    automatic: bool = False,
 ) -> tuple[OriginBridgeServer, _ProjectMockRuntime, ThreadPumpDispatcher]:
     rt = runtime if runtime is not None else _ProjectMockRuntime(project_path)
     disp = ThreadPumpDispatcher(tick_interval_s=0.01)
@@ -73,6 +80,7 @@ def _start_mock_instance(
         port=0,
         pid=pid,
         handshake_path=hs_path,
+        automatic=automatic,
     )
     srv.start()
     return srv, rt, disp
@@ -115,7 +123,7 @@ def test_per_pid_registry_isolation_and_pinned_env_override(
         assert hs1.is_file()
         assert hs2.is_file()
         assert not legacy.exists()
-        assert info1["bridge_version"] == BRIDGE_VERSION == "0.2.0"
+        assert info1["bridge_version"] == BRIDGE_VERSION == "0.4.0"
         assert info1["instance_id"] == "pid:10101"
         assert info1["initial_project_path"] == r"D:\exp\A.opju"
         assert info2["port"] != info1["port"]
@@ -203,157 +211,8 @@ def test_windows_socket_uses_exclusive_addr_use_never_reuseaddr(
 
 
 # ---------------------------------------------------------------------------
-# 2. Per-PID toggle isolation, 0.1.0->0.2.0 hot-reload (H1) & teardown (M1/L2)
+# 2. Owner-close teardown (M1/L2)
 # ---------------------------------------------------------------------------
-
-
-def test_toggle_bridge_per_pid_isolation_never_kills_other_origin(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Per-PID isolation, re-toggle after pill stop, and real v0.1.1 -> v0.2.0 hot-reload (H1)."""
-    apps_dir = tmp_path / "Apps"
-    res = install_bridge_apps(apps_dir, port=0)
-    toggle_path = res.app_dir / "toggle_bridge.py"
-
-    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
-    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
-    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
-
-    inst_dir = tmp_path / "origin-mcp" / "instances"
-    srv_a, _rt_a, _disp_a = _start_mock_instance(
-        inst_dir,
-        pid=1001,
-        project_path=r"D:\work\电输运.opju",
-    )
-
-    spec = importlib.util.spec_from_file_location("_test_toggle_iso", toggle_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    saved_mods = {
-        k: v
-        for k, v in sys.modules.items()
-        if k == "origin_mcp_bridge" or k.startswith("origin_mcp_bridge.")
-    }
-
-    dialogs: list[tuple[str, str]] = []
-    started_b: list[OriginBridgeServer] = []
-
-    def _start_b(**kwargs: Any) -> dict[str, Any]:
-        info = start_bridge(
-            port=0,
-            handshake_path=kwargs.get("handshake_path"),
-            runtime=_ProjectMockRuntime(r"D:\work\test.opju"),
-            dispatcher=ThreadPumpDispatcher(tick_interval_s=0.01),
-            pid=2002,
-        )
-        active = get_active_bridge()
-        assert active is not None
-        started_b.append(active)
-        return info
-
-    def _record_dialog(title: str, text: str, **_kw: Any) -> bool:
-        dialogs.append((title, text))
-        return True
-
-    try:
-        # H1 regression: seed v0.1.1-like stub modules (missing format_project_display_name,
-        # default_bridge_instance_path, remove_handshake_if_owned, and active.pid) BEFORE
-        # importing toggle_bridge.py — do NOT stub _maybe_reload_bridge!
-        for k in list(sys.modules):
-            if k == "origin_mcp_bridge" or k.startswith("origin_mcp_bridge."):
-                sys.modules.pop(k, None)
-
-        legacy_active_holder: dict[str, Any] = {"active": None}
-        legacy_pkg = types.ModuleType("origin_mcp_bridge")
-        legacy_pkg.__path__ = [str(res.app_dir / "origin_mcp_bridge")]
-        legacy_wire = types.ModuleType("origin_mcp_bridge.wire")
-        legacy_wire.PROTOCOL_VERSION = 1  # type: ignore[attr-defined]
-        legacy_wire.default_bridge_handshake_path = lambda: tmp_path / "legacy.json"  # type: ignore[attr-defined]
-        legacy_ux = types.ModuleType("origin_mcp_bridge.ux")
-        legacy_ux.append_bridge_log = lambda _msg: None  # type: ignore[attr-defined]
-        legacy_ux.show_message_box = _record_dialog  # type: ignore[attr-defined]
-        legacy_srv = types.ModuleType("origin_mcp_bridge.server")
-        legacy_srv.get_active_bridge = lambda: legacy_active_holder["active"]  # type: ignore[attr-defined]
-
-        def _legacy_stop() -> bool:
-            legacy_active_holder["active"] = None
-            return True
-
-        legacy_srv.stop_bridge = _legacy_stop  # type: ignore[attr-defined]
-        sys.modules["origin_mcp_bridge"] = legacy_pkg
-        sys.modules["origin_mcp_bridge.wire"] = legacy_wire
-        sys.modules["origin_mcp_bridge.ux"] = legacy_ux
-        sys.modules["origin_mcp_bridge.server"] = legacy_srv
-
-        # Importing toggle_bridge.py against v0.1.1 stubs must NOT raise ImportError!
-        spec.loader.exec_module(mod)
-
-        # Toggling OFF a legacy v0.1.1 active bridge (no .pid / .get_live_project_info) works!
-        class _LegacyActive:
-            is_running = True
-            port = 47631
-
-        legacy_active_holder["active"] = _LegacyActive()
-        mod.main()
-        assert legacy_active_holder["active"] is None
-
-        # Clicking again when stopped triggers REAL importlib.reload() into v0.2.0 modules!
-        monkeypatch.setattr(os, "getpid", lambda: 2002)
-        orig_reload = mod.importlib.reload
-        reloaded_names: list[str] = []
-
-        def _spy_reload(m: Any) -> Any:
-            reloaded_names.append(getattr(m, "__name__", ""))
-            return orig_reload(m)
-
-        monkeypatch.setattr(mod.importlib, "reload", _spy_reload)
-        mod._maybe_reload_bridge()
-        assert "origin_mcp_bridge.wire" in reloaded_names
-        assert "origin_mcp_bridge.ux" in reloaded_names
-        assert "origin_mcp_bridge.server" in reloaded_names
-        assert hasattr(mod._wire, "default_bridge_instance_path")
-        assert hasattr(mod._ux, "format_project_display_name")
-
-        # Now test per-PID isolation & re-toggle after pill stop with controlled runtime
-        monkeypatch.setattr(mod, "_maybe_reload_bridge", lambda: None)
-        monkeypatch.setattr(mod._ux, "show_message_box", _record_dialog)
-        monkeypatch.setattr(mod._ux, "append_bridge_log", lambda _msg: None)
-        monkeypatch.setattr(mod._srv, "get_active_bridge", get_active_bridge)
-        monkeypatch.setattr(mod._srv, "stop_bridge", stop_bridge)
-        monkeypatch.setattr(mod._srv, "start_bridge", _start_b)
-
-        assert mod._stop_via_rpc(srv_a.handshake_path, expected_pid=2002) is None
-        assert srv_a.is_running is True
-
-        # Start Origin B -> Origin A stays alive
-        mod.main()
-        assert len(started_b) == 1
-        srv_b = started_b[0]
-        assert srv_b.is_running and srv_a.is_running
-        assert srv_a.handshake_path.is_file() and srv_b.handshake_path.is_file()
-
-        # Stop via floating pill callback -> next App click starts a fresh bridge!
-        srv_b._stop_from_ux()
-        assert not srv_b.is_running and get_active_bridge() is None
-        mod.main()
-        assert len(started_b) == 2
-        srv_b2 = started_b[1]
-        assert srv_b2 is not srv_b and srv_b2.is_running
-
-        # Normal toggle OFF stops ONLY Origin B; Origin A stays untouched
-        mod.main()
-        assert not srv_b2.is_running and not srv_b2.handshake_path.exists()
-        assert srv_a.is_running and srv_a.handshake_path.is_file()
-        assert "2002" in dialogs[-1][1]
-        assert f"{APP_NAME}" == dialogs[-1][0]
-    finally:
-        stop_bridge()
-        srv_a.stop()
-        for k in list(sys.modules):
-            if k == "origin_mcp_bridge" or k.startswith("origin_mcp_bridge."):
-                sys.modules.pop(k, None)
-        sys.modules.update(saved_mods)
 
 
 def test_owner_close_and_wm_endsession_teardown_remove_own_handshake_only(
@@ -475,7 +334,7 @@ def test_owner_close_and_wm_endsession_teardown_remove_own_handshake_only(
 
 
 # ---------------------------------------------------------------------------
-# 3. Stale pruning, mixed 0.1.0 + 0.2.0 discovery, live File->Open, UI block
+# 3. Stale pruning, mixed legacy/current discovery, live File->Open, UI block
 # ---------------------------------------------------------------------------
 
 
@@ -638,7 +497,7 @@ def test_race_safe_stale_pruning_and_timeout_preservation(
 def test_mixed_version_discovery_live_open_and_modal_isolation(
     tmp_path: Path,
 ) -> None:
-    """Mixed 0.1.0/0.2.0 discovery, dedup, live File->Open, and modal-blocked isolation."""
+    """Mixed legacy/current discovery, dedup, live File->Open, and modal-blocked isolation."""
     inst_dir = tmp_path / "instances"
     inst_dir.mkdir()
     legacy_hs = tmp_path / "bridge.json"
@@ -765,6 +624,8 @@ def test_target_matching_precedence_and_duplicate_filename_disambiguation(
         # Disambiguate by full Windows path, WSL path, unique suffix, PID, bare int, and port!
         assert impl.origin_status(client, target=r"D:\exp1\test.opju").pid == 8101
         assert impl.origin_status(client, target="/mnt/d/exp2/test.opju").pid == 8102
+        assert impl.origin_status(client, target="/mnt/d/Exp2/Test.opju").pid == 8102
+        assert impl.origin_status(client, target="/mnt/D/EXP2/TEST.OPJU").pid == 8102
         assert impl.origin_status(client, target="exp1/test.opju").pid == 8101
         assert impl.origin_status(client, target="exp2/test").pid == 8102
         assert impl.origin_status(client, target="pid:8101").pid == 8101
@@ -774,10 +635,11 @@ def test_target_matching_precedence_and_duplicate_filename_disambiguation(
         assert impl.origin_status(client, target="电输运").pid == 8103
 
         # Non-existent target raises ORIGIN_TARGET_NOT_FOUND with available_instances
-        with pytest.raises(OriginMCPError) as nf_exc:
-            impl.origin_list_project(client, target="nonexistent.opju")
-        assert nf_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
-        assert len(nf_exc.value.details["available_instances"]) == 5
+        for missing in ("nonexistent.opju", "/mnt/d/Other/Test.opju"):
+            with pytest.raises(OriginMCPError) as nf_exc:
+                impl.origin_list_project(client, target=missing)
+            assert nf_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
+            assert len(nf_exc.value.details["available_instances"]) == 5
     finally:
         srv1.stop()
         srv2.stop()
@@ -855,53 +717,14 @@ def test_accidental_mutation_guard_sticky_selection_and_zero_silent_fallback(
         assert len(rt_b.executed_scripts) == 1
         assert client.selected_target == "pid:9101"
 
-        # 4. Owner Decision #3: stop_bridge=True STILL requires explicit target even with sticky!
-        with pytest.raises(OriginMCPError) as stop_ambig:
-            impl.origin_status(client, stop_bridge=True)
-        assert stop_ambig.value.code == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
-        assert srv_a.is_running and srv_b.is_running
-
-        # 5. H2 regression: closing Origin A clears selection and BOTH run_labtalk AND
-        # origin_status(stop_bridge=True) REFUSE silent fallback to Origin B!
+        # Closing the sticky target must never silently route a write elsewhere.
         srv_a.stop()
-        with pytest.raises(OriginMCPError) as stop_stale:
-            impl.origin_status(client, stop_bridge=True)
-        assert stop_stale.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
-        assert stop_stale.value.details["cleared_target"] == "pid:9101"
+        with pytest.raises(OriginMCPError) as stale_exc:
+            impl.origin_run_labtalk(client, script='type "must_not_hit_b";')
+        assert stale_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
         assert client.selected_target is None
-        assert srv_b.is_running is True
-
-        # Re-select Origin C, stop A/C path check via explicit target & target='all'
-        s_c, _, _ = _start_mock_instance(inst_dir, pid=9103, project_path=r"D:\p\three.opju")
-        try:
-            st_one = impl.origin_status(client, target="three.opju", stop_bridge=True)
-            assert st_one.stopped is True
-            assert st_one.connected is True
-            assert [x.pid for x in st_one.stopped_instances] == [9103]
-            deadline = time.monotonic() + 2.0
-            while s_c.is_running and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert not s_c.is_running
-            assert srv_b.is_running
-
-            # Sticky refusal on run_labtalk when sticky target exits
-            impl.origin_status(client, target="test.opju", select=True)
-            s_d, _, _ = _start_mock_instance(inst_dir, pid=9104, project_path=r"D:\p\four.opju")
-            try:
-                srv_b.stop()
-                with pytest.raises(OriginMCPError) as stale_exc:
-                    impl.origin_run_labtalk(client, script='type "must_not_hit_d";')
-                assert stale_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
-                assert client.selected_target is None
-
-                st_all = impl.origin_status(client, target="all", stop_bridge=True)
-                assert st_all.stopped is True
-                assert st_all.connected is False
-                assert [x.pid for x in st_all.stopped_instances] == [9104]
-            finally:
-                s_d.stop()
-        finally:
-            s_c.stop()
+        assert srv_b.is_running
+        assert len(rt_b.executed_scripts) == 1
     finally:
         srv_a.stop()
         srv_b.stop()
@@ -1069,10 +892,21 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert disc_calls == 1
         doc = json.loads(capsys.readouterr().out)
         assert doc["healthy"] is True
+        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.4.0"
         assert doc["instance_count"] == 2
         assert doc["pruned_stale_count"] == 1
         assert not stale_hs.exists()
         assert any("Legacy Origin bridge v0.1.0" in w for w in doc["warnings"])
+        # The actual legacy launch settings produce an actionable migration warning.
+        monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(s1.handshake_path))
+        assert cli_main(["doctor"]) == 0
+        pinned_doc = json.loads(capsys.readouterr().out)
+        assert pinned_doc["pinned_handshake_mode"]
+        assert any(
+            "--handshake" in warning and "ORIGIN_MCP_BRIDGE_HANDSHAKE" in warning
+            for warning in pinned_doc["warnings"]
+        )
+        monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE")
 
         # 2. status (no target -> lists both)
         rc_st = cli_main(["status"])
@@ -1088,12 +922,12 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         t_out = json.loads(capsys.readouterr().out)
         assert t_out["data"]["pid"] == 9501
 
-        # 4. status --stop without --target MUST fail with AMBIGUOUS_ORIGIN_TARGET
-        rc_amb = cli_main(["status", "--stop"])
-        assert rc_amb == 1
-        amb_out = json.loads(capsys.readouterr().out)
-        assert amb_out["ok"] is False
-        assert amb_out["error"]["code"] == "AMBIGUOUS_ORIGIN_TARGET"
+        # Public status no longer offers a pause operation.
+        with pytest.raises(SystemExit) as rejected:
+            cli_main(["status", "--stop"])
+        assert rejected.value.code == 2
+        assert s1.is_running and s2.is_running
+        capsys.readouterr()
 
         # 5. Mocked native Windows doctor check (no wslpath)
         monkeypatch.setattr(sys, "platform", "win32")
@@ -1104,13 +938,213 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert win_doc["instance_count"] == 2
         assert win_doc["healthy"] is True
 
-        # 6. status --stop --target all cleanly stops both
-        rc_stop_all = cli_main(["status", "--stop", "--target", "all"])
-        assert rc_stop_all == 0
-        stop_out = json.loads(capsys.readouterr().out)
-        assert stop_out["ok"] is True
-        assert stop_out["data"]["stopped"] is True
-        assert len(stop_out["data"]["stopped_instances"]) == 2
     finally:
         s1.stop()
         s2.stop()
+
+
+def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Execute installed entry points against real loopback mock bridges."""
+    import runpy
+
+    res = install_bridge_apps(tmp_path / "Apps", port=0)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    inst_dir = tmp_path / "origin-mcp" / "instances"
+    fixed = tmp_path / "legacy.json"
+    monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "65536")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(bridge_server_mod, "_AUTO_START_CLAIMED", False)
+    srv_a, _, _ = _start_mock_instance(
+        inst_dir, pid=1001, project_path=r"D:\A.opju", automatic=True
+    )
+    dialogs: list[str] = []
+    starts: list[OriginBridgeServer] = []
+
+    def start_test(**kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("automatic", False):
+            assert kwargs["handshake_path"] == inst_dir / f"bridge-{os.getpid()}.json"
+        info = start_bridge(
+            **kwargs,
+            runtime=_ProjectMockRuntime(r"D:\B.opju"),
+            dispatcher=ThreadPumpDispatcher(tick_interval_s=0.01),
+        )
+        active = get_active_bridge()
+        assert active is not None
+        starts.append(active)
+        return info
+
+    pkg = types.ModuleType("origin_mcp_bridge")
+    pkg.__path__ = [str(res.app_dir / "origin_mcp_bridge")]
+    srv = types.ModuleType("origin_mcp_bridge.server")
+    ux = types.ModuleType("origin_mcp_bridge.ux")
+    wire = types.ModuleType("origin_mcp_bridge.wire")
+    srv.get_active_bridge = get_active_bridge  # type: ignore[attr-defined]
+    srv.start_bridge = start_test  # type: ignore[attr-defined]
+    srv.stop_bridge = stop_bridge  # type: ignore[attr-defined]
+    srv.claim_automatic_start = bridge_server_mod.claim_automatic_start  # type: ignore[attr-defined]
+    ux.append_bridge_log = lambda _msg: None  # type: ignore[attr-defined]
+    ux.show_message_box = lambda title, *_a, **_kw: dialogs.append(title)  # type: ignore[attr-defined]
+    wire.default_bridge_instances_dir = lambda: inst_dir  # type: ignore[attr-defined]
+    wire.default_bridge_instance_path = lambda pid: inst_dir / f"bridge-{pid}.json"  # type: ignore[attr-defined]
+    wire.validate_bridge_port = validate_bridge_port  # type: ignore[attr-defined]
+    for name, module in (
+        (pkg.__name__, pkg),
+        (srv.__name__, srv),
+        (ux.__name__, ux),
+        (wire.__name__, wire),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(importlib, "reload", lambda module: module)
+    try:
+        # Environment value is rejected before start_bridge, logged quietly.
+        runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
+        assert not starts and not dialogs
+        assert "0..65535" in (tmp_path / "origin-mcp" / "bridge.log").read_text()
+        # Fresh process simulation; a valid hook starts only once.
+        monkeypatch.setattr(bridge_server_mod, "_AUTO_START_CLAIMED", False)
+        monkeypatch.setenv("ORIGIN_MCP_BRIDGE_PORT", "0")
+        for _ in range(2):
+            runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
+        assert len(starts) == 1 and starts[0].automatic and starts[0].is_running
+        assert not fixed.exists() and srv_a.is_running and srv_a.handshake_path.exists()
+        client = OriginBridgeClient(instances_dir=inst_dir, legacy_handshake_path=fixed)
+        assert impl.origin_status(client).instance_count == 2
+        assert impl.origin_status(client, target="B.opju").pid == os.getpid()
+        assert impl.origin_status(client, target="A.opju").pid == 1001
+        with pytest.raises(OriginMCPError) as err:
+            impl.origin_list_project(client)
+        assert err.value.code == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+
+        # Automatic-only installer deploys no Gallery/manual start entry.
+        assert not (res.app_dir / "toggle_bridge.py").exists()
+        assert starts[0].is_running and not dialogs
+        # Explicit RPC stop disconnects only that instance; repeating the hook
+        # in this process (for example a system recompile) cannot reconnect.
+        stopped = client.for_target(f"pid:{os.getpid()}").stop_bridge()
+        assert stopped["stopped"] is True
+        deadline = time.monotonic() + 3
+        while starts[0].handshake_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not starts[0].is_running and not starts[0].handshake_path.exists()
+        assert srv_a.is_running and srv_a.handshake_path.exists()
+        with pytest.raises(OriginMCPError) as unavailable:
+            impl.origin_list_project(client, target=f"pid:{os.getpid()}")
+        assert unavailable.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
+        runpy.run_path(str(res.app_dir / "autostart_bridge.py"), run_name="__main__")
+        assert len(starts) == 1
+
+    finally:
+        stop_bridge()
+        srv_a.stop()
+
+
+@pytest.mark.parametrize("mode", ["other_apps", "shared_apps", "locked", "replaced"])
+def test_uninstall_stops_only_bridges_in_the_verified_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    from origin_mcp import paths as paths_mod
+
+    shared_apps = mode == "shared_apps"
+
+    apps, uff = tmp_path / "Apps", tmp_path / "User Files"
+    other_apps = apps if shared_apps else tmp_path / "Other Apps"
+    other_uff = tmp_path / "Other Profile"
+    uff.mkdir()
+    other_uff.mkdir()
+    other_apps.mkdir(exist_ok=True)
+    ini = uff / "Origin.ini"
+    original = b"[Config]\nOgs1=UserEvent\n"
+    ini.write_bytes(original)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
+    monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    install_bridge_apps(apps, auto_start=True, origin_user_files=uff)
+    before = ini.read_bytes()
+
+    class ProfileRuntime(_ProjectMockRuntime):
+        def __init__(self, project: str, profile: Path, app_dir: Path) -> None:
+            super().__init__(project)
+            self.profile, self.app_dir = profile, app_dir
+
+        def eval_str(self, expr: str) -> str:
+            return {"%Y": str(self.profile), "%@A": str(self.app_dir)}.get(expr, "")
+
+    instances = tmp_path / "Temp" / "origin-mcp" / "instances"
+    a, _, _ = _start_mock_instance(
+        instances,
+        pid=30101,
+        project_path="A.opju",
+        runtime=ProfileRuntime("A.opju", uff, apps),
+        automatic=True,
+    )
+    b, _, _ = _start_mock_instance(
+        instances,
+        pid=30102,
+        project_path="B.opju",
+        runtime=ProfileRuntime("B.opju", other_uff, other_apps),
+        automatic=True,
+    )
+    try:
+        command = ["uninstall-bridge", "--apps-dir", str(apps), "--origin-user-files", str(uff)]
+        if mode in ("locked", "replaced"):
+            saved = a.handshake_path.read_bytes()
+            other_saved = b.handshake_path.read_bytes()
+            unlink = Path.unlink
+
+            def locked_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+                if path == a.handshake_path:
+                    raise PermissionError("Windows sharing violation")
+                unlink(path, *args, **kwargs)
+
+            with monkeypatch.context() as locked:
+                locked.setattr(Path, "unlink", locked_unlink)
+                assert cli_main(command) == 1
+                partial = json.loads(capsys.readouterr().err)
+                assert partial["failed_step"] == "running_bridges"
+                assert partial["stopped_pids"] == [30101]
+                assert partial["steps"]["startup_registration"] == "complete"
+                deadline = time.monotonic() + 3
+                while a.is_running and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert not a.is_running and a.handshake_path.read_bytes() == saved
+                assert b.is_running and b.handshake_path.read_bytes() == other_saved
+            if mode == "replaced":
+                replacement = json.loads(saved)
+                replacement["token"] = "e" * 64
+                a.handshake_path.write_text(json.dumps(replacement), encoding="utf-8")
+                new_bytes = a.handshake_path.read_bytes()
+                assert cli_main(command) == 1
+                failure = json.loads(capsys.readouterr().err)
+                assert "replaced" in failure["error"]["message"]
+                assert a.handshake_path.read_bytes() == new_bytes
+                assert b.handshake_path.read_bytes() == other_saved
+                # The replacement is unknown to the uninstall; simulated owner
+                # removes its own entry before retrying.
+                a.handshake_path.unlink()
+        rc = cli_main(command)
+        captured = capsys.readouterr()
+        if shared_apps:
+            assert rc == 1
+            err = json.loads(captured.err)
+            assert err["failed_step"] == "scope"
+            assert "shared Apps directory" in err["error"]["message"]
+            assert a.is_running and b.is_running and ini.read_bytes() == before
+            assert (apps / APP_NAME).is_dir()
+        else:
+            assert rc == 0, captured.err
+            report = json.loads(captured.out)
+            assert report["stopped_pids"] == [30101]
+            assert not (instances / "bridge-30101.json").exists()
+            assert (instances / "bridge-30102.json").exists()
+            assert b.is_running and ini.read_bytes() == original
+            assert not (apps / APP_NAME).exists()
+    finally:
+        a.stop()
+        b.stop()

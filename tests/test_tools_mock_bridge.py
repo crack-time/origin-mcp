@@ -12,9 +12,9 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 
+from _png import _make_minimal_png
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
-from origin_mcp.bridge.installer import _make_minimal_png
 from origin_mcp.bridge.server import OriginBridgeServer
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.labtalk import FIELD_SEP, SENTINEL, mm_to_page_units
@@ -941,6 +941,7 @@ def test_fastmcp_exposes_exact_12_tools_and_call_tool_error_boundary(
         if tool.name == "origin_status":
             assert "select" in props
             assert "clear_selection" in props
+            assert "stop_bridge" not in props
 
     # Real FastMCP call_tool success: list project with `|` in Long Names (H10)
     listing_resp = _call_mcp_tool(mcp, "origin_list_project", {})
