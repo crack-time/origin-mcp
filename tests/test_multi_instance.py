@@ -37,7 +37,7 @@ from origin_mcp.bridge_client import (
 )
 from origin_mcp.cli import build_parser
 from origin_mcp.cli import main as cli_main
-from origin_mcp.protocol import ErrorCode, HandshakeInfo, OriginMCPError
+from origin_mcp.protocol import BridgeResponse, ErrorCode, HandshakeInfo, OriginMCPError
 from origin_mcp.tools import implementations as impl
 from origin_mcp.tools.models import LabelSpec
 from test_floating_pill import _FakePillWin32Env
@@ -1235,13 +1235,11 @@ def test_discovery_retry_failure_details_and_for_target_skips_status(
         def _auth_fail(hs: HandshakeInfo, method: str, *args: Any, **kwargs: Any) -> Any:
             nonlocal auth_calls
             auth_calls += 1
-            return bridge_client_mod.BridgeResponse(
+            return BridgeResponse(
                 protocol_version=PROTOCOL_VERSION,
                 request_id="r1",
                 ok=False,
-                error=bridge_client_mod.OriginMCPError(
-                    ErrorCode.AUTH_FAILED, "bad token"
-                ).to_payload(),
+                error=OriginMCPError(ErrorCode.AUTH_FAILED, "bad token").to_payload(),
             )
 
         monkeypatch.setattr(client, "_raw_rpc", _auth_fail)

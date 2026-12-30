@@ -56,6 +56,18 @@ class _FakeRuntime:
     def eval_float(self, expr: str) -> float:
         return 42.5
 
+    def write_worksheet(
+        self,
+        *,
+        book_name: str,
+        columns: list[dict[str, Any]],
+        sheet_index: int | None = None,
+        sheet_name: str | None = None,
+        start_row: int = 1,
+        tail_policy: str = "clear_target_cols",
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
     def run_labtalk(
         self, script: str, *, capture_log: bool = True, read_only: bool = False
     ) -> dict[str, Any]:

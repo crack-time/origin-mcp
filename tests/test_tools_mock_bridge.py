@@ -1757,9 +1757,9 @@ def test_origin_edit_worksheet_bulk_write_and_sheet_validation(
     scripts_before = len(runtime.executed_scripts)
 
     # 1. Forwarding 821 rows across A:C by sheet_name produces zero LabTalk roundtrips.
-    xs = [i * 0.1 for i in range(821)]
-    ys = [i * 0.5 for i in range(821)]
-    zs = [i * 1.25 for i in range(821)]
+    xs: list[float | int | str | None] = [i * 0.1 for i in range(821)]
+    ys: list[float | int | str | None] = [i * 0.5 for i in range(821)]
+    zs: list[float | int | str | None] = [i * 1.25 for i in range(821)]
     res = impl.origin_edit_worksheet(
         client,
         book_name="Book24",
