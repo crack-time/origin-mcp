@@ -662,7 +662,8 @@ class LayerStyleSpec(BaseModel):
     On polar layers (``polar=True``), X controls the angular axis and Y controls the radial
     axis; per-axis overrides (``x_*`` / ``y_*``) keep angular and radial tick/label styling
     independent and never touch cartesian ``x2``/``y2`` spines.
-    Omitted or null polar tick directions preserve the corresponding major or minor ticks.
+    Polar styles preserve the layer's geometry units and scale mode. Omitted or null polar
+    tick directions and minor tick counts preserve the corresponding settings.
     """
 
     model_config = ConfigDict(extra="forbid")

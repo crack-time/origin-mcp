@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -942,6 +943,25 @@ class StrictMockOriginRuntime:
 
         # 6. Style layers completion sentinel
         if f"{SENTINEL}{_FS}STYLED" in script:
+            layers = self.graphs[self.active_window]["layers"]
+            active_layer = 1
+            fs_esc = re.escape(_FS)
+            for line in script.splitlines():
+                if selection := re.fullmatch(r"layer -s (\d+);", line):
+                    active_layer = int(selection[1])
+                if assignment := re.fullmatch(r"layer\.([xy])\.minorTicks = (\d+);", line):
+                    layers[active_layer][f"{assignment[1]}_minor"] = int(assignment[2])
+                if request := re.search(
+                    rf"MINORTICKS{fs_esc}(\d+){fs_esc}\$\(page\.active\){fs_esc}"
+                    r"\$\(layer\.([xy])\.minorTicks\)",
+                    line,
+                ):
+                    count = layers[active_layer][f"{request[2]}_minor"]
+                    logs.append(
+                        _FS.join(
+                            [SENTINEL, "MINORTICKS", request[1], str(active_layer), str(count)]
+                        )
+                    )
             logs.append(_FS.join([SENTINEL, "STYLED", self.active_window]))
 
         # 7. pfit2l stage 1
@@ -1403,6 +1423,9 @@ def test_all_12_tools_end_to_end_with_strict_mock(
     )
     assert styled.styled_layers == [1]
     assert all(c.lands_on_minor_tick for c in styled.corner_tick_checks)
+    style_script = runtime.executed_scripts[-1]
+    assert "layer.unit = 4;" in style_script and "layer.fixed = 1;" in style_script
+    assert "MINORTICKS" not in style_script
 
     # 8. origin_place_labels: H4 special chars (`;`, `-`, `//`, `"pfit2l"`) + isolated Stage 1
     scripts_before = len(runtime.executed_scripts)
@@ -2380,6 +2403,7 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
         ],
     )
     radial_only = runtime.executed_scripts[-1]
+    assert "layer.unit =" not in radial_only and "layer.fixed =" not in radial_only
     assert "layer.y.thickness = 0.8;" in radial_only
     assert "layer.y.ticks = 1;" in radial_only
     assert "layer.y.tickLength = 2.5;" in radial_only
@@ -2435,6 +2459,38 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
         script = runtime.executed_scripts[-1]
         commands = [line for line in script.splitlines() if ".ticks = " in line]
         assert commands == ([expected] if expected else [])
+        assert "layer.unit =" not in script and "layer.fixed =" not in script
+        assert "MINORTICKS" not in script
+
+    layer = runtime.graphs[res.short_name]["layers"][1]
+    radial_range = {"layer_index": 1, "polar": True, "y_from": 0, "y_to": 2.5, "y_inc": 1}
+    for fields, live_count, expected_count, lands in (
+        ({}, 2, 2, False),
+        ({"y_minor_ticks": None}, 2, 2, False),
+        ({"y_minor_ticks": 1}, 2, 1, True),
+        ({"y_minor_ticks": 0}, 2, 0, False),
+        ({}, "--", None, False),
+    ):
+        layer["y_minor"] = live_count
+        styled = impl.origin_style_layers(
+            client,
+            graph_name=res.short_name,
+            layers=[LayerStyleSpec.model_validate({**radial_range, **fields})],
+            check_corner_minor_ticks=True,
+        )
+        if expected_count is None:
+            assert styled.corner_tick_checks == []
+            assert "Y-axis: Skipped corner check" in styled.warnings[0]
+        else:
+            [check] = styled.corner_tick_checks
+            assert (check.minor_ticks, check.lands_on_minor_tick) == (expected_count, lands)
+            assert bool(styled.warnings) is not lands
+        script = runtime.executed_scripts[-1]
+        if fields.get("y_minor_ticks") is None:
+            assert "$(layer.y.minorTicks)" in script and "layer.y.minorTicks =" not in script
+        else:
+            assert "MINORTICKS" not in script
+            assert layer["y_minor"] == expected_count
     with pytest.raises(ValidationError, match=r"PolarAxisSpec\.angular_direction"):
         LayerStyleSpec(layer_index=1, polar=True, x_reverse=False)
     assert LayerStyleSpec(layer_index=1, x_reverse=False).x_reverse is False
@@ -2586,105 +2642,50 @@ def test_polar_bar_incomplete_readback_and_layout_guards(
 
     original_run = runtime.run_labtalk
 
-    # 2. Truncated/missing SCALE readback -> DATA_BINDING_MISMATCH.
-    def drop_scale(script: str, **kwargs: Any) -> dict[str, Any]:
-        out = dict(original_run(script, **kwargs))
-        out["log"] = "\n".join(ln for ln in out["log"].splitlines() if f"{_FS}SCALE{_FS}" not in ln)
-        return out
+    def rewrite_record(
+        kind: str, fields: slice | None, replacement: list[str]
+    ) -> Callable[..., dict[str, Any]]:
+        def run(script: str, **kwargs: Any) -> dict[str, Any]:
+            out = dict(original_run(script, **kwargs))
+            lines = []
+            for line in out["log"].splitlines():
+                parts = line.split(_FS)
+                if parts[:2] != [SENTINEL, kind]:
+                    lines.append(line)
+                elif fields is not None:
+                    parts[fields] = replacement
+                    lines.append(_FS.join(parts))
+            out["log"] = "\n".join(lines)
+            return out
 
-    with monkeypatch.context() as ctx:
-        ctx.setattr(runtime, "run_labtalk", drop_scale)
-        with pytest.raises(OriginMCPError) as exc_sc:
-            impl.origin_compose_figure(client, layers=[polar_layer])
-        assert exc_sc.value.code == ErrorCode.DATA_BINDING_MISMATCH
+        return run
+
+    for kind, fields, replacement, expected in (
+        ("SCALE", None, [], {"reason": "incomplete_scale_readback"}),
+        ("REFCIRCLE", None, [], {"reason": "incomplete_reference_circle_readback"}),
+        ("BIND", slice(6, None), [], {"reason": "incomplete_readback"}),
+        (
+            "REFCIRCLE",
+            slice(10, 11),
+            ["201"],
+            {"reason": "reference_circle_mismatch", "actual_native_plot_type": 201},
+        ),
+    ):
+        with monkeypatch.context() as ctx:
+            ctx.setattr(runtime, "run_labtalk", rewrite_record(kind, fields, replacement))
+            with pytest.raises(OriginMCPError) as exc:
+                impl.origin_compose_figure(client, layers=[polar_layer])
+        assert exc.value.code == ErrorCode.DATA_BINDING_MISMATCH
         assert any(
-            m["reason"] == "incomplete_scale_readback" for m in exc_sc.value.details["mismatches"]
+            expected.items() <= mismatch.items() for mismatch in exc.value.details["mismatches"]
         )
 
-    # 3. Missing REFCIRCLE readback -> DATA_BINDING_MISMATCH.
-    def drop_ref(script: str, **kwargs: Any) -> dict[str, Any]:
-        out = dict(original_run(script, **kwargs))
-        out["log"] = "\n".join(
-            ln for ln in out["log"].splitlines() if f"{_FS}REFCIRCLE{_FS}" not in ln
-        )
-        return out
-
     with monkeypatch.context() as ctx:
-        ctx.setattr(runtime, "run_labtalk", drop_ref)
-        with pytest.raises(OriginMCPError) as exc_rc:
-            impl.origin_compose_figure(client, layers=[polar_layer])
-        assert exc_rc.value.code == ErrorCode.DATA_BINDING_MISMATCH
-        assert any(
-            m["reason"] == "incomplete_reference_circle_readback"
-            for m in exc_rc.value.details["mismatches"]
-        )
-
-    # 4. Truncated sector BIND record -> DATA_BINDING_MISMATCH.
-    def truncate_bind(script: str, **kwargs: Any) -> dict[str, Any]:
-        out = dict(original_run(script, **kwargs))
-        fixed_lines = []
-        for ln in out["log"].splitlines():
-            if f"{_FS}BIND{_FS}" in ln:
-                fixed_lines.append(_FS.join(ln.split(_FS)[:6]))
-            else:
-                fixed_lines.append(ln)
-        out["log"] = "\n".join(fixed_lines)
-        return out
-
-    with monkeypatch.context() as ctx:
-        ctx.setattr(runtime, "run_labtalk", truncate_bind)
-        with pytest.raises(OriginMCPError) as exc_b:
-            impl.origin_compose_figure(client, layers=[polar_layer])
-        assert exc_b.value.code == ErrorCode.DATA_BINDING_MISMATCH
-        assert any(m["reason"] == "incomplete_readback" for m in exc_b.value.details["mismatches"])
-
-    # 5. Clamped radial_to from Origin surfaces a clear warning rather than silent drop.
-    def clamp_radial(script: str, **kwargs: Any) -> dict[str, Any]:
-        out = dict(original_run(script, **kwargs))
-        fixed_lines = []
-        for ln in out["log"].splitlines():
-            if f"{_FS}SCALE{_FS}" in ln:
-                parts = ln.split(_FS)
-                parts[7] = "5.0"  # y_to clamped from 4.0 to 5.0
-                fixed_lines.append(_FS.join(parts))
-            else:
-                fixed_lines.append(ln)
-        out["log"] = "\n".join(fixed_lines)
-        return out
-
-    with monkeypatch.context() as ctx:
-        ctx.setattr(runtime, "run_labtalk", clamp_radial)
+        ctx.setattr(runtime, "run_labtalk", rewrite_record("SCALE", slice(7, 8), ["5.0"]))
         warned = impl.origin_compose_figure(client, layers=[polar_layer])
         assert any("radial_to" in w for w in warned.warnings)
 
-    # 6. polar_bar accepts resolved native_plot_type 203 (template-driven PolarThetaRBar).
-    runtime.inject_plot_type = 203
-    try:
-        resolved_203 = impl.origin_compose_figure(client, layers=[polar_layer])
-        assert resolved_203.verified_bindings[0].native_plot_type == 203
-    finally:
-        runtime.inject_plot_type = None
-
-    # 7. Reference circle with wrong native_plot_type (!= 200) -> DATA_BINDING_MISMATCH.
-    def wrong_ref_type(script: str, **kwargs: Any) -> dict[str, Any]:
-        out = dict(original_run(script, **kwargs))
-        fixed_lines = []
-        for ln in out["log"].splitlines():
-            if f"{_FS}REFCIRCLE{_FS}" in ln:
-                parts = ln.split(_FS)
-                parts[10] = "201"
-                fixed_lines.append(_FS.join(parts))
-            else:
-                fixed_lines.append(ln)
-        out["log"] = "\n".join(fixed_lines)
-        return out
-
-    with monkeypatch.context() as ctx:
-        ctx.setattr(runtime, "run_labtalk", wrong_ref_type)
-        with pytest.raises(OriginMCPError) as exc_rct:
-            impl.origin_compose_figure(client, layers=[polar_layer])
-        assert exc_rct.value.code == ErrorCode.DATA_BINDING_MISMATCH
-        assert any(
-            m["reason"] == "reference_circle_mismatch" and m["actual_native_plot_type"] == 201
-            for m in exc_rct.value.details["mismatches"]
-        )
+    # The template can resolve to native plot type 203.
+    monkeypatch.setattr(runtime, "inject_plot_type", 203, raising=False)
+    resolved = impl.origin_compose_figure(client, layers=[polar_layer])
+    assert resolved.verified_bindings[0].native_plot_type == 203

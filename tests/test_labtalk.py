@@ -28,7 +28,6 @@ from origin_mcp.labtalk import (
     normalize_template_name,
     origin_color_to_hex,
     page_units_to_mm,
-    plot_kind_to_id,
     pt_to_curve_width,
     sanitize_labtalk_identifier,
     sanitize_template_name,
@@ -324,8 +323,6 @@ def test_structured_plot_kind_commands_and_bar_column_switches() -> None:
         "polar_bar": 230,
     }
     assert expected_ids == PLOT_TYPE_IDS
-    for kind, pid in expected_ids.items():
-        assert plot_kind_to_id(kind) == pid  # type: ignore[arg-type]
 
     assert line_style_to_code("solid") == 0
     assert line_style_to_code("dash") == 1

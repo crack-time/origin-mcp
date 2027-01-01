@@ -2769,8 +2769,7 @@ def origin_style_layers(
 
     fs = FIELD_SEP
     lines: list[str] = [*build_activate_window_lines(graph_name)]
-    corner_checks: list[CornerTickCheckResult] = []
-    warnings: list[str] = []
+    corner_requests: list[tuple[int, str, CornerTickCheckResult, bool]] = []
 
     def _polar_aware(
         layer_spec: LayerStyleSpec,
@@ -2794,8 +2793,11 @@ def origin_style_layers(
 
     for spec in layers:
         lines.append(f"layer -s {spec.layer_index};")
-        lines.append("layer.unit = 4;")
-        lines.append("layer.fixed = 1;")
+        # Keep the Cartesian sizing contract. Polar styles use points or axis data values
+        # and do not need to change the layer's geometry units or scaling mode.
+        if not spec.polar:
+            lines.append("layer.unit = 4;")
+            lines.append("layer.fixed = 1;")
         fields_set = spec.model_fields_set
 
         x_th = _polar_aware(spec, "x_thickness_pt", "box_thickness_pt")
@@ -2859,10 +2861,12 @@ def origin_style_layers(
             lines.append(f"layer.x.inc = {spec.x_inc:g};")
         if spec.y_inc is not None:
             lines.append(f"layer.y.inc = {spec.y_inc:g};")
-        if spec.x_minor_ticks is not None and (not spec.polar or "x_minor_ticks" in fields_set):
-            lines.append(f"layer.x.minorTicks = {spec.x_minor_ticks};")
-        if spec.y_minor_ticks is not None and (not spec.polar or "y_minor_ticks" in fields_set):
-            lines.append(f"layer.y.minorTicks = {spec.y_minor_ticks};")
+        x_count = spec.x_minor_ticks if not spec.polar or "x_minor_ticks" in fields_set else None
+        y_count = spec.y_minor_ticks if not spec.polar or "y_minor_ticks" in fields_set else None
+        if x_count is not None:
+            lines.append(f"layer.x.minorTicks = {x_count};")
+        if y_count is not None:
+            lines.append(f"layer.y.minorTicks = {y_count};")
         if spec.x_reverse is not None:
             lines.append(f"layer.x.reverse = {1 if spec.x_reverse else 0};")
 
@@ -2909,42 +2913,27 @@ def origin_style_layers(
             lines.append("if (exist(legend, 16) == 16) { label -r legend; }")
 
         if check_corner_minor_ticks:
-            if (
-                spec.x_from is not None
-                and spec.x_to is not None
-                and spec.x_inc is not None
-                and spec.x_minor_ticks is not None
+            for axis, axis_from, axis_to, inc, count in (
+                ("x", spec.x_from, spec.x_to, spec.x_inc, x_count),
+                ("y", spec.y_from, spec.y_to, spec.y_inc, y_count),
             ):
+                if axis_from is None or axis_to is None or inc is None:
+                    continue
+                if count is None and not spec.polar:
+                    continue
                 try:
-                    chk_x = validate_corner_minor_tick(
-                        axis_from=spec.x_from,
-                        axis_to=spec.x_to,
-                        inc=spec.x_inc,
-                        minor_ticks=spec.x_minor_ticks,
+                    # Validate the requested bounds before dispatch, even when the count is live.
+                    check = validate_corner_minor_tick(
+                        axis_from=axis_from, axis_to=axis_to, inc=inc, minor_ticks=count or 0
                     )
                 except ValueError as exc:
                     raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
-                corner_checks.append(chk_x)
-                if not chk_x.lands_on_minor_tick:
-                    warnings.append(f"Layer {spec.layer_index} X-axis: {chk_x.message}")
-            if (
-                spec.y_from is not None
-                and spec.y_to is not None
-                and spec.y_inc is not None
-                and spec.y_minor_ticks is not None
-            ):
-                try:
-                    chk_y = validate_corner_minor_tick(
-                        axis_from=spec.y_from,
-                        axis_to=spec.y_to,
-                        inc=spec.y_inc,
-                        minor_ticks=spec.y_minor_ticks,
+                if count is None:
+                    lines.append(
+                        f'type "{SENTINEL}{fs}MINORTICKS{fs}{len(corner_requests)}{fs}'
+                        f'$(page.active){fs}$(layer.{axis}.minorTicks)";'
                     )
-                except ValueError as exc:
-                    raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
-                corner_checks.append(chk_y)
-                if not chk_y.lands_on_minor_tick:
-                    warnings.append(f"Layer {spec.layer_index} Y-axis: {chk_y.message}")
+                corner_requests.append((spec.layer_index, axis, check, count is None))
 
     lines.append(f'type "{SENTINEL}{fs}STYLED{fs}%(page.name$)";')
     script = "\n".join(lines) + "\n"
@@ -2961,6 +2950,36 @@ def origin_style_layers(
             details={"graph_name": graph_name, "log": res.get("log", "")},
         )
     _assert_active_window_matches(styled_rec[1], graph_name, kind="graph")
+
+    live_counts: dict[tuple[int, int], int] = {}
+    for rec in records:
+        if len(rec) == 4 and rec[0] == "MINORTICKS":
+            request_index, layer_index, count = map(_record_int, rec[1:])
+            if (
+                request_index is not None
+                and layer_index is not None
+                and count is not None
+                and count >= 0
+            ):
+                live_counts[request_index, layer_index] = count
+
+    corner_checks: list[CornerTickCheckResult] = []
+    warnings: list[str] = []
+    for i, (layer_index, axis, check, needs_readback) in enumerate(corner_requests):
+        label = f"Layer {layer_index} {axis.upper()}-axis"
+        if needs_readback:
+            actual = live_counts.get((i, layer_index))
+            if actual is None:
+                warnings.append(
+                    f"{label}: Skipped corner check because minor tick count could not be read."
+                )
+                continue
+            check = validate_corner_minor_tick(
+                axis_from=check.axis_from, axis_to=check.axis_to, inc=check.inc, minor_ticks=actual
+            )
+        corner_checks.append(check)
+        if not check.lands_on_minor_tick:
+            warnings.append(f"{label}: {check.message}")
 
     return StyleLayersResult(
         graph_name=styled_rec[1],
