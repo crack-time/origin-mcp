@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import struct
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from mcp.types import TextContent
 from pydantic import ValidationError
 
 from _png import _make_minimal_png
+from origin_mcp import palettes as palettes_mod
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.server import OriginBridgeServer
@@ -24,12 +26,15 @@ from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.server import TOOL_NAMES, create_server
 from origin_mcp.tools import implementations as impl
 from origin_mcp.tools.models import (
+    ColormapSpec,
     ColumnMetadataSpec,
     CurveStyleSpec,
     DerivedColumnSpec,
+    HeatmapBindingSpec,
     LabelSpec,
     LayerComposeSpec,
     LayerStyleSpec,
+    PageResizeSpec,
     PlotBindingSpec,
     PolarAxisSpec,
     PolarReferenceCircleSpec,
@@ -2030,6 +2035,16 @@ def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
 
     fs = FIELD_SEP
     p = f"{SENTINEL}{fs}"
+    frame = f"{SENTINEL}FRAME_NONCE{fs}"
+    label_text = "\n".join(
+        [
+            'X "q" $(x)\tA<|OMCP|>B',
+            f"{p}LABELTEXT_BEGIN{fs}1{fs}Legend",
+            f"{p}LABELTEXT_END{fs}1{fs}XB",
+            f"{p}CMAP{fs}1{fs}FAKE.pal{fs}9{fs}9{fs}9{fs}9",
+            "Tail  ",
+        ]
+    )
     # 50x33 mm page in 1/600 in: 1181 x 780. Layer 1: left=12, top=6, width=33, height=20 mm.
     main_log = "\n".join(
         [
@@ -2042,20 +2057,19 @@ def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
             # XB sits below layer (top=27..31 mm) but INSIDE 33 mm page -> NOT out_of_bounds.
             f"{p}LABEL{fs}1{fs}XB{fs}5{fs}-1{fs}10{fs}0{fs}2",
             f"{p}LABELMETA{fs}1{fs}XB{fs}472{fs}638{fs}236{fs}94{fs}1{fs}0",
-            f"{p}LABELTEXT_BEGIN{fs}1{fs}XB",
-            'X "q" $(x)\tA<|OMCP|>B',
-            f"{p}CMAP{fs}1{fs}FAKE.pal{fs}9{fs}9{fs}9{fs}9",
-            f"{p}LABELTEXT_END{fs}1{fs}XB",
+            f"{frame}LABELTEXT_BEGIN{fs}1{fs}XB",
+            label_text,
+            f"{frame}LABELTEXT_END{fs}1{fs}XB",
             # YL clips past left edge of page (left=-8.5 mm) -> outside_page.
             f"{p}LABEL{fs}1{fs}YL{fs}-2{fs}2.5{fs}10{fs}90{fs}2",
             f"{p}LABELMETA{fs}1{fs}YL{fs}-200{fs}200{fs}100{fs}300{fs}1{fs}0",
             # Legend stays inside page (left=40..48 mm) but extends past layer right (45 mm).
             f"{p}LABEL{fs}1{fs}Legend{fs}9{fs}4{fs}8{fs}0{fs}0",
             f"{p}LABELMETA{fs}1{fs}Legend{fs}945{fs}200{fs}189{fs}200{fs}1{fs}1",
-            f"{p}LABELTEXT_BEGIN{fs}1{fs}Legend",
+            f"{frame}LABELTEXT_BEGIN{fs}1{fs}Legend",
             r"\l(1) Line 1",
             r"\l(2) Line 2",
-            f"{p}LABELTEXT_END{fs}1{fs}Legend",
+            f"{frame}LABELTEXT_END{fs}1{fs}Legend",
             # Legacy 8-field label with no LABELMETA/LABELTEXT stays backward-compatible.
             f"{p}LABEL{fs}1{fs}hdrA{fs}1{fs}4.5{fs}9{fs}0{fs}2",
             f"{p}INSPECT_END",
@@ -2076,6 +2090,8 @@ def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
         ]
     )
 
+    nonces: list[str] = []
+
     class _StubClient:
         def for_target(self, target: str | None = None) -> _StubClient:
             return self
@@ -2092,9 +2108,19 @@ def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
                 return {"ok": True, "log": vm_log, "active_window": "GraphHM"}
             if "PLOTSTYLE" in script:
                 return {"ok": True, "log": xy_log, "active_window": "GraphHM"}
-            return {"ok": True, "log": main_log, "active_window": "GraphHM"}
+            nonce = re.search(rf"{SENTINEL}([a-f0-9]{{32}}){re.escape(fs)}LABELTEXT_BEGIN", script)
+            assert nonce is not None
+            nonces.append(nonce[1])
+            return {
+                "ok": True,
+                "log": main_log.replace("FRAME_NONCE", nonce[1]).replace("\n", "\r\n"),
+                "active_window": "GraphHM",
+            }
 
     insp = impl.origin_inspect_graph(_StubClient(), graph_name="GraphHM")  # type: ignore[arg-type]
+    again = impl.origin_inspect_graph(_StubClient(), graph_name="GraphHM")  # type: ignore[arg-type]
+    assert insp == again
+    assert len(set(nonces)) == 2
     assert insp.complete is True
 
     cmap = insp.layers[0].colormap
@@ -2118,13 +2144,10 @@ def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:
     assert ds_xy.style.color_hex == "#2166AC"
     assert ds_xy.style.line_width_pt == pytest.approx(1.5)
     assert (ds_xy.style.line_style, ds_xy.style.symbol_shape) == (0, 2)
-    assert ds_xy.style.symbol_size_pt == pytest.approx(5.0)
+    assert ds_xy.style.symbol_size_raw == 5
 
     by_name = {lbl.name: lbl for lbl in insp.labels}
-    assert (
-        by_name["XB"].text
-        == f'X "q" $(x)\tA<|OMCP|>B\n{p}CMAP{fs}1{fs}FAKE.pal{fs}9{fs}9{fs}9{fs}9'
-    )
+    assert by_name["XB"].text == label_text
     assert by_name["XB"].frame_visible is False
     assert by_name["XB"].out_of_bounds is False
     assert by_name["XB"].bbox is not None and by_name["XB"].bbox.unit == "mm"
@@ -2689,3 +2712,170 @@ def test_polar_bar_incomplete_readback_and_layout_guards(
     monkeypatch.setattr(runtime, "inject_plot_type", 203, raising=False)
     resolved = impl.origin_compose_figure(client, layers=[polar_layer])
     assert resolved.verified_bindings[0].native_plot_type == 203
+
+
+def test_heatmap_compose_verifies_whole_sheet_binding(
+    mock_bridge_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, runtime, *_ = mock_bridge_env
+    expected_book = "FeDOS1"
+    vm_source = expected_book
+    scripts: list[str] = []
+
+    def run(script: str, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        scripts.append(script)
+        records: list[tuple[Any, ...]]
+        if "vmatrix __hm = VM4;" in script:
+            records = [("HEATMAP_SAMPLES", 1, 3, 2, -4, 0, 5)]
+        else:
+            assert "plotvm irng:=[FeDOS1]2! rowpos:=0 colpos:=0 format:=1 type:=105" in script
+            assert script.index("HEATMAP_SOURCE") < script.index("win -t p")
+            records = [
+                ("HEATMAP_SOURCE", 1, "Grid", 3, 2),
+                ("CREATED", "GraphHM"),
+                ("HEATMAP_BIND", 1, 105, "[??]!VM4", f"[{vm_source}]Grid!A"),
+                ("COMPOSED", "GraphHM", "", "/UNTITLED/", 1181, 780, 3, 1),
+            ]
+        return {"ok": True, "log": _phase_b_records(records), "active_window": "GraphHM"}
+
+    monkeypatch.setattr(runtime, "run_labtalk", run)
+    layers = [
+        LayerComposeSpec(
+            layer_index=1,
+            left_mm=8,
+            top_mm=5,
+            width_mm=30,
+            height_mm=20,
+            heatmap=HeatmapBindingSpec(book_short_name=expected_book, sheet_index=2),
+        )
+    ]
+    composed = impl.origin_compose_figure(client, layers=layers)
+    assert len(scripts) == 2
+    binding = composed.verified_bindings[0]
+    assert binding.native_plot_type == 105
+    assert binding.n_points == 6
+    assert [s.value for s in binding.matrix_samples] == [-4, 0, 5]
+    assert binding.vm_source is not None and binding.vm_source.sheet_index == 2
+    vm_source = "OtherBook"
+    with pytest.raises(OriginMCPError) as mismatch:
+        impl.origin_compose_figure(client, layers=layers)
+    assert mismatch.value.code == ErrorCode.DATA_BINDING_MISMATCH
+    assert mismatch.value.details["graph_name"] == "GraphHM"
+    assert mismatch.value.details["mismatches"][0]["reason"] == "heatmap_binding_readback"
+
+
+def _phase_b_records(rows: list[tuple[Any, ...]]) -> str:
+    return "\n".join(_FS.join(map(str, (SENTINEL, *row))) for row in rows)
+
+
+def test_heatmap_palette_preflight_and_verified_canvas_resize(
+    mock_bridge_env: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, runtime, *_ = mock_bridge_env
+    checked: list[str] = []
+    scripts: list[str] = []
+    mutation = "success"
+
+    def to_local(path: str) -> Path:
+        checked.append(path)
+        return tmp_path.joinpath(*PureWindowsPath(path).parts[1:])
+
+    monkeypatch.setattr(palettes_mod, "to_local_path", to_local)
+
+    def run(script: str, **kwargs: Any) -> dict[str, Any]:
+        scripts.append(script)
+        if "PALETTE_DIRS" in script:
+            assert kwargs["read_only"]
+            assert "layer.cmap.load" not in script
+            records: list[tuple[Any, ...]] = [("PALETTE_DIRS", r"C:\UFF", r"C:\Program")]
+        elif mutation == "wrong_plot":
+            records = [("CMAP_TARGET_ERROR", 1, 2, 202, 1)]
+        else:
+            assert "layer.x.ticks =" not in script
+            assert script.index("layer.fixed = 1;") < script.index("page.width =")
+            assert script.index("page.kar = 0;") < script.index("page.height =")
+            assert "doc -uw" not in script
+            match = re.search(r'layer\.cmap\.load\("([^"]+)"\)', script)
+            assert match is not None
+            assert script.index("layer.cmap.SetLevels(1);") < match.start()
+            assert to_local(match[1]).is_file()
+            applied = match[1]
+            records = [
+                ("CMAP_APPLIED", 1, 2, applied, -3, 3, 9, 1),
+                ("STYLE_LAYER_DONE", 1),
+                ("RESIZE_LAYER_BEFORE", 1, 11, 4, 26, 22, 9, 10),
+                ("RESIZE_LABEL_BEFORE", 1, "XB", 0, -1, 100, 600, 200, 100, 10),
+            ]
+            if mutation != "aborted":
+                records.extend(
+                    [
+                        ("RESIZE_PAGE", 1181, 780, 3, 1),
+                        ("RESIZE_LAYER_AFTER", 1, 11, 4, 26, 22, 9, 10),
+                        ("RESIZE_LABEL_AFTER", 1, "XB", 0, -1.2, 100, 600, 200, 100, 10),
+                        ("STYLED", "Graph1"),
+                    ]
+                )
+        return {
+            "ok": mutation != "aborted" or "PALETTE_DIRS" in script,
+            "log": _phase_b_records(records),
+            "active_window": "Graph1",
+        }
+
+    monkeypatch.setattr(runtime, "run_labtalk", run)
+    with pytest.raises(OriginMCPError, match="was not found"):
+        impl.origin_style_layers(
+            client,
+            graph_name="Graph1",
+            layers=[
+                LayerStyleSpec(
+                    layer_index=1, colormap=ColormapSpec(plot_index=2, palette="Missing.pal")
+                )
+            ],
+        )
+    assert len(scripts) == 1
+    assert checked[-2:] == [r"C:\UFF\Palettes\Missing.pal", r"C:\Program\Palettes\Missing.pal"]
+
+    mutation = "wrong_plot"
+    with pytest.raises(OriginMCPError) as wrong_plot:
+        impl.origin_style_layers(
+            client,
+            graph_name="Graph1",
+            layers=[LayerStyleSpec(layer_index=1, colormap=ColormapSpec(plot_index=2, zmin=-3))],
+        )
+    assert wrong_plot.value.details["native_plot_type"] == 202
+
+    layers = [
+        LayerStyleSpec(
+            layer_index=1,
+            colormap=ColormapSpec(
+                plot_index=2,
+                diverging_stops=("#2166AC", "#FFFFFF", "#B2182B"),
+                zmin=-3,
+                zmax=3,
+                num_major_levels=9,
+                num_minor_levels=1,
+            ),
+        )
+    ]
+    page = PageResizeSpec(width_mm=50, height_mm=33)
+    mutation = "aborted"
+    with pytest.raises(OriginMCPError) as partial:
+        impl.origin_style_layers(client, graph_name="Graph1", layers=layers, page_size=page)
+    assert partial.value.details["completed_layers"] == [1]
+    assert partial.value.details["canvas_resized"] is False
+
+    mutation = "success"
+    result = impl.origin_style_layers(client, graph_name="Graph1", layers=layers, page_size=page)
+    assert len(scripts) == 6
+    assert result.page_width_mm == pytest.approx(50, abs=0.022)
+    assert result.page_height_mm == pytest.approx(33, abs=0.022)
+    assert result.label_drifts[0].changes == {"y": (-1, -1.2)}
+    assert result.colormap_applied[1].palette_exists
+    (pal,) = (tmp_path / "UFF" / "Palettes").glob("*.pal")
+    data = pal.read_bytes()
+    assert len(data) == 1052
+    assert data[:24] == struct.pack("<4sI4s4sIHH", b"RIFF", 1044, b"PAL ", b"data", 1032, 768, 256)
+    assert data[24:28] == bytes.fromhex("21 66 ac 00")
+    assert data[536:540] == bytes.fromhex("ff ff ff 00")
+    assert data[-8:] == bytes.fromhex("b2 18 2b 00 00 00 00 00")

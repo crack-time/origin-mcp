@@ -10,8 +10,8 @@ Field-verified reference for `origin-mcp` on OriginPro 2027 (`10.40`). All entri
 | 2 | Cross-book indexed cell assignment | `[BookA]1!col($(cc))[$(rr)] = [BookB]1!col($(cc))[$(rr)];` silently no-ops. | **Static guard `LT016` (hard block):** Assign via range column vectors (`range rsrc = [BookB]1!$(cc); range rdst = [BookA]1!$(cc); rdst = rsrc;`) or use `origin_edit_worksheet`. Single-book self-copies are allowed. |
 | 3 | `layer -e <non-%C>` | `layer -e VM3;` or `layer -e 2;` silently no-ops while returning `ok=True`. | **Static guard `LT017` (hard block):** `layer -e` only accepts `%C` (`layer.plot = <index>; layer -e %C;`). **Important:** `layer -e %C` **erases/removes** the active plot from the layer — it does *not* refresh a virtual-matrix plot. To update heatmap cell values, edit the backing workbook in place (Origin updates VM cells automatically). |
 | 4 | `plotvm ... type:=image` (`220` vs `105`) | `plotvm ... type:=image ogl:=<new>` creates plot type `220` (image plot) rather than `105` (heatmap); existing-layer targeting is reported in field feedback to behave similarly. Templates can also override `type:=` (`template:=cmap` produces `204`; omitting `type:=` with `template:=heatmap` defaults to `226` contour). | **Docs + explicit `type:=105`:** Always pass explicit `type:=105` when creating a heatmap with `plotvm`, and verify `native_plot_type == 105` via `origin_inspect_graph`. |
-| 5 | Missing `.pal` returns `ok=True` | Both `layer.cmap.palette$ = "missing.pal"` and `layer.cmap.load("<missing>")` return `ok=True` and echo the bogus string silently. | **Docs (runtime preflight planned in Phase B):** Verify `.pal` existence under `<OriginProgram>\Palettes\` (`system.path.program$ + "Palettes\\"`) or `<UserFiles>\Palettes\` (`%YPalettes\\`) before applying. |
-| 6 | Built-in `RedWhiteBlue.PAL` order & 1048 vs 1052-byte RIFF `.PAL` | Origin 2027's built-in `RedWhiteBlue.PAL` runs **blue → red → white** (`#0000FF` → `#FA160C` → `#FFFFFF`), *not* blue → white → red. Standard 1048-byte Microsoft RIFF `.PAL` files lack the 4-byte Origin trailer. | **Docs (diverging generator planned in Phase B):** Mirror the 1052-byte layout verified below when generating 3-stop diverging palettes (`Blue → White → Red`). |
+| 5 | Missing `.pal` returns `ok=True` | Both `layer.cmap.palette$ = "missing.pal"` and `layer.cmap.load("<missing>")` can echo a path that does not exist. | [Structured palette styling](typed-plotting.md#heatmaps-and-colormaps) checks the target Origin palette directories before dispatching an edit. |
+| 6 | Built-in `RedWhiteBlue.PAL` order and RIFF trailer | Origin 2027's built-in `RedWhiteBlue.PAL` runs blue → red → white (`#0000FF` → `#FA160C` → `#FFFFFF`). The 1048-byte RIFF variant omits the four-byte trailer. | Use the structured three-stop generator for a 1052-byte PAL with an explicit midpoint. |
 
 ## Verified LabTalk Readback Facts (OriginPro 2027 `10.40`)
 
@@ -36,7 +36,7 @@ Field-verified reference for `origin-mcp` on OriginPro 2027 (`10.40`). All entri
 - `-w`: line width in `1/500 pt` (`750` = `1.5 pt`).
 - `-d`: line style integer.
 - `-k`: symbol shape integer.
-- `-z`: symbol size integer.
+- `-z` returns a native integer. Inspection exposes `symbol_size_raw`.
 
 ### Graphic Objects (`XB`, `YL`, `Legend`, `ColorScale`) & Units
 - Inside `doc -e G`: `XB`, `YL`, `XT`, `YR`, and `Legend` report `%B.type == 0`; `ColorScale` objects (`3DCOLOR`, `SPECTRUM1`) report `%B.type == 3`.
@@ -51,3 +51,10 @@ Field-verified reference for `origin-mcp` on OriginPro 2027 (`10.40`). All entri
 - **1052-byte variant** (e.g. `RedWhiteBlue.PAL`, `Blue.PAL`, `Rainbow.pal`): `riff_size = 1044`, `data_size = 1032`, plus 4 trailing bytes (`00 00 00 00` for `RedWhiteBlue.PAL`/`Blue.PAL`; `53 56 56 53` for `Rainbow.pal`).
 - **1048-byte variant** (e.g. `BuRdYl.pal`, `Fire.pal`): `riff_size = 1040`, `data_size = 1028`, no trailing bytes.
 - Verified `RedWhiteBlue.PAL` stops: `[0]=#0000FF`, `[127]=#FA170C`, `[128]=#FA160C`, `[255]=#FFFFFF`.
+- An OriginPro 2027 test loaded the same three-stop RGB table in both formats.
+  The 1048-byte file rendered its middle band purple (`#6A3F6B`), and the 1052-byte
+  file rendered it near white (`#FEFDFD`). After a noninteractive OPJU save and
+  reopen with the 1052-byte file moved away, the rendered pixels matched exactly.
+  Origin retained the original path in palette metadata, and the saved plot
+  retained its colors. The generated file remains available in the User Files
+  Folder for reuse.

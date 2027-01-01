@@ -822,6 +822,8 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
     inst_dir.mkdir(parents=True)
     legacy_hs = tmp_path / "origin-mcp" / "bridge.json"
 
+    # Both mock transports advertise the wire-compatible 0.5.0 runtime.
+    monkeypatch.setattr(bridge_server_mod, "BRIDGE_VERSION", "0.5.0")
     s1, _, _ = _start_mock_instance(inst_dir, pid=9501, project_path=r"D:\exp\projA.opju")
     s2, _, _ = _start_mock_instance(
         inst_dir,
@@ -897,11 +899,14 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert doc["pruned_stale_count"] == 1
         assert not stale_hs.exists()
         assert any("Legacy Origin bridge v0.1.0" in w for w in doc["warnings"])
+        assert any("v0.5.0 on pid:9501" in w and "optional" in w for w in doc["warnings"])
         # The actual legacy launch settings produce an actionable migration warning.
         monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(s1.handshake_path))
         assert cli_main(["doctor"]) == 0
         pinned_doc = json.loads(capsys.readouterr().out)
         assert pinned_doc["pinned_handshake_mode"]
+        assert pinned_doc["bridge_heartbeat"]["bridge_version"] == "0.5.0"
+        assert any("v0.5.0 on pid:9501" in w and "optional" in w for w in pinned_doc["warnings"])
         assert any(
             "--handshake" in warning and "ORIGIN_MCP_BRIDGE_HANDSHAKE" in warning
             for warning in pinned_doc["warnings"]

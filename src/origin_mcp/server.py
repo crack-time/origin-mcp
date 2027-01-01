@@ -23,6 +23,7 @@ from origin_mcp.tools.models import (
     LayerComposeSpec,
     LayerStyleSpec,
     MergeDirection,
+    PageResizeSpec,
     PfitMargin,
     RowRangeSpec,
     TailPolicy,
@@ -176,7 +177,7 @@ def create_server(
         fit_page: bool = False,
         target: str | None = None,
     ) -> dict[str, Any]:
-        """Compose native XY, univariate (histogram/box), and pre-binned polar bar plots."""
+        """Compose native XY, histogram, box, polar bar, and virtual-matrix heatmap layers."""
         return _execute_tool(
             lambda: impl.origin_compose_figure(
                 bridge_client,
@@ -192,17 +193,19 @@ def create_server(
     @mcp.tool()
     def origin_style_layers(
         graph_name: str,
-        layers: list[LayerStyleSpec],
+        layers: list[LayerStyleSpec] | None = None,
         check_corner_minor_ticks: bool = False,
         target: str | None = None,
+        page_size: PageResizeSpec | None = None,
     ) -> dict[str, Any]:
-        """Apply publication styling (pt widths, #RRGGBB colors, closed box, outward ticks)."""
+        """Style layers and heatmap colormaps, or resize the canvas while preserving font sizes."""
         return _execute_tool(
             lambda: impl.origin_style_layers(
                 bridge_client,
                 graph_name=graph_name,
-                layers=layers,
+                layers=layers or [],
                 check_corner_minor_ticks=check_corner_minor_ticks,
+                page_size=page_size,
                 target=target,
             )
         )

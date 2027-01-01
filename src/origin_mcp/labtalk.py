@@ -747,7 +747,7 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
     label_pos_lines: list[int] = []
     layer_size_lines: list[int] = []
 
-    for lineno, (code, masked, _, _) in enumerate(lines, start=1):
+    for lineno, (code, masked, _, debug) in enumerate(lines, start=1):
         if not code and lineno not in unsafe_height_lines:
             continue
 
@@ -952,7 +952,18 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
                     )
                 )
 
-        for layer_e_m in _LAYER_E_NON_PCTC_RE.finditer(masked):
+        # Origin accepts the -e argument on the following line. Only append
+        # that first argument, since the next line has its own lint pass.
+        layer_e_code = masked
+        if (
+            not debug
+            and lineno < len(lines)
+            and not lines[lineno].debug
+            and re.search(r"(?:^|[;\s{])layer\s+-e\s*$", masked, re.IGNORECASE)
+            and (argument := re.match(r"\s*([^\s;})]+)", lines[lineno].masked))
+        ):
+            layer_e_code += f" {argument[1]}"
+        for layer_e_m in _LAYER_E_NON_PCTC_RE.finditer(layer_e_code):
             bad_target = layer_e_m.group(1)
             issues.append(
                 LabTalkLintIssue(
@@ -1164,9 +1175,10 @@ def build_list_project_script(
     )
 
 
-def build_inspect_graph_script(graph_name: str) -> str:
+def build_inspect_graph_script(graph_name: str, *, label_nonce: str = "") -> str:
     """Build LabTalk script for deep readback of a graph's layers, datasets, and text labels."""
     fs = FIELD_SEP
+    frame = f"{SENTINEL}{label_nonce}{fs}"
     act = "\n".join(build_activate_window_lines(graph_name))
     cmap_cond = " || ".join(f"__pt == {pt}" for pt in sorted(COLORMAP_PLOT_TYPES))
     return (
@@ -1224,9 +1236,9 @@ def build_inspect_graph_script(graph_name: str) -> str:
         f'$(%B.fsize){fs}$(%B.rotate){fs}$(%B.attach)";\n'
         f'            type "{SENTINEL}{fs}LABELMETA{fs}$(__li){fs}%(__lbn$){fs}$(%B.left){fs}'
         f'$(%B.top){fs}$(%B.width){fs}$(%B.height){fs}$(%B.font){fs}$(%B.background)";\n'
-        f'            type "{SENTINEL}{fs}LABELTEXT_BEGIN{fs}$(__li){fs}%(__lbn$)";\n'
+        f'            type "{frame}LABELTEXT_BEGIN{fs}$(__li){fs}%(__lbn$)";\n'
         "            type __lbt$;\n"
-        f'            type "{SENTINEL}{fs}LABELTEXT_END{fs}$(__li){fs}%(__lbn$)";\n'
+        f'            type "{frame}LABELTEXT_END{fs}$(__li){fs}%(__lbn$)";\n'
         "        }\n"
         "    }\n"
         "    }\n"
