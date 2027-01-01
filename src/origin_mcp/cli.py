@@ -151,6 +151,21 @@ def _parse_version_tuple(version: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+def _bridge_upgrade_warning(version: str, instance: str) -> str | None:
+    current = _parse_version_tuple(version)
+    if current >= _parse_version_tuple(BRIDGE_VERSION):
+        return None
+    if current >= (0, 5, 0):
+        return (
+            f"Origin Bridge v{version} on {instance} is wire-compatible. Upgrading to "
+            f"v{BRIDGE_VERSION} is optional. Follow the installation instructions to upgrade."
+        )
+    return (
+        f"Legacy Origin bridge v{version} detected on {instance}. "
+        f"Follow the v{BRIDGE_VERSION} installation instructions and reopen Origin."
+    )
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     hs = _resolve_cli_path(args.handshake) if args.handshake else None
     client = OriginBridgeClient(handshake_path=hs)
@@ -227,11 +242,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             report["origin_status"] = st.model_dump(mode="json")
             report["instance_count"] = st.instance_count
             report["instances"] = [item.model_dump(mode="json") for item in st.instances]
-            if _parse_version_tuple(hb.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
-                warnings.append(
-                    f"Legacy Origin bridge v{hb.bridge_version} detected (pid:{hb.pid}); "
-                    "follow the v0.5.1 installation instructions and reopen Origin."
-                )
+            if warning := _bridge_upgrade_warning(hb.bridge_version, f"pid:{hb.pid}"):
+                warnings.append(warning)
             report["healthy"] = bool(st.connected and st.ui_healthy)
         except OriginMCPError as exc:
             report["error"] = exc.to_dict()
@@ -263,12 +275,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         return 1
 
     for inst in disc.instances:
-        if _parse_version_tuple(inst.bridge_version) < _parse_version_tuple(BRIDGE_VERSION):
-            warnings.append(
-                f"Legacy Origin bridge v{inst.bridge_version} detected on {inst.instance_id} "
-                f"({inst.project_name}); follow the v0.5.1 installation instructions and reopen "
-                "that Origin instance for automatic startup."
-            )
+        if warning := _bridge_upgrade_warning(
+            inst.bridge_version, f"{inst.instance_id} ({inst.project_name})"
+        ):
+            warnings.append(warning)
         if inst.heartbeat.ui_blocked:
             warnings.append(
                 f"Origin instance {inst.instance_id} ({inst.project_name}) UI thread is blocked"

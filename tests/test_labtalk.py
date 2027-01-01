@@ -277,6 +277,7 @@ def test_lt016_lt017_guards_and_inspect_cmap_gate() -> None:
         "layer -e $(pi);",
         "layer -e %(__vm);",
         "layer -e %C_other;",
+        "layer -e\nVM3;",
         "{layer -e 1;",
     ):
         assert {i.rule_id for i in check_labtalk_safety(bad)} == {"LT017"}, bad
@@ -292,6 +293,7 @@ def test_lt016_lt017_guards_and_inspect_cmap_gate() -> None:
         "range rsrc = [BookB]1!$(cc); range rdst = [BookA]1!$(cc); rdst = rsrc;",
         "[BookA]1!col(1)[1] == [BookB]1!col(1)[1];",
         "layer -e %C;",
+        "layer -e\n%C;",
         "layer.plot = 2; layer -e %c;",
         "{layer -e %C}",
         "layer -e;",

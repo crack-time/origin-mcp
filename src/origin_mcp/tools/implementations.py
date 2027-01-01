@@ -21,6 +21,7 @@ from origin_mcp.bridge_client import (
     match_target,
 )
 from origin_mcp.labtalk import (
+    COLORMAP_PLOT_TYPES,
     FIELD_SEP,
     PLOT_TYPE_IDS,
     POLAR_BAR_TEMPLATE,
@@ -44,6 +45,7 @@ from origin_mcp.labtalk import (
     compute_physical_offset_y,
     curve_width_to_pt,
     escape_labtalk_string,
+    mm_to_page_units,
     normalize_template_name,
     origin_color_to_hex,
     page_units_to_mm,
@@ -52,6 +54,7 @@ from origin_mcp.labtalk import (
     tick_mode_to_bitmask,
     validate_corner_minor_tick,
 )
+from origin_mcp.palettes import diverging_palette, resolve_palette, store_palette
 from origin_mcp.paths import (
     _safe_filename,
     default_preview_dir,
@@ -66,6 +69,7 @@ from origin_mcp.protocol import ErrorCode, OriginMCPError
 from origin_mcp.tools.models import (
     BoundingBox,
     ColormapInfo,
+    ColormapSpec,
     ColumnDesignation,
     ColumnEndpointSample,
     ColumnMetadataSpec,
@@ -79,6 +83,7 @@ from origin_mcp.tools.models import (
     GraphLabelInfo,
     GraphSummary,
     ImportTableResult,
+    LabelDriftWarning,
     LabelSpec,
     LayerComposeSpec,
     LayerInfo,
@@ -88,6 +93,7 @@ from origin_mcp.tools.models import (
     MergeDirection,
     MergeGraphsResult,
     OriginInstanceSummary,
+    PageResizeSpec,
     PfitMargin,
     PlacedLabelVerification,
     PlaceLabelsResult,
@@ -155,36 +161,46 @@ _EXPECTED_NATIVE_PLOT_IDS: dict[PlotKind, frozenset[int]] = {
 
 
 def _parse_sentinel_records(log_text: str) -> list[list[str]]:
-    """Extract all ``__OMCP__<|OMCP|>...`` structured records from captured LabTalk output.
+    """Extract structured records from captured LabTalk output."""
+    return _parse_readback(log_text)[0]
 
-    Skips raw payload lines inside ``LABELTEXT_BEGIN``..``LABELTEXT_END`` blocks so literal
-    sentinel text inside a graph label cannot spoof a record.
-    """
+
+def _parse_readback(
+    log_text: str, *, label_nonce: str | None = None
+) -> tuple[list[list[str]], dict[tuple[int, str], str]]:
+    """Read records and opaque label frames, discarding incomplete label payloads."""
     records: list[list[str]] = []
+    texts: dict[tuple[int, str], str] = {}
     prefix = f"{SENTINEL}{FIELD_SEP}"
-    begin_prefix = f"{prefix}LABELTEXT_BEGIN{FIELD_SEP}"
-    end_prefix = f"{prefix}LABELTEXT_END{FIELD_SEP}"
-    in_label_text: tuple[int, str] | None = None
-    for raw_line in log_text.splitlines():
-        line = raw_line.strip(" \t\r\n")
-        if in_label_text is not None:
-            if line.startswith(end_prefix):
-                parts = line.split(FIELD_SEP)
-                if len(parts) >= 4 and (_record_int(parts[2]), parts[3]) == in_label_text:
-                    in_label_text = None
-                    records.append(parts[1:])
+    frame = f"{SENTINEL}{label_nonce}{FIELD_SEP}"
+    begin_prefix = f"{frame}LABELTEXT_BEGIN{FIELD_SEP}"
+    end_prefix = f"{frame}LABELTEXT_END{FIELD_SEP}"
+    active_key: tuple[int, str] | None = None
+    end_marker = ""
+    payload: list[str] = []
+    for raw_line in log_text.split("\n"):
+        line = raw_line.removesuffix("\r")
+        if active_key is not None:
+            if line == end_marker:
+                texts[active_key] = "\n".join(payload)
+                active_key = None
+                payload.clear()
+            else:
+                payload.append(line)
             continue
+        if label_nonce is not None and line.startswith(begin_prefix):
+            key = line[len(begin_prefix) :]
+            index, _, name = key.partition(FIELD_SEP)
+            layer_index = _record_int(index)
+            if layer_index is not None and layer_index >= 1 and name:
+                active_key = (layer_index, name)
+                end_marker = end_prefix + key
+            continue
+        line = line.strip(" \t\r")
         idx = line.find(prefix)
-        if idx < 0:
-            continue
-        sliced = line[idx:]
-        parts = sliced.split(FIELD_SEP)
-        if sliced.startswith(begin_prefix) and len(parts) >= 4:
-            li = _record_int(parts[2])
-            if li is not None and li >= 1:
-                in_label_text = (li, parts[3])
-        records.append(parts[1:])
-    return records
+        if idx >= 0:
+            records.append(line[idx + len(prefix) :].split(FIELD_SEP))
+    return records, texts
 
 
 def _run_and_check(
@@ -827,35 +843,6 @@ _RANGE_BOOK_SHEET_RE = re.compile(
 _LABEL_BOUNDS_TOL_MM = 0.5
 
 
-def _parse_label_texts(log_text: str) -> dict[tuple[int, str], str]:
-    """Extract multiline ``LABELTEXT_BEGIN``..``LABELTEXT_END`` blocks keyed by (layer, name)."""
-    begin_prefix = f"{SENTINEL}{FIELD_SEP}LABELTEXT_BEGIN{FIELD_SEP}"
-    end_prefix = f"{SENTINEL}{FIELD_SEP}LABELTEXT_END{FIELD_SEP}"
-    texts: dict[tuple[int, str], str] = {}
-    active_key: tuple[int, str] | None = None
-    buf: list[str] = []
-    for raw_line in log_text.splitlines():
-        stripped = raw_line.strip(" \t\r\n")
-        if stripped.startswith(begin_prefix):
-            parts = stripped.split(FIELD_SEP)
-            if len(parts) >= 4:
-                li = _record_int(parts[2])
-                if li is not None and li >= 1:
-                    active_key = (li, parts[3])
-                    buf = []
-                    continue
-        if stripped.startswith(end_prefix) and active_key is not None:
-            parts = stripped.split(FIELD_SEP)
-            if len(parts) >= 4 and (_record_int(parts[2]), parts[3]) == active_key:
-                texts[active_key] = "\n".join(buf)
-                active_key = None
-                buf = []
-                continue
-        if active_key is not None:
-            buf.append(raw_line.rstrip("\r"))
-    return texts
-
-
 def _split_range_book_sheet(raw: str) -> tuple[str | None, str | None]:
     """Return ``(book_short_name, sheet_name)`` when *raw* names a real backing workbook."""
     cleaned = raw.strip()
@@ -900,8 +887,7 @@ def _parse_plot_style_record(
         else None,
         line_style=_record_int(rec[5]),
         symbol_shape=_record_int(rec[6]),
-        # Raw `get __dp -z` value (units not confirmed as pt on OriginPro 2027).
-        symbol_size_pt=_optional_float(rec[7]),
+        symbol_size_raw=_record_int(rec[7]),
     )
 
 
@@ -968,13 +954,13 @@ def origin_inspect_graph(
 ) -> GraphInspection:
     """Inspect a graph's exact physical layer geometry, axis ticks, plotted datasets, and labels."""
     bound = client.for_target(target)
-    script = build_inspect_graph_script(graph_name)
+    label_nonce = uuid.uuid4().hex
+    script = build_inspect_graph_script(graph_name, label_nonce=label_nonce)
     res = _run_and_check(
         bound, script, capture_log=True, read_only=True, operation="origin_inspect_graph"
     )
     raw_log = str(res.get("log") or "")
-    records = _parse_sentinel_records(raw_log)
-    label_texts = _parse_label_texts(raw_log)
+    records, label_texts = _parse_readback(raw_log, label_nonce=label_nonce)
 
     page_info: dict[str, Any] | None = None
     layers: list[LayerInfo] = []
@@ -2067,6 +2053,96 @@ def origin_edit_worksheet(
 # ---------------------------------------------------------------------------
 
 
+def _parse_heatmap_binding(
+    spec: LayerComposeSpec, source: list[str], binding: list[str], samples: list[str]
+) -> PlottedDatasetInfo | None:
+    heatmap = spec.heatmap
+    assert heatmap is not None
+    if len(source) != 5 or len(binding) != 5 or len(samples) != 7:
+        return None
+    book, sheet = _split_range_book_sheet(binding[4])
+    rows, cols = map(_record_int, samples[2:4])
+    if (
+        _record_int(binding[2]) != 105
+        or not binding[3].startswith("[??]!")
+        or book is None
+        or book.casefold() != heatmap.book_short_name.casefold()
+        or sheet is None
+        or sheet.casefold() != source[2].casefold()
+        or rows is None
+        or cols is None
+        or rows < 1
+        or cols < 1
+        or (rows, cols) != tuple(map(_record_int, source[3:5]))
+    ):
+        return None
+    points = rows * cols
+    positions: tuple[Literal["first", "mid", "last"], ...] = ("first", "mid", "last")
+    return PlottedDatasetInfo(
+        layer_index=spec.layer_index,
+        plot_index=1,
+        requested_plot_kind="heatmap",
+        native_plot_type=105,
+        x_dataset="",
+        y_dataset="",
+        book_short_name=book,
+        x_col="",
+        y_col="",
+        n_points=points,
+        data_kind="matrix",
+        source_range=binding[3],
+        z_range=binding[4],
+        matrix_rows=rows,
+        matrix_columns=cols,
+        matrix_samples=[
+            MatrixSample(position=pos, index=index, value=_optional_float(raw))
+            for pos, index, raw in zip(
+                positions, (1, (points + 1) // 2, points), samples[4:], strict=True
+            )
+        ],
+        vm_source=VirtualMatrixSourceInfo(
+            vm_name=binding[3].split("!", 1)[1],
+            book_short_name=book,
+            sheet_name=sheet,
+            sheet_index=heatmap.sheet_index,
+            data_range=binding[4],
+            resolved=True,
+        ),
+    )
+
+
+def _composed_heatmap_samples(
+    bound: OriginBridgeClient, graph_name: str, bindings: Sequence[list[str]]
+) -> list[list[str]]:
+    """A VM declaration needs its literal name after Origin creates the plot."""
+    fs = FIELD_SEP
+    lines = _style_graph_lines(graph_name, [])
+    for rec in bindings:
+        if len(rec) != 5 or _record_int(rec[2]) != 105 or not rec[3].startswith("[??]!"):
+            continue
+        li = _record_int(rec[1])
+        if li is None or li < 1:
+            continue
+        vm = sanitize_labtalk_identifier(rec[3].split("!", 1)[1], field_name="virtual_matrix_name")
+        lines += [
+            f"layer -s {li};",
+            "range -w __hm_check = 1;",
+            'string __hm_actual$ = "%(__hm_check)";',
+            f'if (__hm_actual.CompareNoCase("[??]!{vm}") == 0) {{',
+            f"    vmatrix __hm = {vm};",
+            "    int __hmn = __hm.nrows * __hm.ncols;",
+            "    int __hmmid = max(1,int((__hmn+1)/2));",
+            f'    type "{SENTINEL}{fs}HEATMAP_SAMPLES{fs}{li}{fs}'
+            f"$(__hm.nrows){fs}$(__hm.ncols){fs}$(__hm[1]){fs}"
+            f'$(__hm[__hmmid]){fs}$(__hm[__hmn])";',
+            "}",
+        ]
+    res = _run_and_check(
+        bound, "\n".join(lines), read_only=True, operation="origin_compose_figure heatmap samples"
+    )
+    return _parse_sentinel_records(str(res.get("log") or ""))
+
+
 def _parse_scale_record(rec: list[str]) -> LayerScaleInfo | None:
     """Strictly parse a ``SCALE`` sentinel record; return None if truncated or non-finite."""
     if len(rec) != 10 or rec[0] != "SCALE":
@@ -2178,9 +2254,12 @@ def origin_compose_figure(
         seen_layers.add(spec.layer_index)
         for plot in spec.plots:
             sanitize_labtalk_identifier(plot.book_short_name, field_name="book_short_name")
+        if spec.heatmap is not None:
+            sanitize_labtalk_identifier(spec.heatmap.book_short_name, field_name="book_short_name")
 
     safe_template = sanitize_template_name(template)
     template_key = normalize_template_name(safe_template)
+    has_heatmap = any(spec.heatmap is not None for spec in layers)
     if template_key in {
         "violin",
         "pie",
@@ -2239,7 +2318,7 @@ def origin_compose_figure(
                 )
 
     has_polar_plot = any(k in POLAR_PLOT_KINDS for k in requested_kinds)
-    has_non_polar_plot = any(k not in POLAR_PLOT_KINDS for k in requested_kinds)
+    has_non_polar_plot = has_heatmap or any(k not in POLAR_PLOT_KINDS for k in requested_kinds)
     has_polar_config = any(s.polar is not None for s in layers)
     is_polar_template = template_key == "polarthetarbar"
     is_polar_figure = has_polar_plot or has_polar_config or is_polar_template
@@ -2273,7 +2352,12 @@ def origin_compose_figure(
             )
         if template_key == "origin":
             safe_template = POLAR_BAR_TEMPLATE
-    elif template_key == "origin" and len(requested_kinds) == 1:
+    elif has_heatmap and template_key != "origin":
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "Heatmap composition requires the default origin graph template.",
+        )
+    elif not has_heatmap and template_key == "origin" and len(requested_kinds) == 1:
         only_kind = next(iter(requested_kinds))
         if only_kind != "line":
             safe_template = _KIND_TEMPLATES[only_kind]
@@ -2284,6 +2368,22 @@ def origin_compose_figure(
 
     fs = FIELD_SEP
     lines: list[str] = []
+    for spec in ordered:
+        if spec.heatmap is not None:
+            heatmap = spec.heatmap
+            source = f"[{heatmap.book_short_name}]{heatmap.sheet_index}!"
+            lines += [
+                f'type "{SENTINEL}{fs}HEATMAP_SOURCE_BEGIN{fs}{spec.layer_index}";',
+                f"range __hmwks = {source};",
+                f"string __hmSheet{spec.layer_index}$ = __hmwks.name$;",
+                f"int __hmRows{spec.layer_index} = __hmwks.maxrows;",
+                f"int __hmCols{spec.layer_index} = __hmwks.ncols;",
+                f"if (__hmRows{spec.layer_index} < 1 || __hmCols{spec.layer_index} < 1) "
+                "{ return; }",
+                f'type "{SENTINEL}{fs}HEATMAP_SOURCE{fs}{spec.layer_index}{fs}'
+                f"%(__hmSheet{spec.layer_index}$){fs}$(__hmRows{spec.layer_index}){fs}"
+                f'$(__hmCols{spec.layer_index})";',
+            ]
     if folder:
         lines.extend(build_ensure_folder_lines(folder))
     lines.append(f"win -t p {safe_template};")
@@ -2305,6 +2405,21 @@ def origin_compose_figure(
             f"layer.left = {spec.left_mm:.4f}; layer.top = {spec.top_mm:.4f}; "
             f"layer.width = {spec.width_mm:.4f}; layer.height = {spec.height_mm:.4f};"
         )
+        if spec.heatmap is not None:
+            heatmap = spec.heatmap
+            lines += [
+                f"win -a {heatmap.book_short_name};",
+                f"plotvm irng:=[{heatmap.book_short_name}]{heatmap.sheet_index}! "
+                f"rowpos:=0 colpos:=0 format:=1 type:=105 ogl:=[%(__gn$)]{spec.layer_index}!;",
+                "win -a %(__gn$);",
+                f"layer -s {spec.layer_index};",
+                "range __hmp = 1; int __hmpt; get __hmp -pt __hmpt;",
+                "range -w __hmref = 1;",
+                "range -wz __hmz = 1;",
+                f'type "{SENTINEL}{fs}HEATMAP_BIND{fs}{spec.layer_index}{fs}$(__hmpt){fs}'
+                f'%(__hmref){fs}%(__hmz)";',
+                "if (__hmpt != 105) { return; }",
+            ]
         for p_idx, plot in enumerate(spec.plots, start=1):
             _, y_letter = _resolve_col_letter(plot.y_col)
             _, x_letter = _resolve_col_letter(plot.x_col)
@@ -2449,6 +2564,42 @@ def origin_compose_figure(
         failure = exc
         res = {"log": exc.details.get("log", "")}
     records = _parse_sentinel_records(str(res.get("log") or ""))
+    if has_heatmap:
+        graph_rec = next((r for r in records if len(r) >= 2 and r[0] == "CREATED"), None)
+        native_bindings = [r for r in records if r and r[0] == "HEATMAP_BIND"]
+        if graph_rec and native_bindings:
+            try:
+                records.extend(_composed_heatmap_samples(bound, graph_rec[1], native_bindings))
+            except OriginMCPError as exc:
+                if failure is None:
+                    failure = exc
+    heatmap_records = {
+        (r[0], _record_int(r[1])): r for r in records if len(r) >= 2 and r[0].startswith("HEATMAP_")
+    }
+    if has_heatmap and not any(r and r[0] == "CREATED" for r in records):
+        started = [i for kind, i in heatmap_records if kind == "HEATMAP_SOURCE_BEGIN"]
+        if started and len(heatmap_records.get(("HEATMAP_SOURCE", started[-1]), [])) != 5:
+            layer_index = started[-1]
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "Origin could not read the requested heatmap worksheet before creating a graph.",
+                details={"layer_index": layer_index, "log": res.get("log", "")},
+                hint="Check the source workbook short name, one-based sheet index and grid data.",
+            )
+        if started:
+            details = {
+                "stage": "graph_creation",
+                "last_verified_source_layer": started[-1],
+                "log": res.get("log", ""),
+            }
+            if failure is not None:
+                failure.details.update(details)
+                raise failure
+            raise OriginMCPError(
+                ErrorCode.LABTALK_RUNTIME_ERROR,
+                "Origin did not create a graph after reading the heatmap source worksheets.",
+                details=details,
+            )
     if failure is not None and not any(
         len(r) > 1 and r[0] in ("CREATED", "COMPOSED", "REFBOOK") for r in records
     ):
@@ -2496,6 +2647,26 @@ def origin_compose_figure(
     verified_ref_circles: list[ReferenceCircleInfo] = []
     mismatches: list[dict[str, Any]] = []
     for spec in ordered:
+        if spec.heatmap is not None:
+            layer_id = spec.layer_index
+            heatmap_binding = _parse_heatmap_binding(
+                spec,
+                heatmap_records.get(("HEATMAP_SOURCE", layer_id), []),
+                heatmap_records.get(("HEATMAP_BIND", layer_id), []),
+                heatmap_records.get(("HEATMAP_SAMPLES", layer_id), []),
+            )
+            if heatmap_binding is None:
+                mismatches.append(
+                    {
+                        "layer": layer_id,
+                        "plot": 1,
+                        "reason": "heatmap_binding_readback",
+                        "expected": spec.heatmap.model_dump(),
+                        "actual": heatmap_records.get(("HEATMAP_BIND", layer_id)),
+                    }
+                )
+            else:
+                verified.append(heatmap_binding)
         for p_idx, plot in enumerate(spec.plots, start=1):
             _, expected_y_col = _resolve_col_letter(plot.y_col)
             _, expected_x_col = _resolve_col_letter(plot.x_col)
@@ -2752,31 +2923,960 @@ def origin_compose_figure(
 # ---------------------------------------------------------------------------
 
 
+def _style_graph_lines(graph_name: str, layers: Sequence[LayerStyleSpec]) -> list[str]:
+    lines = [
+        *build_activate_window_lines(graph_name),
+        'string __omcp_active$ = "%H";',
+        "if (__omcp_active.CompareNoCase(__omcp_win$) != 0 || exist(__omcp_active$) != 3) "
+        "{ return; }",
+    ]
+    for spec in layers:
+        li = spec.layer_index
+        lines.append(
+            f'if (page.nlayers < {li}) {{ type "{SENTINEL}{FIELD_SEP}MISSING_LAYER'
+            f'{FIELD_SEP}{li}"; return; }}'
+        )
+    return lines
+
+
+def _colormap_target_lines(layer_index: int, cmap: ColormapSpec) -> list[str]:
+    """Verify the requested plot and that layer.cmap has exactly one eligible target."""
+    fs = FIELD_SEP
+    types = " || ".join(f"__cm_type == {pt}" for pt in sorted(COLORMAP_PLOT_TYPES))
+    low = f"({cmap.zmin:.17g})" if cmap.zmin is not None else "layer.cmap.zmin"
+    high = f"({cmap.zmax:.17g})" if cmap.zmax is not None else "layer.cmap.zmax"
+    return [
+        "int __cm_layer = page.active;",
+        f"layer -s {layer_index};",
+        "int __cm_count = 0; int __cm_index = 0; int __cm_target = 0;",
+        "int __cm_prior = layer.plot;",
+        "doc -e DY {",
+        "    __cm_index++;",
+        "    int __cm_type = 0; get %C -pt __cm_type;",
+        f"    if ({types}) {{ __cm_count++; }}",
+        f"    if (__cm_index == {cmap.plot_index}) {{ __cm_target = __cm_type; }}",
+        "}",
+        "if (__cm_prior > 0 && layer.plot != __cm_prior) { layer.plot = __cm_prior; }",
+        "int __cm_bad_range = 0;",
+        f"if (__cm_target == 105 && __cm_count == 1) {{ __cm_bad_range = ({low} >= {high}); }}",
+        "layer -s $(__cm_layer);",
+        f'if (__cm_target != 105 || __cm_count != 1) {{ type "{SENTINEL}{fs}CMAP_TARGET_ERROR'
+        f'{fs}{layer_index}{fs}{cmap.plot_index}{fs}$(__cm_target){fs}$(__cm_count)"; return; }}',
+        f'if (__cm_bad_range) {{ type "{SENTINEL}{fs}CMAP_RANGE_ERROR{fs}{layer_index}";'
+        " return; }",
+    ]
+
+
+def _raise_style_preflight_error(graph_name: str, records: list[list[str]]) -> None:
+    for rec in records:
+        if rec[0] == "PALETTE_PROJECT_CHANGED":
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "The Origin project changed after palette preflight, or its token was superseded.",
+                details={"graph_name": graph_name, "stage": "palette_identity"},
+            )
+        if len(rec) == 3 and rec[0] == "PALETTE_OBJECT_CHANGED":
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "The target graph, layer or plot changed after palette preflight.",
+                details={
+                    "graph_name": graph_name,
+                    "stage": "palette_identity",
+                    "layer_index": _record_int(rec[1]),
+                    "plot_index": _record_int(rec[2]),
+                },
+            )
+        if len(rec) == 2 and rec[0] == "MISSING_LAYER":
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"Graph {graph_name!r} has no layer {rec[1]}.",
+                details={"graph_name": graph_name, "layer_index": _record_int(rec[1])},
+            )
+        if len(rec) == 2 and rec[0] == "RESIZE_UNSUPPORTED":
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                f"Font-preserving canvas resize requires 2D layers. Layer {rec[1]} is 3D.",
+                details={"graph_name": graph_name, "layer_index": _record_int(rec[1])},
+            )
+        if len(rec) == 5 and rec[0] == "CMAP_TARGET_ERROR":
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "The requested plot must be the only colormap plot in its layer and have type 105.",
+                details={
+                    "graph_name": graph_name,
+                    "layer_index": _record_int(rec[1]),
+                    "plot_index": _record_int(rec[2]),
+                    "native_plot_type": _record_int(rec[3]),
+                    "colormap_count": _record_int(rec[4]),
+                },
+            )
+        if len(rec) == 2 and rec[0] == "CMAP_RANGE_ERROR":
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "The requested and existing Z bounds would give an empty or reversed range.",
+                details={"graph_name": graph_name, "layer_index": _record_int(rec[1])},
+            )
+
+
+_PALETTE_MARKER = "_omcpPaletteToken"
+_PALETTE_MARKER_KIND = 60321
+
+
+def _palette_object_lines(
+    layers: Sequence[LayerStyleSpec],
+    canvas: bool,
+    expected: dict[tuple[int, int], int] | None = None,
+) -> list[str]:
+    """Capture and check the native page, layer and data plot UIDs."""
+    fs = FIELD_SEP
+
+    def check(layer: int | str, plot: int, uid: str, expected_uid: str) -> str:
+        coords = f"{fs}{layer}{fs}{plot}"
+        if expected is None:
+            return f'type "{SENTINEL}{fs}PALETTE_UID{coords}{fs}$({uid})";'
+        return (
+            f"if (!({uid} == {expected_uid})) {{ layer -s $(__pb_active); "
+            f'type "{SENTINEL}{fs}PALETTE_OBJECT_CHANGED{coords}"; return; }}'
+        )
+
+    plots_by_layer = {
+        spec.layer_index: sorted(
+            {curve.plot_index for curve in spec.curves}
+            | ({spec.colormap.plot_index} if spec.colormap is not None else set())
+        )
+        for spec in layers
+    }
+    lines = [
+        "int __pb_active = page.active;",
+        'string __pb_ref$ = "[%H]"; int __pb_uid = range2uid(__pb_ref$);',
+        check(0, 0, "__pb_uid", str(expected.get((0, 0))) if expected else ""),
+    ]
+    if canvas and expected is None:
+        lines += [
+            f'type "{SENTINEL}{fs}PALETTE_LAYERS{fs}$(page.nlayers)";',
+            "for (int __pb_li=1; __pb_li <= page.nlayers; __pb_li++) {",
+            '    __pb_ref$ = "[%H]$(__pb_li)!"; __pb_uid = range2uid(__pb_ref$);',
+            "    " + check("$(__pb_li)", 0, "__pb_uid", ""),
+            "}",
+        ]
+    elif canvas and expected is not None:
+        count = sum(li != 0 and pi == 0 for li, pi in expected)
+        lines.append(
+            f'if (page.nlayers != {count}) {{ type "{SENTINEL}{fs}PALETTE_OBJECT_CHANGED'
+            f'{fs}0{fs}0"; return; }}'
+        )
+
+    layer_indices = (
+        sorted(li for li, pi in expected if li and not pi)
+        if canvas and expected is not None
+        else sorted(plots_by_layer)
+    )
+    for li in layer_indices:
+        if not canvas or expected is not None:
+            lines += [
+                f'__pb_ref$ = "[%H]{li}!"; __pb_uid = range2uid(__pb_ref$);',
+                check(li, 0, "__pb_uid", str(expected.get((li, 0))) if expected else ""),
+            ]
+        if plots := plots_by_layer.get(li):
+            lines.append(f"layer -s {li};")
+            for pi in plots:
+                lines += [
+                    f"range __pb_plot = {pi}; __pb_uid = range2uid(__pb_plot);",
+                    check(li, pi, "__pb_uid", str(expected.get((li, pi))) if expected else ""),
+                ]
+    lines.append("layer -s $(__pb_active);")
+    return lines
+
+
+def _palette_cleanup(bound: OriginBridgeClient, token: int, error: OriginMCPError) -> None:
+    marker = _PALETTE_MARKER
+    try:
+        res = _run_and_check(
+            bound,
+            "\n".join(
+                [
+                    f'if (exist("{marker}") == 1 && {marker}[2] == {_PALETTE_MARKER_KIND}'
+                    f" && {marker}[1] == {token}) {{ del {marker}; }}",
+                    f'if (exist("{marker}") == 0 || '
+                    f'(exist("{marker}") == 1 && {marker}[2] == {_PALETTE_MARKER_KIND}'
+                    f' && {marker}[1] != {token})) {{ type "{SENTINEL}{FIELD_SEP}'
+                    'PALETTE_CLEAN"; }',
+                ]
+            ),
+            timeout=4.0,
+            operation="origin_style_layers palette preflight cleanup",
+        )
+        cleaned = ["PALETTE_CLEAN"] in _parse_sentinel_records(str(res.get("log") or ""))
+        error.details["palette_cleanup"] = "verified" if cleaned else "unverified"
+    except OriginMCPError as cleanup:
+        error.details["palette_cleanup"] = "unverified"
+        error.details["palette_cleanup_error"] = cleanup.code.value
+
+
+def _prepare_style_palettes(
+    bound: OriginBridgeClient,
+    graph_name: str,
+    layers: Sequence[LayerStyleSpec],
+    colormaps: dict[int, ColormapSpec],
+    *,
+    canvas: bool,
+) -> tuple[dict[int, str], int | None, dict[tuple[int, int], int]]:
+    """Capture the binding and resolve all files before editing the graph."""
+    fs = FIELD_SEP
+    generated = {
+        li: diverging_palette(cmap.diverging_stops, cmap.midpoint)
+        for li, cmap in colormaps.items()
+        if cmap.diverging_stops is not None
+    }
+    named = {li: cmap.palette for li, cmap in colormaps.items() if cmap.palette is not None}
+    if not named and not generated:
+        return {}, None, {}
+    token = _style_request_token()
+    marker = _PALETTE_MARKER
+    lines = _style_graph_lines(graph_name, layers)
+    for li, cmap in colormaps.items():
+        lines.extend(_colormap_target_lines(li, cmap))
+    lines.extend(_palette_object_lines(layers, canvas))
+    # One slot per live project. A later preflight replaces an abandoned or
+    # concurrent token. It cannot give the earlier request write authority.
+    lines += [
+        "string __omcp_uff$ = system.path.ini$;",
+        "string __omcp_program$ = system.path.program$;",
+        f'if (exist("{marker}") == 0) {{ create {marker} -t 2;'
+        f" {marker}[2] = {_PALETTE_MARKER_KIND}; }}",
+        f'if (exist("{marker}") != 1 || !({marker}[2] == {_PALETTE_MARKER_KIND})) {{ return; }}',
+        f"{marker}[1] = {token};",
+        f"if (!({marker}[1] == {token})) {{ return; }}",
+        f'type "{SENTINEL}{fs}PALETTE_DIRS{fs}%(__omcp_uff$){fs}%(__omcp_program$)";',
+    ]
+    try:
+        res = _run_and_check(
+            bound,
+            "\n".join(lines),
+            read_only=True,
+            operation="origin_style_layers palette preflight",
+        )
+    except OriginMCPError as exc:
+        _palette_cleanup(bound, token, exc)
+        raise
+    records = _parse_sentinel_records(str(res.get("log") or ""))
+    _raise_style_preflight_error(graph_name, records)
+    try:
+        paths = next((r for r in records if len(r) == 3 and r[0] == "PALETTE_DIRS"), None)
+        if paths is None or not paths[1] or not paths[2]:
+            raise OriginMCPError(
+                ErrorCode.LABTALK_RUNTIME_ERROR,
+                "Origin did not confirm the project identity and palette search paths.",
+                details={
+                    "graph_name": graph_name,
+                    "stage": "palette_preflight",
+                    "log": res.get("log", ""),
+                },
+            )
+        keys = {(0, 0), *((s.layer_index, 0) for s in layers)}
+        keys.update((s.layer_index, c.plot_index) for s in layers for c in s.curves)
+        keys.update((li, cmap.plot_index) for li, cmap in colormaps.items())
+        if canvas:
+            count = next((r[1] for r in records if len(r) == 2 and r[0] == "PALETTE_LAYERS"), "")
+            layer_count = _record_int(count)
+            if layer_count is None or not 1 <= layer_count <= 1024:
+                raise OriginMCPError(
+                    ErrorCode.LABTALK_RUNTIME_ERROR, "Incomplete palette layer count."
+                )
+            keys.update((li, 0) for li in range(1, layer_count + 1))
+        identities: dict[tuple[int, int], int] = {}
+        for r in records:
+            if len(r) == 4 and r[0] == "PALETTE_UID":
+                layer_id, plot_id, uid = map(_record_int, r[1:])
+                if layer_id is not None and plot_id is not None and uid is not None and uid > 0:
+                    identities[layer_id, plot_id] = uid
+        if keys != identities.keys():
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "Origin could not identify all palette edit targets by native UID.",
+                details={
+                    "graph_name": graph_name,
+                    "stage": "palette_identity",
+                    "unverified_targets": sorted(keys - identities.keys()),
+                },
+            )
+        resolved = {li: resolve_palette(name, paths[1], paths[2]) for li, name in named.items()}
+        resolved.update({li: store_palette(data, paths[1]) for li, data in generated.items()})
+    except OriginMCPError as exc:
+        _palette_cleanup(bound, token, exc)
+        raise
+    return resolved, token, identities
+
+
+def _consume_palette_marker(token: int) -> list[str]:
+    marker = _PALETTE_MARKER
+    reject = f'type "{SENTINEL}{FIELD_SEP}PALETTE_PROJECT_CHANGED"; return;'
+    return [
+        f'if (exist("{marker}") != 1) {{ {reject} }}',
+        f"if (!({marker}[1] == {token} && {marker}[2] == {_PALETTE_MARKER_KIND})) {{ {reject} }}",
+        f"del {marker};",
+        f'if (exist("{marker}") != 0) {{ {reject} }}',
+        f'type "{SENTINEL}{FIELD_SEP}PALETTE_CONSUMED";',
+    ]
+
+
+def _apply_colormap_lines(cmap: ColormapSpec, palette: str | None) -> list[str]:
+    fs = FIELD_SEP
+    lines: list[str] = []
+    # Extend an upward-disjoint range before moving its lower bound. In all other
+    # cases the lower bound can be set first without crossing the current upper bound.
+    if cmap.zmin is not None and cmap.zmax is not None:
+        lines.append(
+            f"if (layer.cmap.zmax <= ({cmap.zmin:.17g})) {{ layer.cmap.zmax = {cmap.zmax:.17g}; }}"
+        )
+    for prop, value in (
+        ("zmin", cmap.zmin),
+        ("zmax", cmap.zmax),
+        ("numMajorLevels", cmap.num_major_levels),
+        ("numMinorLevels", cmap.num_minor_levels),
+    ):
+        if value is not None:
+            lines.append(f"layer.cmap.{prop} = {value:.17g};")
+    if cmap.num_major_levels is not None or cmap.num_minor_levels is not None:
+        lines.append("layer.cmap.SetLevels(1);")
+    elif cmap.zmin is not None or cmap.zmax is not None:
+        lines.append("layer.cmap.SetLevels();")
+    # When the level count changes, SetLevels can regenerate colors from only
+    # the endpoints. Load the requested palette after rebuilding the levels.
+    if palette is not None:
+        lines.append(f'layer.cmap.load("{escape_labtalk_string(palette)}");')
+    return [
+        *lines,
+        "layer.cmap.updateScale();",
+        "string __omcp_palette$ = layer.cmap.palette$;",
+        f'type "{SENTINEL}{fs}CMAP_APPLIED{fs}$(page.active){fs}{cmap.plot_index}{fs}'
+        f"%(__omcp_palette$){fs}$(layer.cmap.zmin,%0.16g){fs}$(layer.cmap.zmax,%0.16g){fs}"
+        "$(layer.cmap.numMajorLevels)" + f'{fs}$(layer.cmap.numMinorLevels)";',
+    ]
+
+
+def _read_style_colormaps(
+    graph_name: str,
+    records: list[list[str]],
+    colormaps: dict[int, ColormapSpec],
+    palettes: dict[int, str],
+) -> dict[int, ColormapInfo]:
+    applied: dict[int, ColormapInfo] = {}
+    for rec in records:
+        if len(rec) != 8 or rec[0] != "CMAP_APPLIED":
+            continue
+        li, pi = _record_int(rec[1]), _record_int(rec[2])
+        if li is None or (cmap := colormaps.get(li)) is None or pi != cmap.plot_index:
+            continue
+        vals = (
+            _optional_float(rec[4]),
+            _optional_float(rec[5]),
+            _record_int(rec[6]),
+            _record_int(rec[7]),
+        )
+        palette = palettes.get(li)
+        palette_ok = palette is None or rec[3].replace("/", "\\").casefold() == palette.casefold()
+        wanted = (cmap.zmin, cmap.zmax, cmap.num_major_levels, cmap.num_minor_levels)
+        if palette_ok and all(
+            actual is not None
+            and (expected is None or math.isclose(actual, expected, rel_tol=1e-8))
+            for actual, expected in zip(vals, wanted, strict=True)
+        ):
+            applied[li] = ColormapInfo(
+                palette_name=rec[3] or None,
+                palette_exists=True if palette is not None else None,
+                zmin=vals[0],
+                zmax=vals[1],
+                num_major_levels=vals[2],
+                num_minor_levels=vals[3],
+            )
+    if len(applied) != len(colormaps):
+        raise OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            f"Origin did not confirm the requested colormap on graph {graph_name!r}.",
+            details={
+                "graph_name": graph_name,
+                "unverified_layers": sorted(colormaps.keys() - applied.keys()),
+                "verified_layers": sorted(applied),
+                "readback": [r[1:] for r in records if r and r[0] == "CMAP_APPLIED"],
+            },
+            hint="Earlier edits may be applied. Inspect the reported layers before retrying.",
+        )
+    return applied
+
+
+def _style_request_token() -> int:
+    # The token must survive an exact round trip through an Origin numeric dataset.
+    return (uuid.uuid4().int % (1 << 46)) + 1
+
+
+_RESIZE_JOURNAL_KIND = 60322
+
+
+def _resize_journal_lines() -> list[str]:
+    return [
+        'string __rs_graph$ = "[%H]"; int __rs_graph_uid = range2uid(__rs_graph$);',
+        f'if (!(__rs_graph_uid > 0)) {{ type "{SENTINEL}{FIELD_SEP}'
+        'RESIZE_SETTINGS_UNVERIFIED"; return; }',
+        'string __rs_journal$ = "_omcprUID$(__rs_graph_uid)";',
+    ]
+
+
+def _resize_snapshot_lines(phase: str) -> list[str]:
+    fs = FIELD_SEP
+    label_fields = ("x", "y", "left", "top", "width", "height", "fsize")
+    return [
+        "int __rs_sample_active = page.active;",
+        "for (int __rs_layer=1; __rs_layer <= page.nlayers; __rs_layer++) {",
+        "    layer -s $(__rs_layer);",
+        f'    type "{SENTINEL}{fs}RESIZE_LAYER_{phase}{fs}$(__rs_layer){fs}'
+        f"$(layer.unit){fs}$(layer.link){fs}"
+        + fs.join(
+            f"$(layer.{prop},%0.16g)"
+            for prop in ("left", "top", "width", "height", "x.label.pt", "y.label.pt")
+        )
+        + '";',
+        *[
+            f'    if (exist({name},16) == 16) {{ type "{SENTINEL}{fs}RESIZE_LABEL_{phase}{fs}'
+            f"$(__rs_layer){fs}{name}{fs}"
+            + fs.join(f"$({name}.{prop},%0.16g)" for prop in label_fields)
+            + '"; }'
+            for name in ("XB", "YL", "Legend")
+        ],
+        "}",
+        "layer -s $(__rs_sample_active);",
+    ]
+
+
+def _missing_resize_layers_lines(confirmation: str | None) -> list[str]:
+    fs = FIELD_SEP
+    j = "%(__rs_journal$)"
+    lines = [
+        'string __rs_present$ = ",";',
+        "int __rs_live_count = page.nlayers; int __rs_scan_ok = __rs_live_count > 0;",
+        "for (int __rs_i=1; __rs_i <= __rs_live_count; __rs_i++) {",
+        '    string __rs_ref$ = "[%H]$(__rs_i)!";',
+        "    int __rs_uid = range2uid(__rs_ref$);",
+        '    if (!(__rs_uid > 0) || __rs_present.Find(",$(__rs_uid),") > 0) {',
+        "        __rs_scan_ok = 0; break;",
+        "    }",
+        '    __rs_present$ = __rs_present$ + "$(__rs_uid),";',
+        "}",
+        'string __rs_missing$ = ""; int __rs_missing_count = 0;',
+        "if (__rs_scan_ok && page.nlayers == __rs_live_count) {",
+        "    for (int __rs_saved=1; __rs_saved <= __rs_count; __rs_saved++) {",
+        f"        int __rs_left = {j}[11 + 3 * (__rs_saved-1)];",
+        '        if (__rs_left > 0 && __rs_present.Find(",$(__rs_left),") == 0) {',
+        '            if (__rs_missing_count > 0) { __rs_missing$ = __rs_missing$ + ","; }',
+        '            __rs_missing$ = __rs_missing$ + "$(__rs_left)"; __rs_missing_count++;',
+        f'            type "{SENTINEL}{fs}RESIZE_LAYER_MISSING{fs}$(__rs_left)";',
+        "        }",
+        "    }",
+        "}",
+        f"if (__rs_missing_count == __rs_pending && {j}[10] == 1) {{",
+        f'    string __rs_confirm$ = "$(__rs_graph_uid):$({j}[1],%0.0f):%(__rs_missing$)";',
+        f'    type "{SENTINEL}{fs}RESIZE_CONFIRMATION{fs}%(__rs_confirm$)";',
+    ]
+    if confirmation is not None:
+        lines += [
+            f'    if (__rs_confirm.CompareNoCase("{escape_labtalk_string(confirmation)}") == 0) {{',
+            "        __rs_abandoned$ = __rs_missing$;",
+            "    }",
+        ]
+    return [*lines, "}"]
+
+
+def _restore_resize_lines(
+    outcome: str, *, identify_missing: bool = False, confirmation: str | None = None
+) -> list[str]:
+    """Restore only surviving original objects and remember which modes were verified."""
+    fs = FIELD_SEP
+    j = "%(__rs_journal$)"
+    pending = (
+        f'type "{SENTINEL}{fs}RESIZE_RECOVERY_PENDING'
+        f"{fs}$(__rs_old_width){fs}$(__rs_old_height){fs}$(page.width,%0.16g){fs}"
+        '$(page.height,%0.16g)"; return;'
+    )
+    reject = f'type "{SENTINEL}{fs}RESIZE_CONFIRMATION_REJECTED";'
+    pending_details = _missing_resize_layers_lines(confirmation) if identify_missing else []
+    # Layout: token, graph UID, count, active-layer UID, page unit/lock/width/height,
+    # journal kind, page-restored flag, then triples of layer UID, unit and fixed mode. Zero
+    # out a layer UID only after restoring and verifying that exact layer.
+    return [
+        f"if (!({j}[2] == __rs_graph_uid && {j}[3] >= 1 && {j}[9] == {_RESIZE_JOURNAL_KIND})) {{"
+        f' type "{SENTINEL}{fs}RESIZE_SETTINGS_UNVERIFIED"; return; }}',
+        f"int __rs_count = {j}[3]; int __rs_saved_active = {j}[4];",
+        f"int __rs_page_unit = {j}[5]; int __rs_kar = {j}[6];",
+        f"double __rs_old_width = {j}[7]; double __rs_old_height = {j}[8];",
+        "int __rs_pending = 0; int __rs_active = page.active;",
+        f"if ({j}[10] == 0) {{",
+        "    if ((page.unit == 3 || page.unit == __rs_page_unit)"
+        " && (page.kar == 0 || page.kar == __rs_kar)) {",
+        "        if (page.kar != __rs_kar) { page.kar = __rs_kar; }",
+        "        if (page.unit != __rs_page_unit) { page.unit = __rs_page_unit; }",
+        f"        if (page.unit == __rs_page_unit && page.kar == __rs_kar) {{ {j}[10] = 1; }}",
+        "    }",
+        "}",
+        f'if ({j}[10] == 1) {{ type "{SENTINEL}{fs}RESIZE_PAGE_RECOVERED"; }}',
+        f'else {{ __rs_pending++; type "{SENTINEL}{fs}RESIZE_PAGE_PENDING"; }}',
+        "for (int __rs_i=1; __rs_i <= page.nlayers; __rs_i++) {",
+        '    string __rs_layer_ref$ = "[%H]$(__rs_i)!";',
+        "    int __rs_current_uid = range2uid(__rs_layer_ref$);",
+        "    if (__rs_current_uid == __rs_saved_active) { __rs_active = __rs_i; }",
+        "    if (!(__rs_current_uid > 0)) { continue; }",
+        "    for (int __rs_saved=1; __rs_saved <= __rs_count; __rs_saved++) {",
+        "        int __rs_cell = 11 + 3 * (__rs_saved-1);",
+        f"        if ({j}[__rs_cell] != __rs_current_uid) {{ continue; }}",
+        "        layer -s $(__rs_i);",
+        f"        int __rs_unit = {j}[__rs_cell+1]; int __rs_fixed = {j}[__rs_cell+2];",
+        "        if ((layer.unit == 4 || layer.unit == __rs_unit)"
+        " && (layer.fixed == 1 || layer.fixed == __rs_fixed)) {",
+        "            if (layer.fixed != __rs_fixed) { layer.fixed = __rs_fixed; }",
+        "            if (layer.unit != __rs_unit) { layer.unit = __rs_unit; }",
+        "            if (layer.unit == __rs_unit && layer.fixed == __rs_fixed) {",
+        f"                {j}[__rs_cell] = 0;",
+        f'                type "{SENTINEL}{fs}RESIZE_LAYER_RECOVERED{fs}$(__rs_current_uid)";',
+        "            }",
+        "        }",
+        "        break;",
+        "    }",
+        "}",
+        "layer -s $(__rs_active);",
+        "for (int __rs_saved=1; __rs_saved <= __rs_count; __rs_saved++) {",
+        f"    int __rs_left = {j}[11 + 3 * (__rs_saved-1)];",
+        f'    if (__rs_left > 0) {{ __rs_pending++; type "{SENTINEL}{fs}RESIZE_LAYER_PENDING'
+        f'{fs}$(__rs_left)"; }}',
+        "}",
+        *(['string __rs_abandoned$ = "";'] if confirmation is not None else []),
+        "if (__rs_pending) {",
+        *("    " + line for line in pending_details),
+        *(
+            [f"    if (__rs_abandoned.GetLength() == 0) {{ {reject} {pending} }}"]
+            if confirmation is not None
+            else ["    " + pending]
+        ),
+        "}",
+        *(
+            [f"if (__rs_abandoned.GetLength() == 0) {{ {reject} return; }}"]
+            if confirmation is not None
+            else []
+        ),
+        "del %(__rs_journal$);",
+        f'if (exist(__rs_journal$) != 0) {{ type "{SENTINEL}{fs}'
+        'RESIZE_SETTINGS_UNVERIFIED"; return; }',
+        *(
+            [f'type "{SENTINEL}{fs}RESIZE_ABANDONED{fs}%(__rs_abandoned$)";']
+            if confirmation is not None
+            else []
+        ),
+        f'type "{SENTINEL}{fs}{outcome}{fs}$(__rs_old_width){fs}$(__rs_old_height){fs}'
+        f'$(page.width,%0.16g){fs}$(page.height,%0.16g)";',
+    ]
+
+
+def _resume_resize_lines(confirmation: str | None) -> list[str]:
+    fs = FIELD_SEP
+    reject = f'type "{SENTINEL}{fs}RESIZE_SETTINGS_UNVERIFIED"; return;'
+    j = "%(__rs_journal$)"
+    if confirmation is not None:
+        graph_uid, token, _ = confirmation.split(":")
+        stale = f'type "{SENTINEL}{fs}RESIZE_CONFIRMATION_REJECTED"; return;'
+        return [
+            *_resize_journal_lines(),
+            f"if (__rs_graph_uid != {int(graph_uid)} || exist(__rs_journal$) != 1) {{ {stale} }}",
+            f"if (!({j}[1] == {int(token)} && {j}[9] == {_RESIZE_JOURNAL_KIND})) {{ {stale} }}",
+            *_restore_resize_lines(
+                "RESIZE_PREVIOUS_RECOVERED", identify_missing=True, confirmation=confirmation
+            ),
+        ]
+    return [
+        *_resize_journal_lines(),
+        "if (exist(__rs_journal$) != 0) {",
+        f"    if (exist(__rs_journal$) != 1) {{ {reject} }}",
+        # A negative token denotes an incomplete snapshot, before any temporary writes.
+        f"    if ({j}[1] == -1 && {j}[2] == __rs_graph_uid && {j}[9] == {_RESIZE_JOURNAL_KIND})"
+        " { del %(__rs_journal$); } else {",
+        f"        if (!({j}[1] > 0)) {{ {reject} }}",
+        *(
+            "        " + line
+            for line in _restore_resize_lines("RESIZE_PREVIOUS_RECOVERED", identify_missing=True)
+        ),
+        "    }",
+        "}",
+    ]
+
+
+def _canvas_resize_lines(page: PageResizeSpec, token: int) -> list[str]:
+    widths = [mm_to_page_units(mm, 3) for mm in (page.width_mm, page.height_mm)]
+    if any(not math.isfinite(v) or not 0.5 < v < 2**31 for v in widths):
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST, "Canvas dimensions are outside Origin's native size range."
+        )
+    width, height = map(round, widths)
+    fs = FIELD_SEP
+    reject = f'type "{SENTINEL}{fs}RESIZE_SETTINGS_UNVERIFIED"; return;'
+    j = "%(__rs_journal$)"
+    return [
+        f"if (exist(__rs_journal$) != 0) {{ {reject} }}",
+        f"create {j} -t $(10 + 3 * page.nlayers);",
+        f"{j}[9] = {_RESIZE_JOURNAL_KIND};",
+        f"{j}[2] = __rs_graph_uid; {j}[1] = -1;",
+        'string __rs_active_ref$ = "[%H]$(page.active)!";',
+        f"{j}[3] = page.nlayers; {j}[4] = range2uid(__rs_active_ref$);",
+        f"{j}[5] = page.unit; {j}[6] = page.kar;",
+        f"{j}[7] = page.width; {j}[8] = page.height; {j}[10] = 0;",
+        "for (int __rs_i=1; __rs_i <= page.nlayers; __rs_i++) {",
+        "    layer -s $(__rs_i);",
+        '    string __rs_layer_ref$ = "[%H]$(__rs_i)!";',
+        "    int __rs_cell = 11 + 3 * (__rs_i-1);",
+        f"    {j}[__rs_cell] = range2uid(__rs_layer_ref$);",
+        f"    if (!({j}[__rs_cell] > 0)) {{ {reject} }}",
+        f"    {j}[__rs_cell+1] = layer.unit; {j}[__rs_cell+2] = layer.fixed;",
+        "}",
+        f"{j}[1] = {token};",
+        f"if (exist(__rs_journal$) != 1 || !({j}[1] == {token})) {{ {reject} }}",
+        f'type "{SENTINEL}{fs}RESIZE_BEGIN{fs}$({j}[7]){fs}$({j}[8]){fs}$(__rs_graph_uid)";',
+        *_resize_snapshot_lines("BEFORE"),
+        "for (int __rs_i=1; __rs_i <= page.nlayers; __rs_i++) {",
+        "    layer -s $(__rs_i); layer.unit = 4; layer.fixed = 1;",
+        "}",
+        "page.unit = 3;",
+        "page.kar = 0;",
+        f"page.width = {width};",
+        f'type "{SENTINEL}{fs}RESIZE_WIDTH{fs}$(page.width,%0.16g)";',
+        "page.kar = 0;",
+        f"page.height = {height};",
+        *_restore_resize_lines("RESIZE_RESTORED"),
+        *_resize_snapshot_lines("AFTER"),
+        f'type "{SENTINEL}{fs}RESIZE_PAGE{fs}$(page.width,%0.16g){fs}$(page.height,%0.16g)'
+        f'{fs}3{fs}$(page.nlayers)";',
+    ]
+
+
+def _canvas_progress(
+    bound: OriginBridgeClient,
+    graph_name: str,
+    page: PageResizeSpec,
+    token: int,
+    records: list[list[str]],
+) -> dict[str, Any]:
+    """Report observed dimensions and recover temporary modes after an interrupted dispatch."""
+    observed = next((r for r in records if len(r) == 5 and r[0] == "RESIZE_RESTORED"), None)
+    recovery = "verified" if observed else "unverified"
+    details: dict[str, Any] = {}
+    recovery_records = records
+    pending = any(r[0] == "RESIZE_RECOVERY_PENDING" for r in records)
+    refused = ["RESIZE_CONFIRMATION_REJECTED"] in records
+    begin = next((r for r in records if len(r) == 4 and r[0] == "RESIZE_BEGIN"), None)
+    if begin is None and ["RESIZE_SETTINGS_UNVERIFIED"] in records:
+        details["resize_recovery"] = "The graph identity or resize journal could not be verified."
+    elif observed is None and not (pending or refused):
+        uid = _record_int(begin[3]) if begin else None
+        j = "%(__rs_journal$)"
+        guard = [
+            "if (exist(__rs_journal$) != 1) { return; }",
+            f"if (!({j}[1] == {token})) {{ return; }}",
+            f"if (!({j}[2] == __rs_graph_uid && {j}[9] == {_RESIZE_JOURNAL_KIND})) {{ return; }}",
+        ]
+        if uid is not None and uid > 0:
+            lookup = [
+                f'int __rs_graph_uid = {uid}; string __rs_journal$ = "_omcprUID{uid}";',
+                *guard,
+                f"string __rs_target$ = uid2name({uid})$;",
+            ]
+        else:
+            lookup = [
+                f'string __rs_target$ = "{escape_labtalk_string(graph_name)}";',
+                'string __rs_named_ref$ = "[%(__rs_target$)]";',
+                "int __rs_graph_uid = range2uid(__rs_named_ref$);",
+                "if (!(__rs_graph_uid > 0)) { return; }",
+                'string __rs_journal$ = "_omcprUID$(__rs_graph_uid)";',
+                *guard,
+            ]
+        identify = [
+            *lookup,
+            "if (__rs_target.GetLength() == 0 || exist(__rs_target$) != 3) { return; }",
+            'string __rs_prior_window$ = "%H";',
+            "win -a %(__rs_target$);",
+            'string __rs_graph$ = "[%H]";',
+            "if (!(range2uid(__rs_graph$) == __rs_graph_uid)) {",
+            "    if (exist(__rs_prior_window$) > 0) { win -a %(__rs_prior_window$); }",
+            "    return;",
+            "}",
+        ]
+        try:
+            result = _run_and_check(
+                bound,
+                "\n".join(
+                    [*identify, *_restore_resize_lines("RESIZE_RECOVERED", identify_missing=True)]
+                ),
+                timeout=4.0,
+                operation="origin_style_layers resize recovery",
+            )
+            recovery_records = _parse_sentinel_records(str(result.get("log") or ""))
+            observed = next(
+                (r for r in recovery_records if len(r) == 5 and r[0] == "RESIZE_RECOVERED"), None
+            )
+            if observed is None:
+                details["resize_recovery"] = (
+                    "Original resize journal or objects could not be verified."
+                )
+        except OriginMCPError as exc:
+            details["resize_recovery"] = exc.to_dict()
+            recovery_records = _parse_sentinel_records(str(exc.details.get("log") or ""))
+        if observed is not None:
+            recovery = "restored"
+
+    unverified = next(
+        (r for r in recovery_records if len(r) == 5 and r[0] == "RESIZE_RECOVERY_PENDING"), None
+    )
+    if unverified is not None:
+        observed = unverified
+        details["resize_recovery"] = "Original settings remain pending for some objects."
+        details["pending_layer_uids"] = [
+            _record_int(r[1])
+            for r in recovery_records
+            if len(r) == 2 and r[0] == "RESIZE_LAYER_PENDING"
+        ]
+        details["missing_layer_uids"] = [
+            uid
+            for r in recovery_records
+            if len(r) == 2 and r[0] == "RESIZE_LAYER_MISSING" and (uid := _record_int(r[1]))
+        ]
+        confirmation = next(
+            (r[1] for r in recovery_records if len(r) == 2 and r[0] == "RESIZE_CONFIRMATION"),
+            None,
+        )
+        if confirmation is not None:
+            details["resize_recovery_confirmation"] = confirmation
+        details["restored_layer_uids"] = [
+            _record_int(r[1])
+            for r in recovery_records
+            if len(r) == 2 and r[0] == "RESIZE_LAYER_RECOVERED"
+        ]
+        details["page_settings_restored"] = ["RESIZE_PAGE_RECOVERED"] in recovery_records
+        if details["restored_layer_uids"] or details["page_settings_restored"]:
+            recovery = "partial"
+
+    change = "unknown"
+    if observed is not None:
+        original_w, original_h, final_w, final_h = map(_optional_float, observed[1:])
+        final_page = next((r for r in records if len(r) == 5 and r[0] == "RESIZE_PAGE"), None)
+        if final_page is not None:
+            final_w, final_h = map(_optional_float, final_page[1:3])
+        if None not in (original_w, original_h, final_w, final_h):
+            assert original_w is not None and original_h is not None
+            assert final_w is not None and final_h is not None
+            dims = (page_units_to_mm(final_w, 3), page_units_to_mm(final_h, 3))
+            details["observed_canvas_mm"] = [round(size, 3) for size in dims]
+            if all(
+                abs(actual - wanted) <= 25.4 / 1200 + 1e-8
+                for actual, wanted in zip(dims, (page.width_mm, page.height_mm), strict=True)
+            ):
+                change = "confirmed"
+            elif abs(original_w - final_w) < 1e-6 and abs(original_h - final_h) < 1e-6:
+                change = "unchanged"
+            else:
+                change = "partial"
+
+    width_record = next((r for r in records if len(r) == 2 and r[0] == "RESIZE_WIDTH"), None)
+    if width_record is not None and (width := _optional_float(width_record[1])) is not None:
+        details["width_after_write_mm"] = round(page_units_to_mm(width, 3), 3)
+    if begin is None and (pending or refused):
+        change = "not_started"
+    return {
+        **details,
+        "canvas_change": change,
+        "canvas_resized": {"confirmed": True, "unchanged": False, "not_started": False}.get(change),
+        "resize_settings": recovery,
+    }
+
+
+def _resize_frame_mm(
+    layer: int,
+    frames: dict[int, list[float]],
+    page_mm: tuple[float, float],
+    ancestors: frozenset[int] = frozenset(),
+) -> list[float] | None:
+    """Convert a layer's native frame without changing its restored unit."""
+    if layer in ancestors or layer not in frames:
+        return None
+    unit, link, left, top, width, height, x_pt, y_pt = frames[layer]
+    x_offset = y_offset = 0.0
+    if unit == 7 and link:
+        parent = _resize_frame_mm(int(link), frames, page_mm, ancestors | {layer})
+        if parent is None:
+            return None
+        x_offset, y_offset, parent_width, parent_height = parent[:4]
+        x_scale, y_scale = parent_width / 100, parent_height / 100
+    elif unit in (1, 7):
+        x_scale, y_scale = page_mm[0] / 100, page_mm[1] / 100
+    elif (
+        scale := {2: 25.4, 3: 10.0, 4: 1.0, 5: 25.4 / 600, 6: 25.4 / 72}.get(int(unit))
+    ) is not None:
+        x_scale = y_scale = scale
+    else:
+        return None
+    return [
+        x_offset + left * x_scale,
+        y_offset + top * y_scale,
+        width * x_scale,
+        height * y_scale,
+        x_pt,
+        y_pt,
+    ]
+
+
+def _verify_canvas_resize(
+    graph_name: str, page: PageResizeSpec, records: list[list[str]]
+) -> tuple[float, float, list[LabelDriftWarning], list[str]]:
+    """Verify both dimensions, layer geometry and font readback, and report title movement."""
+    page_rec = next((r for r in records if len(r) == 5 and r[0] == "RESIZE_PAGE"), None)
+    problems: list[str] = []
+    width = height = 0.0
+    count = 0
+    if page_rec is not None and _record_int(page_rec[3]) == 3:
+        width = page_units_to_mm(_safe_float(page_rec[1]), 3)
+        height = page_units_to_mm(_safe_float(page_rec[2]), 3)
+        count = _safe_int(page_rec[4])
+    begin = next((r for r in records if len(r) == 4 and r[0] == "RESIZE_BEGIN"), None)
+    start_mm = (
+        (page_units_to_mm(_safe_float(begin[1]), 3), page_units_to_mm(_safe_float(begin[2]), 3))
+        if begin is not None
+        else (0.0, 0.0)
+    )
+    # Canvas stores whole 1/600-inch units.
+    if not count or any(
+        abs(actual - expected) > 25.4 / 1200 + 1e-8
+        for actual, expected in ((width, page.width_mm), (height, page.height_mm))
+    ):
+        problems.append(
+            f"Requested {page.width_mm:g} × {page.height_mm:g} mm, read {width:g} × {height:g} mm."
+        )
+
+    before: dict[tuple[str, int, str], list[float]] = {}
+    after: dict[tuple[str, int, str], list[float]] = {}
+    for r in records:
+        kind, _, phase = r[0].rpartition("_")
+        if (kind, len(r)) not in (("RESIZE_LAYER", 10), ("RESIZE_LABEL", 10)):
+            continue
+        li = _record_int(r[1])
+        is_layer = kind == "RESIZE_LAYER"
+        name = "" if is_layer else r[2]
+        vals = [_optional_float(v) for v in r[2 if is_layer else 3 :]]
+        if li is None or None in vals:
+            problems.append(f"Incomplete {phase.lower()} readback for {name or 'layer geometry'}.")
+        else:
+            (before if phase == "BEFORE" else after)[kind, li, name] = [
+                v for v in vals if v is not None
+            ]
+    before_frames = {li: vals for (kind, li, _), vals in before.items() if kind == "RESIZE_LAYER"}
+    after_frames = {li: vals for (kind, li, _), vals in after.items() if kind == "RESIZE_LAYER"}
+    drifts: list[LabelDriftWarning] = []
+    warnings: list[str] = []
+    for li in range(1, count + 1):
+        if ("RESIZE_LAYER", li, "") not in before or ("RESIZE_LAYER", li, "") not in after:
+            problems.append(f"Layer {li}: incomplete geometry or tick font readback.")
+    for key in sorted(before.keys() | after.keys()):
+        kind, li, name = key
+        old, new = before.get(key), after.get(key)
+        if old is None or new is None:
+            problems.append(f"Layer {li}: missing paired readback for {name or 'layer geometry'}.")
+            continue
+        if kind == "RESIZE_LAYER":
+            old = _resize_frame_mm(li, before_frames, start_mm)
+            new = _resize_frame_mm(li, after_frames, (width, height))
+            if old is None or new is None or min(start_mm) <= 0:
+                problems.append(f"Layer {li}: could not convert the frame in its restored units.")
+                continue
+            if any(abs(a - b) > 0.043 for a, b in zip(old[:4], new[:4], strict=True)):
+                problems.append(
+                    f"Layer {li}: physical layer geometry changed from {old[:4]} to {new[:4]}."
+                )
+            if any(abs(a - b) > 0.001 for a, b in zip(old[4:], new[4:], strict=True)):
+                problems.append(f"Layer {li}: tick font sizes changed from {old[4:]} to {new[4:]}.")
+            continue
+        changes = {
+            prop: (a, b)
+            for prop, a, b in zip(
+                ("x", "y", "left", "top", "width", "height", "fsize"), old, new, strict=True
+            )
+            if not math.isclose(a, b, rel_tol=1e-8, abs_tol=0.001)
+        }
+        if changes:
+            drifts.append(LabelDriftWarning(layer_index=li, name=name, changes=changes))
+            warnings.append(f"Layer {li} {name}: resize changed {', '.join(changes)}.")
+        if "fsize" in changes:
+            problems.append(f"Layer {li} {name}: font size changed from {old[-1]} to {new[-1]}.")
+        left, top, w, h = (page_units_to_mm(v, 3) for v in new[2:6])
+        if min(left, top) < -0.5 or left + w > width + 0.5 or top + h > height + 0.5:
+            warnings.append(f"Layer {li} {name}: label extends outside the resized canvas.")
+    if problems:
+        raise OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            f"Origin could not verify font-preserving resize of graph {graph_name!r}.",
+            details={
+                "graph_name": graph_name,
+                "problems": problems,
+                "label_drifts": [drift.model_dump() for drift in drifts],
+            },
+            hint="Inspect the canvas and layer sizes before retrying.",
+        )
+    return round(width, 3), round(height, 3), drifts, warnings
+
+
 def origin_style_layers(
     client: OriginBridgeClient,
     *,
     graph_name: str,
-    layers: Sequence[LayerStyleSpec],
+    layers: Sequence[LayerStyleSpec] = (),
     check_corner_minor_ticks: bool = False,
     target: str | None = None,
+    page_size: PageResizeSpec | None = None,
 ) -> StyleLayersResult:
-    """Apply declarative publication-grade styling across layers (cartesian or polar)."""
-    if not layers:
+    """Apply layer styling, a heatmap colormap and/or a font-preserving canvas resize."""
+    if not layers and page_size is None:
         raise OriginMCPError(
             ErrorCode.INVALID_REQUEST,
-            "origin_style_layers requires at least one LayerStyleSpec.",
+            "origin_style_layers requires at least one layer or a page_size.",
         )
 
     fs = FIELD_SEP
-    lines: list[str] = [*build_activate_window_lines(graph_name)]
+    colormaps = {spec.layer_index: spec.colormap for spec in layers if spec.colormap is not None}
+    if colormaps and len({spec.layer_index for spec in layers}) != len(layers):
+        raise OriginMCPError(
+            ErrorCode.INVALID_REQUEST, "Duplicate layer_index in colormap styling."
+        )
+    # Build and validate local requests before any Origin or filesystem changes.
+    resize_token = _style_request_token()
+    resize_lines = _canvas_resize_lines(page_size, resize_token) if page_size is not None else []
+    activation = _style_graph_lines(graph_name, layers)
+    lines: list[str] = []
+    confirmation = page_size.abandon_missing_recovery if page_size is not None else None
+    if page_size is not None:
+        if confirmation is None:
+            lines.extend(_resume_resize_lines(None))
+        lines += [
+            "int __rs_initial_layer = page.active;",
+            "for (int __rs_check=1; __rs_check <= page.nlayers; __rs_check++) {",
+            "    layer -s $(__rs_check);",
+            f'    if (layer.is3D) {{ type "{SENTINEL}{fs}RESIZE_UNSUPPORTED'
+            f'{fs}$(__rs_check)"; layer -s $(__rs_initial_layer); return; }}',
+            "}",
+            "layer -s $(__rs_initial_layer);",
+        ]
+    for li, cmap in colormaps.items():
+        lines.extend(_colormap_target_lines(li, cmap))
+    if confirmation is not None:
+        lines.extend(_resume_resize_lines(confirmation))
     corner_requests: list[tuple[int, str, CornerTickCheckResult, bool]] = []
 
-    def _polar_aware(
+    def _axis_value(
         layer_spec: LayerStyleSpec,
         axis_field: str,
         shared_field: str,
     ) -> float | None:
-        if not layer_spec.polar:
+        if not layer_spec.polar and layer_spec.colormap is None:
             axis_val: float | None = getattr(layer_spec, axis_field)
             if axis_val is not None:
                 return axis_val
@@ -2791,22 +3891,29 @@ def origin_style_layers(
             return sval
         return None
 
+    layer_scripts: list[tuple[LayerStyleSpec, list[str]]] = []
+    prefix = lines
     for spec in layers:
+        lines = []
+        partial = spec.polar or spec.colormap is not None
         lines.append(f"layer -s {spec.layer_index};")
         # Keep the Cartesian sizing contract. Polar styles use points or axis data values
         # and do not need to change the layer's geometry units or scaling mode.
-        if not spec.polar:
+        if not partial and page_size is None:
             lines.append("layer.unit = 4;")
             lines.append("layer.fixed = 1;")
         fields_set = spec.model_fields_set
 
-        x_th = _polar_aware(spec, "x_thickness_pt", "box_thickness_pt")
-        y_th = _polar_aware(spec, "y_thickness_pt", "box_thickness_pt")
+        x_th = _axis_value(spec, "x_thickness_pt", "box_thickness_pt")
+        y_th = _axis_value(spec, "y_thickness_pt", "box_thickness_pt")
         if x_th is not None:
             lines.append(f"layer.x.thickness = {x_th:g};")
         if y_th is not None:
             lines.append(f"layer.y.thickness = {y_th:g};")
-        if spec.closed_box and not spec.polar and spec.box_thickness_pt is not None:
+        closed_box = (
+            spec.closed_box and not spec.polar and (not partial or "closed_box" in fields_set)
+        )
+        if closed_box and spec.box_thickness_pt is not None:
             th = spec.box_thickness_pt
             lines.append(f"layer.x2.thickness = {th:g}; layer.y2.thickness = {th:g};")
 
@@ -2814,7 +3921,7 @@ def origin_style_layers(
             ("x", spec.x_major_ticks, spec.x_minor_tick_dir),
             ("y", spec.y_major_ticks, spec.y_minor_tick_dir),
         ):
-            if spec.polar:
+            if partial:
                 if f"{axis}_major_ticks" not in fields_set:
                     major = None
                 if f"{axis}_minor_tick_dir" not in fields_set:
@@ -2823,27 +3930,27 @@ def origin_style_layers(
                 continue
             tick_property = f"layer.{axis}.ticks"
             new_mask = tick_mode_to_bitmask(major or "none", minor or "none")
-            if spec.polar and (major is None or minor is None):
+            if partial and (major is None or minor is None):
                 # Origin stores the major and minor directions in separate pairs of bits.
                 preserve_mask = 3 if major is None else 12
                 lines.append(f"{tick_property} = ({tick_property} & {preserve_mask}) + {new_mask};")
             else:
                 lines.append(f"{tick_property} = {new_mask};")
-        if spec.closed_box and not spec.polar:
+        if closed_box:
             # Note: Do NOT set `layer.x2.showLabels = 0` — in Origin 2027 it aliases and hides
             # primary `layer.x.showLabels`! Setting `x2.ticks = 0` / `y2.ticks = 0` cleanly
             # hides top/right ticks and labels while preserving bottom/left tick labels.
             lines.append("layer.x2.ticks = 0; layer.y2.ticks = 0;")
 
-        x_tl = _polar_aware(spec, "x_tick_length_pt", "tick_length_pt")
-        y_tl = _polar_aware(spec, "y_tick_length_pt", "tick_length_pt")
+        x_tl = _axis_value(spec, "x_tick_length_pt", "tick_length_pt")
+        y_tl = _axis_value(spec, "y_tick_length_pt", "tick_length_pt")
         if x_tl is not None:
             lines.append(f"layer.x.tickLength = {x_tl:g};")
         if y_tl is not None:
             lines.append(f"layer.y.tickLength = {y_tl:g};")
 
-        x_mtl = _polar_aware(spec, "x_minor_tick_length_pt", "minor_tick_length_pt")
-        y_mtl = _polar_aware(spec, "y_minor_tick_length_pt", "minor_tick_length_pt")
+        x_mtl = _axis_value(spec, "x_minor_tick_length_pt", "minor_tick_length_pt")
+        y_mtl = _axis_value(spec, "y_minor_tick_length_pt", "minor_tick_length_pt")
         if x_mtl is not None:
             lines.append(f"layer.x.mtickLength = {x_mtl:g};")
         if y_mtl is not None:
@@ -2861,8 +3968,8 @@ def origin_style_layers(
             lines.append(f"layer.x.inc = {spec.x_inc:g};")
         if spec.y_inc is not None:
             lines.append(f"layer.y.inc = {spec.y_inc:g};")
-        x_count = spec.x_minor_ticks if not spec.polar or "x_minor_ticks" in fields_set else None
-        y_count = spec.y_minor_ticks if not spec.polar or "y_minor_ticks" in fields_set else None
+        x_count = spec.x_minor_ticks if not partial or "x_minor_ticks" in fields_set else None
+        y_count = spec.y_minor_ticks if not partial or "y_minor_ticks" in fields_set else None
         if x_count is not None:
             lines.append(f"layer.x.minorTicks = {x_count};")
         if y_count is not None:
@@ -2872,15 +3979,15 @@ def origin_style_layers(
 
         if spec.x_show_labels is not None:
             lines.append(f"layer.x.showLabels = {1 if spec.x_show_labels else 0};")
-        elif not spec.polar:
+        elif not partial:
             lines.append("layer.x.showLabels = 1;")
         if spec.y_show_labels is not None:
             lines.append(f"layer.y.showLabels = {1 if spec.y_show_labels else 0};")
-        elif not spec.polar:
+        elif not partial:
             lines.append("layer.y.showLabels = 1;")
 
-        x_lpt = _polar_aware(spec, "x_tick_label_pt", "tick_label_pt")
-        y_lpt = _polar_aware(spec, "y_tick_label_pt", "tick_label_pt")
+        x_lpt = _axis_value(spec, "x_tick_label_pt", "tick_label_pt")
+        y_lpt = _axis_value(spec, "y_tick_label_pt", "tick_label_pt")
         if x_lpt is not None:
             lines.append(f"layer.x.label.pt = {x_lpt:g};")
         if y_lpt is not None:
@@ -2919,7 +4026,7 @@ def origin_style_layers(
             ):
                 if axis_from is None or axis_to is None or inc is None:
                     continue
-                if count is None and not spec.polar:
+                if count is None and not partial:
                     continue
                 try:
                     # Validate the requested bounds before dispatch, even when the count is live.
@@ -2934,22 +4041,151 @@ def origin_style_layers(
                         f'$(page.active){fs}$(layer.{axis}.minorTicks)";'
                     )
                 corner_requests.append((spec.layer_index, axis, check, count is None))
+        layer_scripts.append((spec, lines))
 
+    bound = client.for_target(target)
+    canvas = page_size is not None
+    palettes, palette_token, palette_binding = _prepare_style_palettes(
+        bound, graph_name, layers, colormaps, canvas=canvas
+    )
+    if palette_token is None:
+        lines = [*activation, *prefix]
+    else:
+        lines = [
+            *_consume_palette_marker(palette_token),
+            *activation,
+            *_palette_object_lines(layers, canvas, palette_binding),
+            *prefix,
+        ]
+    for spec, layer_lines in layer_scripts:
+        lines.extend(layer_lines)
+        if spec.colormap is not None:
+            lines.extend(_apply_colormap_lines(spec.colormap, palettes.get(spec.layer_index)))
+        if colormaps or page_size is not None:
+            lines.append(f'type "{SENTINEL}{fs}STYLE_LAYER_DONE{fs}$(page.active)";')
+    lines.extend(resize_lines)
     lines.append(f'type "{SENTINEL}{fs}STYLED{fs}%(page.name$)";')
     script = "\n".join(lines) + "\n"
-    assert_labtalk_safe(script)
-    bound = client.for_target(target)
-    res = _run_and_check(bound, script, capture_log=True, operation="origin_style_layers")
+    failure: OriginMCPError | None = None
+    try:
+        assert_labtalk_safe(script)
+        res = _run_and_check(bound, script, capture_log=True, operation="origin_style_layers")
+    except OriginMCPError as exc:
+        failure = exc
+        res = {"log": exc.details.get("log", "")}
 
     records = _parse_sentinel_records(str(res.get("log") or ""))
+    if palette_token is not None and ["PALETTE_CONSUMED"] not in records:
+        if failure is not None:
+            _palette_cleanup(bound, palette_token, failure)
+        else:
+            try:
+                _raise_style_preflight_error(graph_name, records)
+            except OriginMCPError as exc:
+                _palette_cleanup(bound, palette_token, exc)
+                raise
+            failure = OriginMCPError(
+                ErrorCode.LABTALK_RUNTIME_ERROR,
+                "Origin returned no palette token readback.",
+                details={"log": res.get("log", "")},
+            )
+            _palette_cleanup(bound, palette_token, failure)
+    _raise_style_preflight_error(graph_name, records)
+    progress = {
+        "graph_name": graph_name,
+        "completed_layers": [
+            _record_int(r[1]) for r in records if len(r) == 2 and r[0] == "STYLE_LAYER_DONE"
+        ],
+    }
+    abandoned_layer_uids = [
+        uid
+        for r in records
+        if len(r) == 2 and r[0] == "RESIZE_ABANDONED"
+        for item in r[1].split(",")
+        if (uid := _record_int(item))
+    ]
+    if abandoned_layer_uids:
+        progress["abandoned_layer_uids"] = abandoned_layer_uids
+    if failure is None and ["RESIZE_CONFIRMATION_REJECTED"] in records:
+        failure = OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "This confirmation no longer matches a recoverable record of deleted layers.",
+            details={"stage": "resize_recovery"},
+        )
+    if failure is None and any(r[0] == "RESIZE_RECOVERY_PENDING" for r in records):
+        failure = OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            "An unresolved resize recovery record is blocking this graph.",
+            details={"stage": "resize_recovery"},
+        )
     styled_rec = next((r for r in records if r and r[0] == "STYLED" and len(r) >= 2), None)
-    if styled_rec is None:
-        raise OriginMCPError(
+    if failure is None and styled_rec is None:
+        failure = OriginMCPError(
             ErrorCode.LABTALK_RUNTIME_ERROR,
             f"origin_style_layers on '{graph_name}' returned no STYLED completion sentinel.",
-            details={"graph_name": graph_name, "log": res.get("log", "")},
+            details={"log": res.get("log", "")},
+            hint="Inspect any completed edits before retrying.",
         )
-    _assert_active_window_matches(styled_rec[1], graph_name, kind="graph")
+    if styled_rec is not None:
+        _assert_active_window_matches(styled_rec[1], graph_name, kind="graph")
+
+    verification: dict[str, Any] = {}
+    colormap_applied: dict[int, ColormapInfo] = {}
+    if colormaps:
+        try:
+            colormap_applied = _read_style_colormaps(graph_name, records, colormaps, palettes)
+            verification["colormap"] = {"verified_layers": sorted(colormap_applied)}
+        except OriginMCPError as exc:
+            verification["colormap"] = exc.details
+            failure = failure or exc
+
+    page_width_mm = page_height_mm = None
+    label_drifts: list[LabelDriftWarning] = []
+    resize_warnings: list[str] = []
+    if page_size is not None:
+        progress.update(_canvas_progress(bound, graph_name, page_size, resize_token, records))
+        try:
+            if progress["resize_settings"] != "verified":
+                raise OriginMCPError(
+                    ErrorCode.LABTALK_RUNTIME_ERROR,
+                    "This request did not start resizing."
+                    if progress["canvas_change"] == "not_started"
+                    else "The resize ended before its final settings and dimensions were verified.",
+                )
+            page_width_mm, page_height_mm, label_drifts, resize_warnings = _verify_canvas_resize(
+                graph_name, page_size, records
+            )
+            verification["resize"] = {
+                "page_width_mm": page_width_mm,
+                "page_height_mm": page_height_mm,
+                "label_drifts": [drift.model_dump() for drift in label_drifts],
+                "warnings": resize_warnings,
+            }
+        except OriginMCPError as exc:
+            verification["resize"] = {"message": exc.message, **exc.details}
+            failure = failure or exc
+    if failure is not None:
+        if colormaps or page_size is not None:
+            failure.details = {**failure.details, **progress, "verification": verification}
+            if page_size is not None and progress["resize_settings"] in ("unverified", "partial"):
+                if "resize_recovery_confirmation" in progress:
+                    failure.hint = (
+                        "Ask the user to confirm abandoning recovery for the listed deleted "
+                        "layers. Then retry this graph in the same open project and pass "
+                        "resize_recovery_confirmation as page_size.abandon_missing_recovery."
+                    )
+                elif progress["canvas_change"] == "not_started":
+                    failure.hint = (
+                        "Inspect the graph and any pending settings in the same open project. "
+                        "Retry without a confirmation to check the current recovery state."
+                    )
+                else:
+                    failure.hint = (
+                        "Inspect the original project and graph. Retry there to recover any "
+                        "pending resize settings before taking a new snapshot."
+                    )
+        raise failure
+    assert styled_rec is not None
 
     live_counts: dict[tuple[int, int], int] = {}
     for rec in records:
@@ -2981,10 +4217,16 @@ def origin_style_layers(
         if not check.lands_on_minor_tick:
             warnings.append(f"{label}: {check.message}")
 
+    warnings.extend(resize_warnings)
     return StyleLayersResult(
         graph_name=styled_rec[1],
         styled_layers=[s.layer_index for s in layers],
         corner_tick_checks=corner_checks,
+        page_width_mm=page_width_mm,
+        page_height_mm=page_height_mm,
+        label_drifts=label_drifts,
+        colormap_applied=colormap_applied,
+        abandoned_layer_uids=abandoned_layer_uids,
         warnings=warnings,
     )
 

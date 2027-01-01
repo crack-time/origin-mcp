@@ -158,8 +158,7 @@ class PlotStyleInfo(BaseModel):
     line_width_pt: float | None = None
     line_style: int | None = None
     symbol_shape: int | None = None
-    # Raw integer returned by `get __dp -z`; units are not yet confirmed as pt on Origin 2027.
-    symbol_size_pt: float | None = None
+    symbol_size_raw: int | None = Field(default=None, description="Native LabTalk get -z value")
 
 
 class ColormapInfo(BaseModel):
@@ -196,7 +195,7 @@ class PlottedDatasetInfo(BaseModel):
     n_points: int
     samples: list[SampledPoint] = Field(default_factory=list)
     native_plot_type: int | None = None
-    requested_plot_kind: PlotKind | None = None
+    requested_plot_kind: PlotKind | Literal["heatmap"] | None = None
     x_range: str | None = None
     y_range: str | None = None
     z_range: str | None = None
@@ -558,6 +557,15 @@ class PlotBindingSpec(BaseModel):
         return self
 
 
+class HeatmapBindingSpec(BaseModel):
+    """Bind the populated grid of a workbook sheet as a virtual-matrix heatmap."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    book_short_name: str
+    sheet_index: int = Field(default=1, ge=1)
+
+
 class LayerComposeSpec(BaseModel):
     """Physical geometry (mm), datasets, and optional polar axis config for one layer."""
 
@@ -569,10 +577,17 @@ class LayerComposeSpec(BaseModel):
     width_mm: float = Field(gt=0)
     height_mm: float = Field(gt=0)
     plots: list[PlotBindingSpec] = Field(default_factory=list)
+    heatmap: HeatmapBindingSpec | None = None
     polar: PolarAxisSpec | None = Field(
         default=None,
         description="Optional polar angular/radial scale and reference-circle settings",
     )
+
+    @model_validator(mode="after")
+    def _validate_heatmap_layer(self) -> LayerComposeSpec:
+        if self.heatmap and (self.plots or self.polar):
+            raise ValueError("A composed heatmap requires its own layer.")
+        return self
 
 
 class LayerScaleInfo(BaseModel):
@@ -656,6 +671,69 @@ class CurveStyleSpec(BaseModel):
     )
 
 
+class ColormapSpec(BaseModel):
+    """Apply a palette and/or Z levels to the single colormap plot of a heatmap layer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    plot_index: int = Field(ge=1, description="One-based index of the native type-105 heatmap")
+    palette: str | None = Field(default=None, min_length=1, description="PAL name or full path")
+    diverging_stops: tuple[str, str, str] | None = None
+    midpoint: FiniteFloat = Field(default=0.5, gt=0, lt=1)
+    zmin: FiniteFloat | None = None
+    zmax: FiniteFloat | None = None
+    num_major_levels: int | None = Field(default=None, ge=1)
+    num_minor_levels: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_changes(self) -> ColormapSpec:
+        if self.palette is not None and self.diverging_stops is not None:
+            raise ValueError("Specify either palette or diverging_stops.")
+        if self.diverging_stops is None and "midpoint" in self.model_fields_set:
+            raise ValueError("midpoint requires diverging_stops.")
+        if self.zmin is not None and self.zmax is not None and self.zmin >= self.zmax:
+            raise ValueError("zmin must be less than zmax.")
+        if all(
+            value is None
+            for value in (
+                self.palette,
+                self.diverging_stops,
+                self.zmin,
+                self.zmax,
+                self.num_major_levels,
+                self.num_minor_levels,
+            )
+        ):
+            raise ValueError("Provide a palette, diverging stops, a Z bound or a level count.")
+        return self
+
+
+class PageResizeSpec(BaseModel):
+    """Resize the canvas in millimeters with graph layers fixed during the resize."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    width_mm: FiniteFloat = Field(gt=0)
+    height_mm: FiniteFloat = Field(gt=0)
+    abandon_missing_recovery: str | None = Field(
+        default=None,
+        max_length=12000,
+        pattern=r"^[1-9][0-9]{0,9}:[1-9][0-9]{0,13}:[1-9][0-9]{0,9}(,[1-9][0-9]{0,9})*$",
+        description=(
+            "Copy resize_recovery_confirmation from the blocked resize after the user "
+            "confirms abandoning recovery for the listed deleted layers."
+        ),
+    )
+
+
+class LabelDriftWarning(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    layer_index: int
+    name: str
+    changes: dict[str, tuple[float, float]]
+
+
 class LayerStyleSpec(BaseModel):
     """Declarative publication styling for a single layer (cartesian or polar).
 
@@ -708,10 +786,13 @@ class LayerStyleSpec(BaseModel):
     x_tick_label_pt: FiniteFloat | None = Field(default=None, gt=0)
     y_tick_label_pt: FiniteFloat | None = Field(default=None, gt=0)
     curves: list[CurveStyleSpec] = Field(default_factory=list)
+    colormap: ColormapSpec | None = None
     remove_default_titles: bool = False
 
     @model_validator(mode="after")
     def _validate_polar_direction(self) -> LayerStyleSpec:
+        if self.polar and self.colormap:
+            raise ValueError("Colormap styling applies to Cartesian heatmap layers.")
         if self.polar and self.x_reverse is not None:
             raise ValueError(
                 "x_reverse applies to Cartesian layers. Use PolarAxisSpec.angular_direction."
@@ -725,6 +806,11 @@ class StyleLayersResult(BaseModel):
     graph_name: str
     styled_layers: list[int]
     corner_tick_checks: list[CornerTickCheckResult] = Field(default_factory=list)
+    page_width_mm: float | None = None
+    page_height_mm: float | None = None
+    label_drifts: list[LabelDriftWarning] = Field(default_factory=list)
+    colormap_applied: dict[int, ColormapInfo] = Field(default_factory=dict)
+    abandoned_layer_uids: list[int] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 

@@ -10,23 +10,23 @@
 
 Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and **Windows embedded automatic Bridge (`Origin MCP Bridge`)**, engineered for deterministic scientific plotting in both **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** setups.
 
-## Install v0.5.1 (recommended)
+## Install v0.6.0 (recommended)
 
 Paste the following into an AI assistant that can install tools locally. The AI
 installs and configures both components once. Afterward, opening Origin
 automatically starts its Bridge, without an Apps Gallery click.
 
-> The tag-based command is for the published v0.5.1 release. Before the tag is
+> The tag-based command is for the published v0.6.0 release. Before the tag is
 > created, test from the reviewed local checkout using
 > `uv tool install --force "<checkout path>"` in the client's launch environment.
 > Install the MCP and Bridge from the same version.
 
 ```text
-Install origin-mcp v0.5.1 on this machine and enable automatic Bridge startup.
+Install origin-mcp v0.6.0 on this machine and enable automatic Bridge startup.
 Identify my MCP client and where it launches stdio servers (Windows or WSL).
 Install missing Git, uv and Python 3.11+ where possible, ensure PATH resolves
 the installed executable, and run in that environment:
-uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.5.1
+uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.6.0
 origin-mcp --version
 
 Identify the intended Windows Origin User Files Folder (%Y) and Apps directory (%@A).
@@ -41,10 +41,10 @@ Configure origin-mcp serve with per-PID discovery; read back and verify its path
 
 Using the same installed version, run this as ONE command with the verified path:
 origin-mcp install-bridge --replace --auto-start --origin-user-files "<verified User Files Folder>"
-Check ok=true, mcp_version=0.5.1, bridge_version=0.5.1, auto_start=true,
+Check ok=true, mcp_version=0.6.0, bridge_version=0.6.0, auto_start=true,
 activation=next_origin_launch, the event file and bridge.ini. Verify no old
 origin-mcp Gallery registration or manual launch files remain.
-Run origin-mcp doctor; verify the expected Bridge version is 0.5.1.
+Run origin-mcp doctor; verify the expected Bridge version is 0.6.0.
 BRIDGE_UNREACHABLE (or an old already-running Bridge) is expected until the next launch.
 Do not close/restart Origin, save or alter an open project, or manually activate
 its current Bridge. If files are locked, report the blocker instead of forcing a restart.
@@ -57,7 +57,7 @@ If an explicit target is unavailable, report the error rather than falling back.
 ## How it works
 
 The recommended installation opts in with `--auto-start`; MCP and the embedded
-Windows Bridge are normally installed from v0.5.1. Origin starts a Bridge in each new window
+Windows Bridge are normally installed from v0.6.0. Origin starts a Bridge in each new window
 using the registered User Files Folder after startup, on its UI thread when idle.
 Existing Origin.ini settings and other startup handlers are preserved.
 The installer checks the actual per-Windows-user LocalApplicationData/OriginLab/Apps
@@ -71,25 +71,24 @@ there is no public Bridge pause command.
 
 ## Upgrade from an older installation
 
-Install the matching v0.5.1 MCP CLI first (the command above replaces the previous
-tool), remove the old fixed-handshake arguments/environment from the client
-configuration without changing other entries, and replace the old Bridge runtime using
-`install-bridge --replace --auto-start` and the verified User Files Folder path.
-Automatic Bridge startup supports per-PID discovery only; v0.3.0 and its older
-Bridge did not support this workflow. When upgrading from v0.4.0, reinstall the
-Windows Bridge and reopen Origin so the native `write_worksheet` RPC is available.
-When upgrading from v0.5.0 to v0.5.1, no new Bridge RPC was added: an existing
-v0.5.0 Windows Bridge remains wire-compatible with `origin-mcp v0.5.1`, so reinstalling
-the Bridge alongside v0.5.1 is optional. Do not use a pinned legacy handshake or
-delete another instance's registry file. `origin-mcp doctor` and the server
-stderr identify detectable fixed-handshake configuration.
+Install the v0.6.0 MCP CLI using the command above. An existing Bridge v0.5.0 or
+v0.5.1 is wire-compatible, and upgrading it is optional. The release uses the
+existing Bridge RPCs and wire protocol 1. To update the Bridge or upgrade from
+v0.4.0 or earlier, run `install-bridge --replace --auto-start` with the verified
+User Files Folder and reopen Origin when convenient. This provides the native
+`write_worksheet` RPC introduced in v0.5.0.
 
-## Uninstall v0.5.1
+Automatic startup uses per-PID discovery. Remove legacy fixed-handshake client
+arguments and environment variables while preserving other settings.
+`origin-mcp doctor` reports detectable fixed-handshake configuration and
+whether a detected Bridge upgrade is optional.
+
+## Uninstall v0.6.0
 
 Give this prompt to the AI that configured your MCP client:
 
 ```text
-Completely uninstall origin-mcp v0.5.1 from my machine.
+Completely uninstall origin-mcp v0.6.0 from my machine.
 Identify the actual installation method, MCP client configuration and Windows
 Origin User Files Folder (%Y) and Apps directory (%@A). Confirm the target
 profile and any other profiles sharing that Apps directory; do not guess.
@@ -127,13 +126,14 @@ replaying stale content. A retained handler or unknown App file is reported
 as incomplete, not silently deleted. If a stopped Bridge handshake remains locked,
 unlock it and retry; only the recorded, unchanged handshake can be removed.
 
-See [typed plotting](docs/typed-plotting.md) for structured `plot_kind` options
-(`line`, `scatter`, `line_symbol`, `column`, `bar`, `area`, `histogram`, `box`, and
-pre-binned `polar_bar` rose charts with optional reference circles and independent
-angular/radial tick styling).
+See [structured plotting](docs/typed-plotting.md) for native XY and univariate
+types, pre-binned polar bar charts, virtual-matrix heatmaps, colormap editing,
+and font-preserving canvas resize.
 
-See the [v0.5.1 release notes](docs/release-notes-v0.5.1.md) for additive graph
-inspection, new LabTalk guards, and OriginPro 2027 trap documentation. Earlier notes are
-in [v0.5.0 release notes](docs/release-notes-v0.5.0.md) and
-[v0.4.0 release notes](docs/release-notes-v0.4.0.md). The event mechanism is
-documented by [OriginLab](https://docs.originlab.com/labtalk/guide/on-starting-origin/).
+See the [v0.6.0 release notes](docs/release-notes-v0.6.0.md) for the new tool
+options and the symbol-size inspection field migration. Earlier notes are in
+[v0.5.1](docs/release-notes-v0.5.1.md),
+[v0.5.0](docs/release-notes-v0.5.0.md), and
+[v0.4.0](docs/release-notes-v0.4.0.md).
+The startup event mechanism is documented by
+[OriginLab](https://docs.originlab.com/labtalk/guide/on-starting-origin/).
