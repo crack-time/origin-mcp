@@ -25,8 +25,12 @@ font-preserving canvas resize to the existing 12 tools.
   and reports title and legend drift or clipping. An interrupted resize can
   leave one dimension written. Recovery restores and verifies the temporary
   settings on surviving original layers of the same graph, including after a
-  graph rename or layer reorder. Unverified settings stay pending and are
-  reported before a retry can take a new snapshot. Frame, font, and label
+  graph rename or layer reorder. Unverified settings stay pending. When the
+  only remaining entries are verified missing layers, the user can authorize
+  abandoning their recovery. Copy the reported confirmation into
+  `page_size.abandon_missing_recovery` on a retry of the same graph in the
+  same open project. The retry validates the exact record and reports
+  abandoned layer IDs alongside the final dimensions. Frame, font, and label
   readback uses the restored layer modes.
 
 See [structured plotting](typed-plotting.md) for payloads and readback.

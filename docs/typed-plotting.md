@@ -73,9 +73,25 @@ were restored. If the Bridge was unreachable during recovery, retry with the
 same graph in the same open project, using its current name. The retry uses
 native IDs to find the original graph and layers before taking a new snapshot.
 If an original layer is missing or its settings conflict with the snapshot,
-the tool reports the pending layer and the settings it could restore.
-A combined edit reports the independent colormap and canvas verification
-outcomes when either phase fails.
+the tool reports the pending layers and the settings it could restore.
+`canvas_change: "not_started"` means the current call made no canvas size
+writes, even if the observed dimensions already match the request.
+
+If the only unresolved entries are verified missing layers, the error includes
+`missing_layer_uids` and `resize_recovery_confirmation`. Ask the user to
+confirm in chat that recovery for those layers can be abandoned. Then retry
+`origin_style_layers` for the same graph in the same open project with the
+requested dimensions and copy the returned value into
+`page_size.abandon_missing_recovery`. The tool rechecks the recovery record and
+the missing layers before proceeding. A successful response reports
+`abandoned_layer_uids` and the final canvas dimensions.
+
+Leave the confirmation field out for ordinary retries. If the confirmation
+is rejected, inspect the graph and request a fresh recovery report before
+asking again. Recovery records stay pending when the page or surviving layers
+have unresolved settings or their state cannot be verified. Closing the project
+clears its temporary recovery records. A combined edit reports the independent
+colormap and canvas verification outcomes when either phase fails.
 
 ```json
 {"graph_name":"Graph1","page_size":{"width_mm":50,"height_mm":33}}

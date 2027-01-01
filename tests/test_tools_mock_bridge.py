@@ -3060,12 +3060,19 @@ def test_resize_journal_follows_graph_uid_after_rename(
     journals: dict[int, tuple[int, int, int, int]] = {}
     interrupted = True
     layer_removed = False
+    layer_readback = "missing"
+    drop_begin = False
     calls = 0
 
     def run(script: str, **_: Any) -> dict[str, Any]:
         nonlocal calls
         calls += 1
         if "RESIZE_RECOVERED" in script:
+            if drop_begin:
+                assert script.index("range2uid(__rs_named_ref$)") < script.index("win -a")
+                assert script.index("[1] ==") < script.index("win -a")
+                assert "win -a %(__rs_prior_window$)" in script
+                return {"ok": True, "log": "", "active_window": "OtherWindow"}
             assert 'string __rs_journal$ = "_omcprUID101"' in script
             assert "uid2name(101)" in script
             raise OriginMCPError(ErrorCode.BRIDGE_UNREACHABLE, "recovery unavailable")
@@ -3079,19 +3086,41 @@ def test_resize_journal_follows_graph_uid_after_rename(
             "layer.fixed = __rs_fixed"
         )
         assert script.index("RESIZE_RECOVERY_PENDING") < script.index("page.width =")
-        if layer_removed and uid in journals:
+        requested = re.search(r'__rs_confirm.CompareNoCase\("([0-9:,]+)"\)', script)
+        if requested:
+            assert script.index("RESIZE_CONFIRMATION_REJECTED") < script.index("page.kar =")
+            assert script.index("__rs_present.Find") < script.index("RESIZE_ABANDONED")
+        token = "101:1234:201"
+        abandon = bool(
+            requested and requested[1] == token and uid in journals and layer_readback == "missing"
+        )
+        if requested and uid not in journals:
+            records: list[tuple[Any, ...]] = [("RESIZE_CONFIRMATION_REJECTED",)]
+        elif layer_removed and uid in journals and not abandon:
             modes[uid] = (*modes[uid][:2], *journals[uid][2:])
-            records: list[tuple[Any, ...]] = [
+            records = [
                 ("RESIZE_PAGE_RECOVERED",),
                 ("RESIZE_LAYER_PENDING", 201),
                 ("RESIZE_RECOVERY_PENDING", 1000, 1000, 1181, 1000),
             ]
+            if layer_readback == "missing":
+                records.extend([("RESIZE_LAYER_MISSING", 201), ("RESIZE_CONFIRMATION", token)])
+            if requested:
+                records.append(("RESIZE_CONFIRMATION_REJECTED",))
         elif interrupted:
             journals[uid] = modes[uid]
             modes[uid] = (4, 1, 3, 0)
-            records = [("RESIZE_BEGIN", 1000, 1000, uid), ("RESIZE_WIDTH", 1181)]
+            records = (
+                []
+                if drop_begin
+                else [
+                    ("RESIZE_BEGIN", 1000, 1000, uid),
+                    ("RESIZE_WIDTH", 1181),
+                ]
+            )
         else:
-            modes[uid] = journals.pop(uid, modes[uid])
+            saved = journals.pop(uid, modes[uid])
+            modes[uid] = (*modes[uid][:2], *saved[2:]) if abandon else saved
             records = [
                 ("RESIZE_BEGIN", 1000, 1000, uid),
                 ("RESIZE_RESTORED", 1000, 1000, 1181, 780),
@@ -3100,13 +3129,21 @@ def test_resize_journal_follows_graph_uid_after_rename(
                 ("RESIZE_LAYER_AFTER", 1, 4, 0, 1, 2, 3, 4, 9, 10),
                 ("STYLED", name),
             ]
+            if abandon:
+                records.insert(0, ("RESIZE_ABANDONED", 201))
         return {"ok": not interrupted, "log": _phase_b_records(records), "active_window": name}
 
     monkeypatch.setattr(runtime, "run_labtalk", run)
 
-    def resize(graph: str) -> StyleLayersResult:
+    def resize(
+        graph: str, *, height_mm: float = 33, confirmation: str | None = None
+    ) -> StyleLayersResult:
         return impl.origin_style_layers(
-            client, graph_name=graph, page_size=PageResizeSpec(width_mm=50, height_mm=33)
+            client,
+            graph_name=graph,
+            page_size=PageResizeSpec(
+                width_mm=50, height_mm=height_mm, abandon_missing_recovery=confirmation
+            ),
         )
 
     with pytest.raises(OriginMCPError) as initial:
@@ -3126,7 +3163,41 @@ def test_resize_journal_follows_graph_uid_after_rename(
     layer_removed = True
     modes[101] = (6, 0, 3, 0)  # The replacement layer has its own modes.
     with pytest.raises(OriginMCPError) as incomplete:
-        resize("GraphRenamed")
+        resize("GraphRenamed", height_mm=42.333)
     assert modes[101] == (6, 0, 2, 1) and journals[101] == (1, 0, 2, 1)
     assert incomplete.value.details["pending_layer_uids"] == [201]
     assert incomplete.value.details["page_settings_restored"] and calls == 7
+    assert incomplete.value.details["canvas_change"] == "not_started"
+    assert incomplete.value.details["canvas_resized"] is False
+    assert incomplete.value.details["observed_canvas_mm"] == [49.996, 42.333]
+    token = incomplete.value.details["resize_recovery_confirmation"]
+    assert token == "101:1234:201"
+
+    for graph, value, state in [
+        ("Graph1", token, "missing"),
+        ("GraphRenamed", "101:1234:202", "missing"),
+        ("GraphRenamed", token, "present_conflict"),
+        ("GraphRenamed", token, "uncertain"),
+    ]:
+        layer_readback = state
+        with pytest.raises(OriginMCPError) as rejected:
+            resize(graph, confirmation=value)
+        assert rejected.value.code == ErrorCode.INVALID_REQUEST
+        assert rejected.value.details["canvas_change"] == "not_started"
+        assert 101 in journals and modes[101] == (6, 0, 2, 1)
+        if state != "missing":
+            assert "resize_recovery_confirmation" not in rejected.value.details
+
+    layer_readback = "missing"
+    accepted = resize("GraphRenamed", confirmation=token)
+    assert accepted.abandoned_layer_uids == [201] and accepted.page_height_mm == pytest.approx(
+        33, abs=0.022
+    )
+    assert modes[101] == (6, 0, 2, 1) and not journals
+    with pytest.raises(OriginMCPError, match="no longer matches"):
+        resize("GraphRenamed", confirmation=token)
+
+    interrupted = drop_begin = True
+    with pytest.raises(OriginMCPError) as lost:
+        resize("GraphRenamed")
+    assert lost.value.details["canvas_change"] == "unknown"

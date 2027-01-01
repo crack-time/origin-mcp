@@ -715,6 +715,15 @@ class PageResizeSpec(BaseModel):
 
     width_mm: FiniteFloat = Field(gt=0)
     height_mm: FiniteFloat = Field(gt=0)
+    abandon_missing_recovery: str | None = Field(
+        default=None,
+        max_length=12000,
+        pattern=r"^[1-9][0-9]{0,9}:[1-9][0-9]{0,13}:[1-9][0-9]{0,9}(,[1-9][0-9]{0,9})*$",
+        description=(
+            "Copy resize_recovery_confirmation from the blocked resize after the user "
+            "confirms abandoning recovery for the listed deleted layers."
+        ),
+    )
 
 
 class LabelDriftWarning(BaseModel):
@@ -801,6 +810,7 @@ class StyleLayersResult(BaseModel):
     page_height_mm: float | None = None
     label_drifts: list[LabelDriftWarning] = Field(default_factory=list)
     colormap_applied: dict[int, ColormapInfo] = Field(default_factory=dict)
+    abandoned_layer_uids: list[int] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 

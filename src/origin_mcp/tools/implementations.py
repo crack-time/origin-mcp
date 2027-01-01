@@ -3348,10 +3348,57 @@ def _resize_snapshot_lines(phase: str) -> list[str]:
     ]
 
 
-def _restore_resize_lines(outcome: str) -> list[str]:
+def _missing_resize_layers_lines(confirmation: str | None) -> list[str]:
+    fs = FIELD_SEP
+    j = "%(__rs_journal$)"
+    lines = [
+        'string __rs_present$ = ",";',
+        "int __rs_live_count = page.nlayers; int __rs_scan_ok = __rs_live_count > 0;",
+        "for (int __rs_i=1; __rs_i <= __rs_live_count; __rs_i++) {",
+        '    string __rs_ref$ = "[%H]$(__rs_i)!";',
+        "    int __rs_uid = range2uid(__rs_ref$);",
+        '    if (!(__rs_uid > 0) || __rs_present.Find(",$(__rs_uid),") > 0) {',
+        "        __rs_scan_ok = 0; break;",
+        "    }",
+        '    __rs_present$ = __rs_present$ + "$(__rs_uid),";',
+        "}",
+        'string __rs_missing$ = ""; int __rs_missing_count = 0;',
+        "if (__rs_scan_ok && page.nlayers == __rs_live_count) {",
+        "    for (int __rs_saved=1; __rs_saved <= __rs_count; __rs_saved++) {",
+        f"        int __rs_left = {j}[11 + 3 * (__rs_saved-1)];",
+        '        if (__rs_left > 0 && __rs_present.Find(",$(__rs_left),") == 0) {',
+        '            if (__rs_missing_count > 0) { __rs_missing$ = __rs_missing$ + ","; }',
+        '            __rs_missing$ = __rs_missing$ + "$(__rs_left)"; __rs_missing_count++;',
+        f'            type "{SENTINEL}{fs}RESIZE_LAYER_MISSING{fs}$(__rs_left)";',
+        "        }",
+        "    }",
+        "}",
+        f"if (__rs_missing_count == __rs_pending && {j}[10] == 1) {{",
+        f'    string __rs_confirm$ = "$(__rs_graph_uid):$({j}[1],%0.0f):%(__rs_missing$)";',
+        f'    type "{SENTINEL}{fs}RESIZE_CONFIRMATION{fs}%(__rs_confirm$)";',
+    ]
+    if confirmation is not None:
+        lines += [
+            f'    if (__rs_confirm.CompareNoCase("{escape_labtalk_string(confirmation)}") == 0) {{',
+            "        __rs_abandoned$ = __rs_missing$;",
+            "    }",
+        ]
+    return [*lines, "}"]
+
+
+def _restore_resize_lines(
+    outcome: str, *, identify_missing: bool = False, confirmation: str | None = None
+) -> list[str]:
     """Restore only surviving original objects and remember which modes were verified."""
     fs = FIELD_SEP
     j = "%(__rs_journal$)"
+    pending = (
+        f'type "{SENTINEL}{fs}RESIZE_RECOVERY_PENDING'
+        f"{fs}$(__rs_old_width){fs}$(__rs_old_height){fs}$(page.width,%0.16g){fs}"
+        '$(page.height,%0.16g)"; return;'
+    )
+    reject = f'type "{SENTINEL}{fs}RESIZE_CONFIRMATION_REJECTED";'
+    pending_details = _missing_resize_layers_lines(confirmation) if identify_missing else []
     # Layout: token, graph UID, count, active-layer UID, page unit/lock/width/height,
     # journal kind, page-restored flag, then triples of layer UID, unit and fixed mode. Zero
     # out a layer UID only after restoring and verifying that exact layer.
@@ -3400,21 +3447,48 @@ def _restore_resize_lines(outcome: str) -> list[str]:
         f'    if (__rs_left > 0) {{ __rs_pending++; type "{SENTINEL}{fs}RESIZE_LAYER_PENDING'
         f'{fs}$(__rs_left)"; }}',
         "}",
-        f'if (__rs_pending) {{ type "{SENTINEL}{fs}RESIZE_RECOVERY_PENDING'
-        f"{fs}$(__rs_old_width){fs}$(__rs_old_height){fs}$(page.width,%0.16g){fs}"
-        '$(page.height,%0.16g)"; return; }',
+        *(['string __rs_abandoned$ = "";'] if confirmation is not None else []),
+        "if (__rs_pending) {",
+        *("    " + line for line in pending_details),
+        *(
+            [f"    if (__rs_abandoned.GetLength() == 0) {{ {reject} {pending} }}"]
+            if confirmation is not None
+            else ["    " + pending]
+        ),
+        "}",
+        *(
+            [f"if (__rs_abandoned.GetLength() == 0) {{ {reject} return; }}"]
+            if confirmation is not None
+            else []
+        ),
         "del %(__rs_journal$);",
         f'if (exist(__rs_journal$) != 0) {{ type "{SENTINEL}{fs}'
         'RESIZE_SETTINGS_UNVERIFIED"; return; }',
+        *(
+            [f'type "{SENTINEL}{fs}RESIZE_ABANDONED{fs}%(__rs_abandoned$)";']
+            if confirmation is not None
+            else []
+        ),
         f'type "{SENTINEL}{fs}{outcome}{fs}$(__rs_old_width){fs}$(__rs_old_height){fs}'
         f'$(page.width,%0.16g){fs}$(page.height,%0.16g)";',
     ]
 
 
-def _resume_resize_lines() -> list[str]:
+def _resume_resize_lines(confirmation: str | None) -> list[str]:
     fs = FIELD_SEP
     reject = f'type "{SENTINEL}{fs}RESIZE_SETTINGS_UNVERIFIED"; return;'
     j = "%(__rs_journal$)"
+    if confirmation is not None:
+        graph_uid, token, _ = confirmation.split(":")
+        stale = f'type "{SENTINEL}{fs}RESIZE_CONFIRMATION_REJECTED"; return;'
+        return [
+            *_resize_journal_lines(),
+            f"if (__rs_graph_uid != {int(graph_uid)} || exist(__rs_journal$) != 1) {{ {stale} }}",
+            f"if (!({j}[1] == {int(token)} && {j}[9] == {_RESIZE_JOURNAL_KIND})) {{ {stale} }}",
+            *_restore_resize_lines(
+                "RESIZE_PREVIOUS_RECOVERED", identify_missing=True, confirmation=confirmation
+            ),
+        ]
     return [
         *_resize_journal_lines(),
         "if (exist(__rs_journal$) != 0) {",
@@ -3423,7 +3497,10 @@ def _resume_resize_lines() -> list[str]:
         f"    if ({j}[1] == -1 && {j}[2] == __rs_graph_uid && {j}[9] == {_RESIZE_JOURNAL_KIND})"
         " { del %(__rs_journal$); } else {",
         f"        if (!({j}[1] > 0)) {{ {reject} }}",
-        *("        " + line for line in _restore_resize_lines("RESIZE_PREVIOUS_RECOVERED")),
+        *(
+            "        " + line
+            for line in _restore_resize_lines("RESIZE_PREVIOUS_RECOVERED", identify_missing=True)
+        ),
         "    }",
         "}",
     ]
@@ -3489,32 +3566,50 @@ def _canvas_progress(
     details: dict[str, Any] = {}
     recovery_records = records
     pending = any(r[0] == "RESIZE_RECOVERY_PENDING" for r in records)
+    refused = ["RESIZE_CONFIRMATION_REJECTED"] in records
     begin = next((r for r in records if len(r) == 4 and r[0] == "RESIZE_BEGIN"), None)
     if begin is None and ["RESIZE_SETTINGS_UNVERIFIED"] in records:
         details["resize_recovery"] = "The graph identity or resize journal could not be verified."
-    elif observed is None and not pending:
+    elif observed is None and not (pending or refused):
         uid = _record_int(begin[3]) if begin else None
         j = "%(__rs_journal$)"
         guard = [
             "if (exist(__rs_journal$) != 1) { return; }",
             f"if (!({j}[1] == {token})) {{ return; }}",
+            f"if (!({j}[2] == __rs_graph_uid && {j}[9] == {_RESIZE_JOURNAL_KIND})) {{ return; }}",
         ]
         if uid is not None and uid > 0:
-            identify = [
+            lookup = [
                 f'int __rs_graph_uid = {uid}; string __rs_journal$ = "_omcprUID{uid}";',
                 *guard,
                 f"string __rs_target$ = uid2name({uid})$;",
-                "if (__rs_target.GetLength() == 0 || exist(__rs_target$) != 3) { return; }",
-                "win -a %(__rs_target$);",
-                'string __rs_graph$ = "[%H]";',
-                f"if (!(range2uid(__rs_graph$) == {uid})) {{ return; }}",
             ]
         else:
-            identify = [*_style_graph_lines(graph_name, []), *_resize_journal_lines(), *guard]
+            lookup = [
+                f'string __rs_target$ = "{escape_labtalk_string(graph_name)}";',
+                'string __rs_named_ref$ = "[%(__rs_target$)]";',
+                "int __rs_graph_uid = range2uid(__rs_named_ref$);",
+                "if (!(__rs_graph_uid > 0)) { return; }",
+                'string __rs_journal$ = "_omcprUID$(__rs_graph_uid)";',
+                *guard,
+            ]
+        identify = [
+            *lookup,
+            "if (__rs_target.GetLength() == 0 || exist(__rs_target$) != 3) { return; }",
+            'string __rs_prior_window$ = "%H";',
+            "win -a %(__rs_target$);",
+            'string __rs_graph$ = "[%H]";',
+            "if (!(range2uid(__rs_graph$) == __rs_graph_uid)) {",
+            "    if (exist(__rs_prior_window$) > 0) { win -a %(__rs_prior_window$); }",
+            "    return;",
+            "}",
+        ]
         try:
             result = _run_and_check(
                 bound,
-                "\n".join([*identify, *_restore_resize_lines("RESIZE_RECOVERED")]),
+                "\n".join(
+                    [*identify, *_restore_resize_lines("RESIZE_RECOVERED", identify_missing=True)]
+                ),
                 timeout=4.0,
                 operation="origin_style_layers resize recovery",
             )
@@ -3543,6 +3638,17 @@ def _canvas_progress(
             for r in recovery_records
             if len(r) == 2 and r[0] == "RESIZE_LAYER_PENDING"
         ]
+        details["missing_layer_uids"] = [
+            uid
+            for r in recovery_records
+            if len(r) == 2 and r[0] == "RESIZE_LAYER_MISSING" and (uid := _record_int(r[1]))
+        ]
+        confirmation = next(
+            (r[1] for r in recovery_records if len(r) == 2 and r[0] == "RESIZE_CONFIRMATION"),
+            None,
+        )
+        if confirmation is not None:
+            details["resize_recovery_confirmation"] = confirmation
         details["restored_layer_uids"] = [
             _record_int(r[1])
             for r in recovery_records
@@ -3576,10 +3682,12 @@ def _canvas_progress(
     width_record = next((r for r in records if len(r) == 2 and r[0] == "RESIZE_WIDTH"), None)
     if width_record is not None and (width := _optional_float(width_record[1])) is not None:
         details["width_after_write_mm"] = round(page_units_to_mm(width, 3), 3)
+    if begin is None and (pending or refused):
+        change = "not_started"
     return {
         **details,
         "canvas_change": change,
-        "canvas_resized": {"confirmed": True, "unchanged": False}.get(change),
+        "canvas_resized": {"confirmed": True, "unchanged": False, "not_started": False}.get(change),
         "resize_settings": recovery,
     }
 
@@ -3744,9 +3852,11 @@ def origin_style_layers(
     resize_lines = _canvas_resize_lines(page_size, resize_token) if page_size is not None else []
     activation = _style_graph_lines(graph_name, layers)
     lines: list[str] = []
+    confirmation = page_size.abandon_missing_recovery if page_size is not None else None
     if page_size is not None:
+        if confirmation is None:
+            lines.extend(_resume_resize_lines(None))
         lines += [
-            *_resume_resize_lines(),
             "int __rs_initial_layer = page.active;",
             "for (int __rs_check=1; __rs_check <= page.nlayers; __rs_check++) {",
             "    layer -s $(__rs_check);",
@@ -3757,6 +3867,8 @@ def origin_style_layers(
         ]
     for li, cmap in colormaps.items():
         lines.extend(_colormap_target_lines(li, cmap))
+    if confirmation is not None:
+        lines.extend(_resume_resize_lines(confirmation))
     corner_requests: list[tuple[int, str, CornerTickCheckResult, bool]] = []
 
     def _axis_value(
@@ -3985,6 +4097,27 @@ def origin_style_layers(
             _record_int(r[1]) for r in records if len(r) == 2 and r[0] == "STYLE_LAYER_DONE"
         ],
     }
+    abandoned_layer_uids = [
+        uid
+        for r in records
+        if len(r) == 2 and r[0] == "RESIZE_ABANDONED"
+        for item in r[1].split(",")
+        if (uid := _record_int(item))
+    ]
+    if abandoned_layer_uids:
+        progress["abandoned_layer_uids"] = abandoned_layer_uids
+    if failure is None and ["RESIZE_CONFIRMATION_REJECTED"] in records:
+        failure = OriginMCPError(
+            ErrorCode.INVALID_REQUEST,
+            "This confirmation no longer matches a recoverable record of deleted layers.",
+            details={"stage": "resize_recovery"},
+        )
+    if failure is None and any(r[0] == "RESIZE_RECOVERY_PENDING" for r in records):
+        failure = OriginMCPError(
+            ErrorCode.LABTALK_RUNTIME_ERROR,
+            "An unresolved resize recovery record is blocking this graph.",
+            details={"stage": "resize_recovery"},
+        )
     styled_rec = next((r for r in records if r and r[0] == "STYLED" and len(r) >= 2), None)
     if failure is None and styled_rec is None:
         failure = OriginMCPError(
@@ -4015,7 +4148,9 @@ def origin_style_layers(
             if progress["resize_settings"] != "verified":
                 raise OriginMCPError(
                     ErrorCode.LABTALK_RUNTIME_ERROR,
-                    "The resize ended before its final settings and dimensions were verified.",
+                    "This request did not start resizing."
+                    if progress["canvas_change"] == "not_started"
+                    else "The resize ended before its final settings and dimensions were verified.",
                 )
             page_width_mm, page_height_mm, label_drifts, resize_warnings = _verify_canvas_resize(
                 graph_name, page_size, records
@@ -4033,10 +4168,22 @@ def origin_style_layers(
         if colormaps or page_size is not None:
             failure.details = {**failure.details, **progress, "verification": verification}
             if page_size is not None and progress["resize_settings"] in ("unverified", "partial"):
-                failure.hint = (
-                    "Inspect the original project and graph. Retry there to recover any "
-                    "pending resize settings before taking a new snapshot."
-                )
+                if "resize_recovery_confirmation" in progress:
+                    failure.hint = (
+                        "Ask the user to confirm abandoning recovery for the listed deleted "
+                        "layers. Then retry this graph in the same open project and pass "
+                        "resize_recovery_confirmation as page_size.abandon_missing_recovery."
+                    )
+                elif progress["canvas_change"] == "not_started":
+                    failure.hint = (
+                        "Inspect the graph and any pending settings in the same open project. "
+                        "Retry without a confirmation to check the current recovery state."
+                    )
+                else:
+                    failure.hint = (
+                        "Inspect the original project and graph. Retry there to recover any "
+                        "pending resize settings before taking a new snapshot."
+                    )
         raise failure
     assert styled_rec is not None
 
@@ -4079,6 +4226,7 @@ def origin_style_layers(
         page_height_mm=page_height_mm,
         label_drifts=label_drifts,
         colormap_applied=colormap_applied,
+        abandoned_layer_uids=abandoned_layer_uids,
         warnings=warnings,
     )
 
