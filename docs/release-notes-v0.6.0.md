@@ -18,13 +18,16 @@ font-preserving canvas resize to the existing 12 tools.
   are checked in the target Origin palette directories. Three RGB stops
   produce a reusable 1052-byte RIFF PAL in the target User Files Folder.
   Origin reports the applied palette, Z bounds and level counts. The palette
-  edit checks that the preflight project is still open before applying it.
+  edit verifies the open project and the native graph, layer, and plot IDs
+  captured during preflight before it changes any graph settings.
 - Resize a 2D canvas in millimeters and verify its dimensions, layer frames,
   and fonts. The tool restores original layer sizing modes and page settings,
   and reports title and legend drift or clipping. An interrupted resize can
   leave one dimension written. Recovery restores and verifies the temporary
-  settings on the original graph, and any retry on the same live project
-  checks pending recovery before taking a new snapshot.
+  settings on surviving original layers of the same graph, including after a
+  graph rename or layer reorder. Unverified settings stay pending and are
+  reported before a retry can take a new snapshot. Frame, font, and label
+  readback uses the restored layer modes.
 
 See [structured plotting](typed-plotting.md) for payloads and readback.
 
