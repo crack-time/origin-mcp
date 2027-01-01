@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "origin-mcp"
-version = "0.5.1"
+version = "0.6.0"
 description = "Clean-room Origin / OriginPro (2026/2027) MCP server and Windows embedded Python bridge for deterministic Native Windows (Win-to-Win) and WSL-to-Windows scientific plotting."
 readme = "README.md"
 requires-python = ">=3.11"

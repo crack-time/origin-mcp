@@ -123,7 +123,7 @@ def test_per_pid_registry_isolation_and_pinned_env_override(
         assert hs1.is_file()
         assert hs2.is_file()
         assert not legacy.exists()
-        assert info1["bridge_version"] == BRIDGE_VERSION == "0.5.1"
+        assert info1["bridge_version"] == BRIDGE_VERSION == "0.6.0"
         assert info1["instance_id"] == "pid:10101"
         assert info1["initial_project_path"] == r"D:\exp\A.opju"
         assert info2["port"] != info1["port"]
@@ -894,7 +894,7 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert disc_calls == 1
         doc = json.loads(capsys.readouterr().out)
         assert doc["healthy"] is True
-        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.5.1"
+        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.6.0"
         assert doc["instance_count"] == 2
         assert doc["pruned_stale_count"] == 1
         assert not stale_hs.exists()
@@ -911,6 +911,14 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
             "--handshake" in warning and "ORIGIN_MCP_BRIDGE_HANDSHAKE" in warning
             for warning in pinned_doc["warnings"]
         )
+        monkeypatch.setattr(bridge_server_mod, "BRIDGE_VERSION", "0.5.1")
+        assert cli_main(["doctor"]) == 0
+        pinned_previous = json.loads(capsys.readouterr().out)
+        assert any(
+            "v0.5.1 on pid:9501" in w and "v0.6.0 is optional" in w
+            for w in pinned_previous["warnings"]
+        )
+        monkeypatch.setattr(bridge_server_mod, "BRIDGE_VERSION", "0.5.0")
         monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE")
 
         # 2. status (no target -> lists both)

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION: int = 1
-BRIDGE_VERSION: str = "0.5.1"
+BRIDGE_VERSION: str = "0.6.0"
 DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
 DEFAULT_BRIDGE_PORT: int = 47631
 MAX_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
