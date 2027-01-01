@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import itertools
 import math
 import re
@@ -2578,13 +2579,27 @@ def origin_compose_figure(
     }
     if has_heatmap and not any(r and r[0] == "CREATED" for r in records):
         started = [i for kind, i in heatmap_records if kind == "HEATMAP_SOURCE_BEGIN"]
-        if started:
+        if started and len(heatmap_records.get(("HEATMAP_SOURCE", started[-1]), [])) != 5:
             layer_index = started[-1]
             raise OriginMCPError(
                 ErrorCode.INVALID_REQUEST,
                 "Origin could not read the requested heatmap worksheet before creating a graph.",
                 details={"layer_index": layer_index, "log": res.get("log", "")},
                 hint="Check the source workbook short name, one-based sheet index and grid data.",
+            )
+        if started:
+            details = {
+                "stage": "graph_creation",
+                "last_verified_source_layer": started[-1],
+                "log": res.get("log", ""),
+            }
+            if failure is not None:
+                failure.details.update(details)
+                raise failure
+            raise OriginMCPError(
+                ErrorCode.LABTALK_RUNTIME_ERROR,
+                "Origin did not create a graph after reading the heatmap source worksheets.",
+                details=details,
             )
     if failure is not None and not any(
         len(r) > 1 and r[0] in ("CREATED", "COMPOSED", "REFBOOK") for r in records
@@ -2929,7 +2944,10 @@ def _colormap_target_lines(layer_index: int, cmap: ColormapSpec) -> list[str]:
     """Verify the requested plot and that layer.cmap has exactly one eligible target."""
     fs = FIELD_SEP
     types = " || ".join(f"__cm_type == {pt}" for pt in sorted(COLORMAP_PLOT_TYPES))
+    low = f"({cmap.zmin:.17g})" if cmap.zmin is not None else "layer.cmap.zmin"
+    high = f"({cmap.zmax:.17g})" if cmap.zmax is not None else "layer.cmap.zmax"
     return [
+        "int __cm_layer = page.active;",
         f"layer -s {layer_index};",
         "int __cm_count = 0; int __cm_index = 0; int __cm_target = 0;",
         "int __cm_prior = layer.plot;",
@@ -2940,13 +2958,24 @@ def _colormap_target_lines(layer_index: int, cmap: ColormapSpec) -> list[str]:
         f"    if (__cm_index == {cmap.plot_index}) {{ __cm_target = __cm_type; }}",
         "}",
         "if (__cm_prior > 0 && layer.plot != __cm_prior) { layer.plot = __cm_prior; }",
+        "int __cm_bad_range = 0;",
+        f"if (__cm_target == 105 && __cm_count == 1) {{ __cm_bad_range = ({low} >= {high}); }}",
+        "layer -s $(__cm_layer);",
         f'if (__cm_target != 105 || __cm_count != 1) {{ type "{SENTINEL}{fs}CMAP_TARGET_ERROR'
         f'{fs}{layer_index}{fs}{cmap.plot_index}{fs}$(__cm_target){fs}$(__cm_count)"; return; }}',
+        f'if (__cm_bad_range) {{ type "{SENTINEL}{fs}CMAP_RANGE_ERROR{fs}{layer_index}";'
+        " return; }",
     ]
 
 
 def _raise_style_preflight_error(graph_name: str, records: list[list[str]]) -> None:
     for rec in records:
+        if rec[0] == "PALETTE_PROJECT_CHANGED":
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "The Origin project changed after palette preflight, or its identity was lost.",
+                details={"graph_name": graph_name, "stage": "palette_identity"},
+            )
         if len(rec) == 2 and rec[0] == "MISSING_LAYER":
             raise OriginMCPError(
                 ErrorCode.INVALID_REQUEST,
@@ -2979,21 +3008,12 @@ def _raise_style_preflight_error(graph_name: str, records: list[list[str]]) -> N
             )
 
 
-def _colormap_range_guard(layer_index: int, cmap: ColormapSpec) -> str:
-    low = f"({cmap.zmin:.17g})" if cmap.zmin is not None else "layer.cmap.zmin"
-    high = f"({cmap.zmax:.17g})" if cmap.zmax is not None else "layer.cmap.zmax"
-    return (
-        f'if ({low} >= {high}) {{ type "{SENTINEL}{FIELD_SEP}CMAP_RANGE_ERROR'
-        f'{FIELD_SEP}{layer_index}"; return; }}'
-    )
-
-
 def _prepare_style_palettes(
     bound: OriginBridgeClient,
     graph_name: str,
     layers: Sequence[LayerStyleSpec],
     colormaps: dict[int, ColormapSpec],
-) -> dict[int, str]:
+) -> tuple[dict[int, str], str | None]:
     """Resolve all requested named files before generating PALs or editing the graph."""
     fs = FIELD_SEP
     generated = {
@@ -3003,14 +3023,20 @@ def _prepare_style_palettes(
     }
     named = {li: cmap.palette for li, cmap in colormaps.items() if cmap.palette is not None}
     if not named and not generated:
-        return {}
+        return {}, None
+    # Origin's non-plottable temporary datasets survive LabTalk calls but are
+    # cleared on project replacement and excluded from OPJU saves.
+    marker = f"_omcpp{uuid.uuid4().hex[:18]}"
     lines = _style_graph_lines(graph_name, layers)
     for li, cmap in colormaps.items():
         lines.extend(_colormap_target_lines(li, cmap))
-        lines.append(_colormap_range_guard(li, cmap))
     lines += [
         "string __omcp_uff$ = system.path.ini$;",
         "string __omcp_program$ = system.path.program$;",
+        f'if (exist("{marker}") != 0) {{ return; }}',
+        f"create {marker} -t 1;",
+        f"{marker}[1] = 1;",
+        f'if (exist("{marker}") != 1 || !({marker}[1] == 1)) {{ return; }}',
         f'type "{SENTINEL}{fs}PALETTE_DIRS{fs}%(__omcp_uff$){fs}%(__omcp_program$)";',
     ]
     res = _run_and_check(
@@ -3022,12 +3048,36 @@ def _prepare_style_palettes(
     if paths is None or not paths[1] or not paths[2]:
         raise OriginMCPError(
             ErrorCode.LABTALK_RUNTIME_ERROR,
-            "Origin returned no palette search paths.",
-            details={"graph_name": graph_name, "log": res.get("log", "")},
+            "Origin did not confirm the project identity and palette search paths.",
+            details={
+                "graph_name": graph_name,
+                "stage": "palette_preflight",
+                "log": res.get("log", ""),
+            },
         )
-    resolved = {li: resolve_palette(name, paths[1], paths[2]) for li, name in named.items()}
-    resolved.update({li: store_palette(data, paths[1]) for li, data in generated.items()})
-    return resolved
+    try:
+        resolved = {li: resolve_palette(name, paths[1], paths[2]) for li, name in named.items()}
+        resolved.update({li: store_palette(data, paths[1]) for li, data in generated.items()})
+    except OriginMCPError as exc:
+        try:
+            _run_and_check(
+                bound,
+                f'if (exist("{marker}") == 1) {{ if ({marker}[1] == 1) {{ del {marker}; }} }}',
+                operation="origin_style_layers palette preflight cleanup",
+            )
+        except OriginMCPError as cleanup:
+            exc.details["palette_cleanup"] = cleanup.code.value
+        raise
+    return resolved, marker
+
+
+def _consume_palette_marker(marker: str) -> list[str]:
+    reject = f'type "{SENTINEL}{FIELD_SEP}PALETTE_PROJECT_CHANGED"; return;'
+    return [
+        f'if (exist("{marker}") != 1) {{ {reject} }}',
+        f"if (!({marker}[1] == 1)) {{ {reject} }}",
+        f"del {marker};",
+    ]
 
 
 def _apply_colormap_lines(cmap: ColormapSpec, palette: str | None) -> list[str]:
@@ -3115,6 +3165,11 @@ def _read_style_colormaps(
     return applied
 
 
+def _resize_journal_name(graph_name: str) -> str:
+    digest = hashlib.blake2s(graph_name.casefold().encode(), digest_size=8).hexdigest()
+    return f"_omcpr{digest}"
+
+
 def _resize_snapshot_lines(phase: str) -> list[str]:
     fs = FIELD_SEP
     label_fields = ("x", "y", "left", "top", "width", "height", "fsize")
@@ -3122,18 +3177,7 @@ def _resize_snapshot_lines(phase: str) -> list[str]:
     return [
         "for (int __rs_layer=1; __rs_layer <= page.nlayers; __rs_layer++) {",
         "    layer -s $(__rs_layer);",
-        *(
-            [
-                '    __rs_units$ += "$(layer.unit)|";',
-                '    __rs_fixed$ += "$(layer.fixed)|";',
-                "    layer.unit = 4;",
-            ]
-            if before
-            else [
-                "    string __rs_restore_fixed$ = __rs_fixed.GetToken(__rs_layer,'|')$;",
-                "    layer.fixed = %(__rs_restore_fixed$);",
-            ]
-        ),
+        *(["    layer.unit = 4;"] if before else []),
         f'    type "{SENTINEL}{fs}RESIZE_LAYER_{phase}{fs}$(__rs_layer){fs}'
         + fs.join(
             f"$(layer.{prop},%0.16g)"
@@ -3147,19 +3191,60 @@ def _resize_snapshot_lines(phase: str) -> list[str]:
             + '"; }'
             for name in ("XB", "YL", "Legend")
         ],
-        *(
-            ["    layer.fixed = 1;"]
-            if before
-            else [
-                "    string __rs_restore_unit$ = __rs_units.GetToken(__rs_layer,'|')$;",
-                "    layer.unit = %(__rs_restore_unit$);",
-            ]
-        ),
+        *(["    layer.fixed = 1;"] if before else []),
         "}",
     ]
 
 
-def _canvas_resize_lines(page: PageResizeSpec) -> list[str]:
+def _restore_resize_lines(journal: str, outcome: str) -> list[str]:
+    """Restore a journal only after checking all of the original native object IDs."""
+    fs = FIELD_SEP
+    reject = f'type "{SENTINEL}{fs}RESIZE_SETTINGS_UNVERIFIED"; return;'
+    return [
+        'string __rs_graph$ = "[%H]";',
+        f"if (range2uid(__rs_graph$) != {journal}[2] || page.nlayers != {journal}[3]) "
+        f"{{ {reject} }}",
+        f"int __rs_page_unit = {journal}[5]; int __rs_kar = {journal}[6];",
+        f"int __rs_active = {journal}[4];",
+        "for (int __rs_i=1; __rs_i <= page.nlayers; __rs_i++) {",
+        '    string __rs_layer_ref$ = "[%H]$(__rs_i)!";',
+        "    int __rs_cell = 9 + 3 * (__rs_i-1);",
+        f"    if (range2uid(__rs_layer_ref$) != {journal}[__rs_cell]) {{ {reject} }}",
+        "}",
+        "page.kar = __rs_kar; page.unit = __rs_page_unit;",
+        "for (int __rs_i=1; __rs_i <= page.nlayers; __rs_i++) {",
+        "    layer -s $(__rs_i);",
+        "    int __rs_cell = 9 + 3 * (__rs_i-1);",
+        f"    int __rs_unit = {journal}[__rs_cell+1]; int __rs_fixed = {journal}[__rs_cell+2];",
+        "    layer.fixed = __rs_fixed; layer.unit = __rs_unit;",
+        f"    if (layer.unit != __rs_unit || layer.fixed != __rs_fixed) {{ {reject} }}",
+        "}",
+        "layer -s $(__rs_active);",
+        f"if (page.unit != __rs_page_unit || page.kar != __rs_kar) {{ {reject} }}",
+        f'type "{SENTINEL}{fs}{outcome}{fs}$({journal}[7]){fs}$({journal}[8]){fs}'
+        f'$(page.width,%0.16g){fs}$(page.height,%0.16g)";',
+        f"del {journal};",
+    ]
+
+
+def _resume_resize_lines(journal: str) -> list[str]:
+    reject = f'type "{SENTINEL}{FIELD_SEP}RESIZE_SETTINGS_UNVERIFIED"; return;'
+    return [
+        f'if (exist("{journal}") != 0) {{',
+        f'    if (exist("{journal}") != 1) {{ {reject} }}',
+        # A negative marker means the snapshot was never committed, before any temporary writes.
+        f"    if ({journal}[1] == -1) {{ del {journal}; }} else {{",
+        f"        if (!({journal}[1] > 0)) {{ {reject} }}",
+        *(
+            "        " + line
+            for line in _restore_resize_lines(journal, "RESIZE_PREVIOUS_RECOVERED")
+        ),
+        "    }",
+        "}",
+    ]
+
+
+def _canvas_resize_lines(page: PageResizeSpec, journal: str, token: int) -> list[str]:
     widths = [mm_to_page_units(mm, 3) for mm in (page.width_mm, page.height_mm)]
     if any(not math.isfinite(v) or not 0.5 < v < 2**31 for v in widths):
         raise OriginMCPError(
@@ -3167,22 +3252,119 @@ def _canvas_resize_lines(page: PageResizeSpec) -> list[str]:
         )
     width, height = map(round, widths)
     fs = FIELD_SEP
+    reject = f'type "{SENTINEL}{fs}RESIZE_SETTINGS_UNVERIFIED"; return;'
+    # One temporary dataset per graph. It belongs to the live project, survives
+    # a failed RPC, and is not saved to OPJU. Commit the snapshot before edits.
     return [
-        "int __rs_active = page.active;",
-        "int __rs_page_unit = page.unit; int __rs_kar = page.kar;",
-        'string __rs_units$ = ""; string __rs_fixed$ = "";',
+        f'if (exist("{journal}") != 0) {{ {reject} }}',
+        f"create {journal} -t $(8 + 3 * page.nlayers);",
+        f"{journal}[1] = -1;",
+        'string __rs_graph$ = "[%H]";',
+        f"{journal}[2] = range2uid(__rs_graph$);",
+        f"if (!({journal}[2] > 0)) {{ {reject} }}",
+        f"{journal}[3] = page.nlayers; {journal}[4] = page.active;",
+        f"{journal}[5] = page.unit; {journal}[6] = page.kar;",
+        f"{journal}[7] = page.width; {journal}[8] = page.height;",
+        "for (int __rs_i=1; __rs_i <= page.nlayers; __rs_i++) {",
+        "    layer -s $(__rs_i);",
+        '    string __rs_layer_ref$ = "[%H]$(__rs_i)!";',
+        "    int __rs_cell = 9 + 3 * (__rs_i-1);",
+        f"    {journal}[__rs_cell] = range2uid(__rs_layer_ref$);",
+        f"    if (!({journal}[__rs_cell] > 0)) {{ {reject} }}",
+        f"    {journal}[__rs_cell+1] = layer.unit; {journal}[__rs_cell+2] = layer.fixed;",
+        "}",
+        f"{journal}[1] = {token};",
+        f'if (exist("{journal}") != 1 || {journal}[1] != {token}) {{ {reject} }}',
+        f'type "{SENTINEL}{fs}RESIZE_BEGIN{fs}$({journal}[7]){fs}$({journal}[8])";',
         *_resize_snapshot_lines("BEFORE"),
         "page.unit = 3;",
         "page.kar = 0;",
         f"page.width = {width};",
+        f'type "{SENTINEL}{fs}RESIZE_WIDTH{fs}$(page.width,%0.16g)";',
+        "page.kar = 0;",
         f"page.height = {height};",
-        f'type "{SENTINEL}{fs}RESIZE_PAGE{fs}$(page.width,%0.16g){fs}$(page.height,%0.16g)'
-        f'{fs}$(page.unit){fs}$(page.nlayers)";',
-        "page.kar = __rs_kar;",
-        "page.unit = __rs_page_unit;",
         *_resize_snapshot_lines("AFTER"),
-        "layer -s $(__rs_active);",
+        *_restore_resize_lines(journal, "RESIZE_RESTORED"),
+        # Origin reports page width and height in native dots even after restoring page.unit.
+        f'type "{SENTINEL}{fs}RESIZE_PAGE{fs}$(page.width,%0.16g){fs}$(page.height,%0.16g)'
+        f'{fs}3{fs}$(page.nlayers)";',
     ]
+
+
+def _canvas_progress(
+    bound: OriginBridgeClient,
+    graph_name: str,
+    page: PageResizeSpec,
+    journal: str,
+    token: int,
+    records: list[list[str]],
+) -> dict[str, Any]:
+    """Report observed dimensions and recover temporary modes after an interrupted dispatch."""
+    observed = next((r for r in records if len(r) == 5 and r[0] == "RESIZE_RESTORED"), None)
+    recovery = "verified" if observed else "unverified"
+    details: dict[str, Any] = {}
+    if observed is None:
+        try:
+            result = _run_and_check(
+                bound,
+                "\n".join(
+                    [
+                        f'if (exist("{journal}") != 1) {{ return; }}',
+                        f"if (!({journal}[1] == {token})) {{ return; }}",
+                        *_style_graph_lines(graph_name, []),
+                        *_restore_resize_lines(journal, "RESIZE_RECOVERED"),
+                    ]
+                ),
+                timeout=4.0,
+                operation="origin_style_layers resize recovery",
+            )
+            observed = next(
+                (
+                    r
+                    for r in _parse_sentinel_records(str(result.get("log") or ""))
+                    if len(r) == 5 and r[0] == "RESIZE_RECOVERED"
+                ),
+                None,
+            )
+            if observed is None:
+                details["resize_recovery"] = (
+                    "Original resize journal or objects could not be verified."
+                )
+        except OriginMCPError as exc:
+            details["resize_recovery"] = exc.to_dict()
+        if observed is not None:
+            recovery = "restored"
+
+    change = "unknown"
+    if observed is not None:
+        original_w, original_h, final_w, final_h = map(_optional_float, observed[1:])
+        final_page = next((r for r in records if len(r) == 5 and r[0] == "RESIZE_PAGE"), None)
+        if final_page is not None:
+            final_w, final_h = map(_optional_float, final_page[1:3])
+        if None not in (original_w, original_h, final_w, final_h):
+            assert original_w is not None and original_h is not None
+            assert final_w is not None and final_h is not None
+            dims = (page_units_to_mm(final_w, 3), page_units_to_mm(final_h, 3))
+            details["observed_canvas_mm"] = [round(size, 3) for size in dims]
+            if all(
+                abs(actual - wanted) <= 25.4 / 1200 + 1e-8
+                for actual, wanted in zip(dims, (page.width_mm, page.height_mm), strict=True)
+            ):
+                change = "confirmed"
+            elif abs(original_w - final_w) < 1e-6 and abs(original_h - final_h) < 1e-6:
+                change = "unchanged"
+            else:
+                change = "partial"
+
+    width_record = next((r for r in records if len(r) == 2 and r[0] == "RESIZE_WIDTH"), None)
+    if width_record is not None and (width := _optional_float(width_record[1])) is not None:
+        details["width_after_write_mm"] = round(page_units_to_mm(width, 3), 3)
+    return {
+        **details,
+        "canvas_change": change,
+        "canvas_resized": {"confirmed": True, "unchanged": False}.get(change),
+        "resize_settings": recovery,
+    }
 
 
 def _verify_canvas_resize(
@@ -3293,7 +3475,11 @@ def origin_style_layers(
             ErrorCode.INVALID_REQUEST, "Duplicate layer_index in colormap styling."
         )
     # Build and validate local requests before any Origin or filesystem changes.
-    resize_lines = _canvas_resize_lines(page_size) if page_size is not None else []
+    journal = _resize_journal_name(graph_name)
+    resize_token = (uuid.uuid4().int % (1 << 46)) + 1
+    resize_lines = (
+        _canvas_resize_lines(page_size, journal, resize_token) if page_size is not None else []
+    )
     lines = _style_graph_lines(graph_name, layers)
     if page_size is not None:
         lines += [
@@ -3304,10 +3490,10 @@ def origin_style_layers(
             f'{fs}$(__rs_check)"; layer -s $(__rs_initial_layer); return; }}',
             "}",
             "layer -s $(__rs_initial_layer);",
+            *_resume_resize_lines(journal),
         ]
     for li, cmap in colormaps.items():
         lines.extend(_colormap_target_lines(li, cmap))
-        lines.append(_colormap_range_guard(li, cmap))
     corner_requests: list[tuple[int, str, CornerTickCheckResult, bool]] = []
 
     def _axis_value(
@@ -3338,7 +3524,7 @@ def origin_style_layers(
         lines.append(f"layer -s {spec.layer_index};")
         # Keep the Cartesian sizing contract. Polar styles use points or axis data values
         # and do not need to change the layer's geometry units or scaling mode.
-        if not partial:
+        if not partial and page_size is None:
             lines.append("layer.unit = 4;")
             lines.append("layer.fixed = 1;")
         fields_set = spec.model_fields_set
@@ -3483,8 +3669,8 @@ def origin_style_layers(
         layer_scripts.append((spec, lines))
 
     bound = client.for_target(target)
-    palettes = _prepare_style_palettes(bound, graph_name, layers, colormaps)
-    lines = prefix
+    palettes, palette_marker = _prepare_style_palettes(bound, graph_name, layers, colormaps)
+    lines = [*(_consume_palette_marker(palette_marker) if palette_marker else []), *prefix]
     for spec, layer_lines in layer_scripts:
         lines.extend(layer_lines)
         if spec.colormap is not None:
@@ -3509,21 +3695,63 @@ def origin_style_layers(
         "completed_layers": [
             _record_int(r[1]) for r in records if len(r) == 2 and r[0] == "STYLE_LAYER_DONE"
         ],
-        "canvas_resized": any(r[0] == "RESIZE_PAGE" for r in records),
     }
-    if failure is not None:
-        if records and (colormaps or page_size is not None):
-            failure.details.update(progress)
-        raise failure
     styled_rec = next((r for r in records if r and r[0] == "STYLED" and len(r) >= 2), None)
-    if styled_rec is None:
-        raise OriginMCPError(
+    if failure is None and styled_rec is None:
+        failure = OriginMCPError(
             ErrorCode.LABTALK_RUNTIME_ERROR,
             f"origin_style_layers on '{graph_name}' returned no STYLED completion sentinel.",
-            details={**progress, "log": res.get("log", "")},
+            details={"log": res.get("log", "")},
             hint="Inspect any completed edits before retrying.",
         )
-    _assert_active_window_matches(styled_rec[1], graph_name, kind="graph")
+    if styled_rec is not None:
+        _assert_active_window_matches(styled_rec[1], graph_name, kind="graph")
+
+    verification: dict[str, Any] = {}
+    colormap_applied: dict[int, ColormapInfo] = {}
+    if colormaps:
+        try:
+            colormap_applied = _read_style_colormaps(graph_name, records, colormaps, palettes)
+            verification["colormap"] = {"verified_layers": sorted(colormap_applied)}
+        except OriginMCPError as exc:
+            verification["colormap"] = exc.details
+            failure = failure or exc
+
+    page_width_mm = page_height_mm = None
+    label_drifts: list[LabelDriftWarning] = []
+    resize_warnings: list[str] = []
+    if page_size is not None:
+        progress.update(
+            _canvas_progress(bound, graph_name, page_size, journal, resize_token, records)
+        )
+        try:
+            if progress["resize_settings"] != "verified":
+                raise OriginMCPError(
+                    ErrorCode.LABTALK_RUNTIME_ERROR,
+                    "The resize ended before its final settings and dimensions were verified.",
+                )
+            page_width_mm, page_height_mm, label_drifts, resize_warnings = _verify_canvas_resize(
+                graph_name, page_size, records
+            )
+            verification["resize"] = {
+                "page_width_mm": page_width_mm,
+                "page_height_mm": page_height_mm,
+                "label_drifts": [drift.model_dump() for drift in label_drifts],
+                "warnings": resize_warnings,
+            }
+        except OriginMCPError as exc:
+            verification["resize"] = {"message": exc.message, **exc.details}
+            failure = failure or exc
+    if failure is not None:
+        if colormaps or page_size is not None:
+            failure.details = {**failure.details, **progress, "verification": verification}
+            if page_size is not None and progress["resize_settings"] == "unverified":
+                failure.hint = (
+                    "Inspect the original project and graph. Retry there to recover any "
+                    "pending resize settings before taking a new snapshot."
+                )
+        raise failure
+    assert styled_rec is not None
 
     live_counts: dict[tuple[int, int], int] = {}
     for rec in records:
@@ -3555,14 +3783,7 @@ def origin_style_layers(
         if not check.lands_on_minor_tick:
             warnings.append(f"{label}: {check.message}")
 
-    colormap_applied = _read_style_colormaps(graph_name, records, colormaps, palettes)
-    page_width_mm = page_height_mm = None
-    label_drifts: list[LabelDriftWarning] = []
-    if page_size is not None:
-        page_width_mm, page_height_mm, label_drifts, resize_warnings = _verify_canvas_resize(
-            graph_name, page_size, records
-        )
-        warnings.extend(resize_warnings)
+    warnings.extend(resize_warnings)
     return StyleLayersResult(
         graph_name=styled_rec[1],
         styled_layers=[s.layer_index for s in layers],

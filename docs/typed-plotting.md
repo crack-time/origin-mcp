@@ -53,6 +53,8 @@ Use `origin_inspect_graph` to confirm the indices.
   the palette in the same call to reapply its colors to the new levels.
   The result echoes Origin's readback in `colormap_applied`. A readback error may
   follow an applied edit. Check the returned layer and graph before retrying.
+  Palette preflight binds the edit to the project open in Origin during the check.
+  If that project closes or is replaced, select the intended project again.
 
 ## Canvas size
 
@@ -63,6 +65,13 @@ settings, and verifies the rounded canvas size, layer boxes, and fonts. The resu
 reports changes to `XB`, `YL`, and `Legend` and warns when their boxes extend beyond
 the canvas. Reduce layer sizes or adjust title placement separately when the new
 canvas clips content. Preview the result before export.
+
+If a resize is interrupted, Origin can retain a width or height write. The
+error reports the observed canvas state and whether the temporary settings
+were restored. If the Bridge was unreachable during recovery, retry with the
+same graph in the same open project. The retry checks the original settings
+before taking a new snapshot. A combined edit reports the independent
+colormap and canvas verification outcomes when either phase fails.
 
 ```json
 {"graph_name":"Graph1","page_size":{"width_mm":50,"height_mm":33}}

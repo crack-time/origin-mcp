@@ -39,6 +39,7 @@ from origin_mcp.tools.models import (
     PolarAxisSpec,
     PolarReferenceCircleSpec,
     RowRangeSpec,
+    StyleLayersResult,
     WriteColumnSpec,
 )
 
@@ -2720,6 +2721,7 @@ def test_heatmap_compose_verifies_whole_sheet_binding(
     client, runtime, *_ = mock_bridge_env
     expected_book = "FeDOS1"
     vm_source = expected_book
+    fail_creation = False
     scripts: list[str] = []
 
     def run(script: str, **kwargs: Any) -> dict[str, Any]:
@@ -2728,6 +2730,8 @@ def test_heatmap_compose_verifies_whole_sheet_binding(
         records: list[tuple[Any, ...]]
         if "vmatrix __hm = VM4;" in script:
             records = [("HEATMAP_SAMPLES", 1, 3, 2, -4, 0, 5)]
+        elif fail_creation:
+            records = [("HEATMAP_SOURCE_BEGIN", 1), ("HEATMAP_SOURCE", 1, "Grid", 3, 2)]
         else:
             assert "plotvm irng:=[FeDOS1]2! rowpos:=0 colpos:=0 format:=1 type:=105" in script
             assert script.index("HEATMAP_SOURCE") < script.index("win -t p")
@@ -2737,7 +2741,11 @@ def test_heatmap_compose_verifies_whole_sheet_binding(
                 ("HEATMAP_BIND", 1, 105, "[??]!VM4", f"[{vm_source}]Grid!A"),
                 ("COMPOSED", "GraphHM", "", "/UNTITLED/", 1181, 780, 3, 1),
             ]
-        return {"ok": True, "log": _phase_b_records(records), "active_window": "GraphHM"}
+        return {
+            "ok": not fail_creation,
+            "log": _phase_b_records(records),
+            "active_window": "GraphHM",
+        }
 
     monkeypatch.setattr(runtime, "run_labtalk", run)
     layers = [
@@ -2764,6 +2772,12 @@ def test_heatmap_compose_verifies_whole_sheet_binding(
     assert mismatch.value.details["graph_name"] == "GraphHM"
     assert mismatch.value.details["mismatches"][0]["reason"] == "heatmap_binding_readback"
 
+    fail_creation = True
+    with pytest.raises(OriginMCPError) as creation:
+        impl.origin_compose_figure(client, layers=layers)
+    assert creation.value.code == ErrorCode.LABTALK_RUNTIME_ERROR
+    assert creation.value.details["stage"] == "graph_creation"
+
 
 def _phase_b_records(rows: list[tuple[Any, ...]]) -> str:
     return "\n".join(_FS.join(map(str, (SENTINEL, *row))) for row in rows)
@@ -2776,51 +2790,97 @@ def test_heatmap_palette_preflight_and_verified_canvas_resize(
     checked: list[str] = []
     scripts: list[str] = []
     mutation = "success"
+    project = "a"
+    markers: dict[str, str] = {}
+    writes: list[str] = []
+    active_layer = 2
+    original_cartesian_settings = (1, 0, 2, 1)
+    settings = original_cartesian_settings
+    dims = (1000, 1000)
+    journal: tuple[int, tuple[int, int, int, int], tuple[int, int]] | None = None
 
     def to_local(path: str) -> Path:
+        nonlocal project
         checked.append(path)
+        if mutation == "project_switched":
+            project = "b"
         return tmp_path.joinpath(*PureWindowsPath(path).parts[1:])
 
     monkeypatch.setattr(palettes_mod, "to_local_path", to_local)
 
     def run(script: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal active_layer, settings, dims, journal
         scripts.append(script)
+        records: list[tuple[Any, ...]] = []
+        marker = re.search(r"_omcpp[0-9a-f]{18}", script)
+        interrupted = False
         if "PALETTE_DIRS" in script:
             assert kwargs["read_only"]
-            assert "layer.cmap.load" not in script
-            records: list[tuple[Any, ...]] = [("PALETTE_DIRS", r"C:\UFF", r"C:\Program")]
+            assert "layer.cmap.load" not in script and marker
+            assert script.index("layer -s 1;") < script.index("layer -s $(__cm_layer);")
+            active_layer = 2 if "layer -s $(__cm_layer);" in script else 1
+            markers[marker[0]] = project
+            records = [("PALETTE_DIRS", r"C:\UFF", r"C:\Program")]
+        elif marker and "layer.cmap.load" not in script:
+            markers.pop(marker[0], None)
         elif mutation == "wrong_plot":
             records = [("CMAP_TARGET_ERROR", 1, 2, 202, 1)]
+        elif "RESIZE_RECOVERED" in script:
+            assert journal is not None
+            token, saved_settings, old_dims = journal
+            assert f"[1] == {token}" in script
+            assert script.index("range2uid(__rs_layer_ref$)") < script.index("page.kar = __rs_kar")
+            if mutation == "unreachable":
+                raise OriginMCPError(ErrorCode.BRIDGE_UNREACHABLE, "simulated outage")
+            settings = saved_settings
+            records = [("RESIZE_RECOVERED", *old_dims, *dims)]
+            journal = None
         else:
-            assert "layer.x.ticks =" not in script
-            assert script.index("layer.fixed = 1;") < script.index("page.width =")
-            assert script.index("page.kar = 0;") < script.index("page.height =")
-            assert "doc -uw" not in script
-            match = re.search(r'layer\.cmap\.load\("([^"]+)"\)', script)
-            assert match is not None
-            assert script.index("layer.cmap.SetLevels(1);") < match.start()
-            assert to_local(match[1]).is_file()
-            applied = match[1]
-            records = [
-                ("CMAP_APPLIED", 1, 2, applied, -3, 3, 9, 1),
-                ("STYLE_LAYER_DONE", 1),
-                ("RESIZE_LAYER_BEFORE", 1, 11, 4, 26, 22, 9, 10),
-                ("RESIZE_LABEL_BEFORE", 1, "XB", 0, -1, 100, 600, 200, 100, 10),
-            ]
-            if mutation != "aborted":
-                records.extend(
-                    [
-                        ("RESIZE_PAGE", 1181, 780, 3, 1),
-                        ("RESIZE_LAYER_AFTER", 1, 11, 4, 26, 22, 9, 10),
-                        ("RESIZE_LABEL_AFTER", 1, "XB", 0, -1.2, 100, 600, 200, 100, 10),
-                        ("STYLED", "Graph1"),
-                    ]
-                )
-        return {
-            "ok": mutation != "aborted" or "PALETTE_DIRS" in script,
-            "log": _phase_b_records(records),
-            "active_window": "Graph1",
-        }
+            assert marker is not None
+            assert script.index("PALETTE_PROJECT_CHANGED") < script.index("win -a")
+            assert script.index(f"del {marker[0]};") < script.index("layer.cmap.load")
+            if markers.pop(marker[0], None) != project:
+                records = [("PALETTE_PROJECT_CHANGED",)]
+            else:
+                writes.append(project)
+                assert "layer.x.ticks =" not in script
+                snap = re.search(r"(_omcpr[0-9a-f]{16})\[1\] = ([0-9]+);", script)
+                assert snap
+                assert snap.end() < script.index("layer.fixed = 1;") < script.index("page.width =")
+                assert script.index("page.kar = 0;") < script.index("page.height =")
+                assert "RESIZE_PREVIOUS_RECOVERED" in script and "doc -uw" not in script
+                match = re.search(r'layer\.cmap\.load\("([^"]+)"\)', script)
+                assert match and to_local(match[1]).is_file()
+                assert script.index("layer.cmap.SetLevels(1);") < match.start()
+                pal = "wrong.pal" if mutation == "bad_palette_readback" else match[1]
+                if journal is not None:
+                    _, settings, _ = journal  # Pending native journal restored before a retry.
+                journal = (int(snap[2]), settings, dims)
+                records = [
+                    ("CMAP_APPLIED", 1, 2, pal, -3, 3, 9, 1),
+                    ("STYLE_LAYER_DONE", 1),
+                    ("RESIZE_BEGIN", *dims),
+                    ("RESIZE_LAYER_BEFORE", 1, 11, 4, 26, 22, 9, 10),
+                    ("RESIZE_LABEL_BEFORE", 1, "XB", 0, -1, 100, 600, 200, 100, 10),
+                    ("RESIZE_WIDTH", 1181),
+                ]
+                settings = (4, 1, 3, 0)
+                dims = (1181, dims[1])
+                interrupted = mutation in ("aborted", "unreachable")
+                if not interrupted:
+                    _, settings, old_dims = journal
+                    journal = None
+                    dims = (1181, 999 if mutation == "bad_resize_readback" else 780)
+                    records.extend(
+                        [
+                            ("RESIZE_RESTORED", *old_dims, *dims),
+                            ("RESIZE_PAGE", *dims, 3, 1),
+                            ("RESIZE_LAYER_AFTER", 1, 11, 4, 26, 22, 9, 10),
+                            ("RESIZE_LABEL_AFTER", 1, "XB", 0, -1.2, 100, 600, 200, 100, 10),
+                            ("STYLED", "Graph1"),
+                        ]
+                    )
+        return {"ok": not interrupted, "log": _phase_b_records(records), "active_window": "Graph1"}
 
     monkeypatch.setattr(runtime, "run_labtalk", run)
     with pytest.raises(OriginMCPError, match="was not found"):
@@ -2833,7 +2893,7 @@ def test_heatmap_palette_preflight_and_verified_canvas_resize(
                 )
             ],
         )
-    assert len(scripts) == 1
+    assert len(scripts) == 2 and active_layer == 2 and not markers
     assert checked[-2:] == [r"C:\UFF\Palettes\Missing.pal", r"C:\Program\Palettes\Missing.pal"]
 
     mutation = "wrong_plot"
@@ -2841,7 +2901,9 @@ def test_heatmap_palette_preflight_and_verified_canvas_resize(
         impl.origin_style_layers(
             client,
             graph_name="Graph1",
-            layers=[LayerStyleSpec(layer_index=1, colormap=ColormapSpec(plot_index=2, zmin=-3))],
+            layers=[
+                LayerStyleSpec(layer_index=1, colormap=ColormapSpec(plot_index=2, zmin=-3)),
+            ],
         )
     assert wrong_plot.value.details["native_plot_type"] == 202
 
@@ -2859,19 +2921,61 @@ def test_heatmap_palette_preflight_and_verified_canvas_resize(
         )
     ]
     page = PageResizeSpec(width_mm=50, height_mm=33)
-    mutation = "aborted"
-    with pytest.raises(OriginMCPError) as partial:
-        impl.origin_style_layers(client, graph_name="Graph1", layers=layers, page_size=page)
-    assert partial.value.details["completed_layers"] == [1]
-    assert partial.value.details["canvas_resized"] is False
 
-    mutation = "success"
-    result = impl.origin_style_layers(client, graph_name="Graph1", layers=layers, page_size=page)
-    assert len(scripts) == 6
-    assert result.page_width_mm == pytest.approx(50, abs=0.022)
-    assert result.page_height_mm == pytest.approx(33, abs=0.022)
-    assert result.label_drifts[0].changes == {"y": (-1, -1.2)}
-    assert result.colormap_applied[1].palette_exists
+    def style() -> StyleLayersResult:
+        return impl.origin_style_layers(client, graph_name="Graph1", layers=layers, page_size=page)
+
+    mutation = "project_switched"
+    with pytest.raises(OriginMCPError) as changed:
+        style()
+    assert changed.value.details["stage"] == "palette_identity"
+    assert not writes and journal is None and settings == original_cartesian_settings
+    project = "a"
+
+    for failed_mode in ("aborted", "unreachable"):
+        mutation = failed_mode
+        dims = (1000, 1000)
+        calls = len(scripts)
+        with pytest.raises(OriginMCPError) as partial:
+            style()
+        assert len(scripts) - calls == 3
+        details = partial.value.details
+        assert details["completed_layers"] == [1]
+        assert details["verification"]["colormap"]["verified_layers"] == [1]
+        assert details["canvas_resized"] is None
+        if failed_mode == "aborted":
+            assert details["canvas_change"] == "partial"
+            assert details["resize_settings"] == "restored"
+            assert settings == original_cartesian_settings and dims == (1181, 1000)
+        else:
+            assert details["canvas_change"] == "unknown"
+            assert details["resize_settings"] == "unverified"
+            assert settings == (4, 1, 3, 0) and journal is not None
+        mutation = "success"
+        calls = len(scripts)
+        result = style()
+        assert len(scripts) - calls == 2
+        assert settings == original_cartesian_settings and dims == (1181, 780)
+        assert result.page_width_mm == pytest.approx(50, abs=0.022)
+        assert result.page_height_mm == pytest.approx(33, abs=0.022)
+        assert result.label_drifts[0].changes == {"y": (-1, -1.2)}
+        assert result.colormap_applied[1].palette_exists
+
+    for bad_read in ("bad_palette_readback", "bad_resize_readback"):
+        mutation = bad_read
+        with pytest.raises(OriginMCPError) as mismatch:
+            style()
+        details = mismatch.value.details
+        assert details["completed_layers"] == [1]
+        if bad_read == "bad_palette_readback":
+            assert details["canvas_change"] == "confirmed"
+            assert details["verification"]["resize"]["page_width_mm"] == pytest.approx(
+                50, abs=0.022
+            )
+        else:
+            assert details["canvas_change"] == "partial"
+            assert details["verification"]["colormap"]["verified_layers"] == [1]
+
     (pal,) = (tmp_path / "UFF" / "Palettes").glob("*.pal")
     data = pal.read_bytes()
     assert len(data) == 1052
