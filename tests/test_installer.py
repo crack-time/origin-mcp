@@ -54,7 +54,7 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     assert raw_ini.startswith(codecs.BOM_UTF16_LE)
     ini_text = raw_ini.decode("utf-16")
     assert f"Name={APP_NAME}" in ini_text and f"Version={BRIDGE_VERSION}" in ini_text
-    assert BRIDGE_VERSION == __version__ == "0.5.0"
+    assert BRIDGE_VERSION == __version__ == "0.5.1"
     deployed_wire = runpy.run_path(str(res.app_dir / "origin_mcp_bridge" / "wire.py"))
     assert deployed_wire["BRIDGE_VERSION"] == BRIDGE_VERSION
     assert deployed_wire["PROTOCOL_VERSION"] == PROTOCOL_VERSION
@@ -272,7 +272,7 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     payload = json.loads(capsys.readouterr().out)
     assert payload["auto_start"] is True
     assert payload["opx_list_path"] is None
-    assert payload["mcp_version"] == payload["bridge_version"] == "0.5.0"
+    assert payload["mcp_version"] == payload["bridge_version"] == "0.5.1"
     assert payload["activation"] == "next_origin_launch"
     assert payload["origin_user_files"] == str(uff)
     assert Path(payload["startup_event_path"]) == uff / EVENT_FILE

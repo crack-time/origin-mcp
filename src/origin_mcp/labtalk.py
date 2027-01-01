@@ -16,6 +16,10 @@ from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 SENTINEL = "__OMCP__"
 FIELD_SEP = "<|OMCP|>"  # Printable ASCII delimiter immune to `|` and Win32 control-char stripping
+# Native Origin plot type IDs verified live on OriginPro 2027 (10.40) to expose `layer.cmap.*`
+# (P2 + M2 follow-up: 105 heatmap, 220 image, 226 VM contour, 242 3D cmap surface, 243 XYZ contour).
+# Unprobed IDs (e.g. 103, 183-185, 240, 245) are intentionally excluded from inline readback.
+COLORMAP_PLOT_TYPES: frozenset[int] = frozenset({105, 220, 226, 242, 243})
 
 TickDirection = Literal["none", "in", "out", "both"]
 PlotKind = Literal[
@@ -118,6 +122,15 @@ _LOOP_OPEN_RE = re.compile(r"\b(?:for|loop|repeat)\s*\(|\bdoc\s+-e\s+[A-Za-z]+",
 _LABEL_REMOVE_RE = re.compile(r"\blabel\s+-r\s+([A-Za-z_]\w*)", re.IGNORECASE)
 _EXIST_OBJ_GUARD_RE = re.compile(
     r"\bexist\s*\(\s*([A-Za-z_]\w*)\s*,\s*16\s*\)",
+    re.IGNORECASE,
+)
+_CROSS_BOOK_CELL_ASSIGN_RE = re.compile(
+    r"\[([^\[\]]+)\][^\s;=]*!\s*col\((?:[^()]|\([^()]*\))*\)\s*\[[^\]]+\]\s*=(?!=)\s*"
+    r"\[([^\[\]]+)\][^\s;=]*!\s*col\((?:[^()]|\([^()]*\))*\)\s*\[[^\]]+\]",
+    re.IGNORECASE,
+)
+_LAYER_E_NON_PCTC_RE = re.compile(
+    r"(?:^|[;\s{])layer\s+-e\s+(?!%C(?:[\s;})]|$))([^\s;})]+)",
     re.IGNORECASE,
 )
 
@@ -297,6 +310,21 @@ def hex_to_labtalk_color(hex_color: str) -> str:
     """Convert ``#RRGGBB`` into an inline LabTalk ``color(R,G,B)`` expression."""
     r, g, b = hex_to_rgb(hex_color)
     return f"color({r},{g},{b})"
+
+
+def origin_color_to_hex(color_raw: int) -> str | None:
+    """Decode Origin ``get %C -c`` RGB integer (``0x01BBGGRR``) to ``#RRGGBB``.
+
+    Verified live on OriginPro 2027 (10.40): custom ``color(R,G,B)`` values return
+    ``0x01000000 | (B << 16) | (G << 8) | R``. Legacy indexed colors (< ``0x01000000``)
+    return ``None`` so callers never emit a guessed hex value.
+    """
+    if 0x01000000 <= color_raw <= 0x01FFFFFF:
+        r = color_raw & 0xFF
+        g = (color_raw >> 8) & 0xFF
+        b = (color_raw >> 16) & 0xFF
+        return f"#{r:02X}{g:02X}{b:02X}"
+    return None
 
 
 def tick_mode_to_bitmask(major: TickDirection = "out", minor: TickDirection = "out") -> int:
@@ -900,6 +928,46 @@ def check_labtalk_safety(script: str) -> list[LabTalkLintIssue]:
         if not masked:
             continue
 
+        for xbook_m in _CROSS_BOOK_CELL_ASSIGN_RE.finditer(masked):
+            lhs_book = xbook_m.group(1).strip()
+            rhs_book = xbook_m.group(2).strip()
+            if lhs_book.lower() != rhs_book.lower():
+                issues.append(
+                    LabTalkLintIssue(
+                        rule_id="LT016",
+                        line=lineno,
+                        message=(
+                            f"Cross-book indexed cell assignment (`[{lhs_book}]` = "
+                            f"`[{rhs_book}]`) silently no-ops in Origin 2027."
+                        ),
+                        snippet=code,
+                        fix_hint=(
+                            "Assign via range column vectors "
+                            "(`range rsrc = [BookB]1!$(cc); range rdst = [BookA]1!$(cc); "
+                            "rdst = rsrc;`) or use `origin_edit_worksheet`."
+                        ),
+                    )
+                )
+
+        for layer_e_m in _LAYER_E_NON_PCTC_RE.finditer(masked):
+            bad_target = layer_e_m.group(1)
+            issues.append(
+                LabTalkLintIssue(
+                    rule_id="LT017",
+                    line=lineno,
+                    message=(
+                        f"`layer -e {bad_target}` silently no-ops in Origin 2027; "
+                        "`layer -e` only operates on `%C`."
+                    ),
+                    snippet=code,
+                    fix_hint=(
+                        "Use `layer.plot = <index>; layer -e %C;` "
+                        "(note: `layer -e %C` erases the active plot from the layer; "
+                        "to update VM heatmap values, edit the backing workbook in place)."
+                    ),
+                )
+            )
+
         if _PFIT2L_CMD_RE.search(masked):
             pfit2l_lines.append(lineno)
         if _LABEL_POS_RE.search(masked):
@@ -1097,6 +1165,7 @@ def build_inspect_graph_script(graph_name: str) -> str:
     """Build LabTalk script for deep readback of a graph's layers, datasets, and text labels."""
     fs = FIELD_SEP
     act = "\n".join(build_activate_window_lines(graph_name))
+    cmap_cond = " || ".join(f"__pt == {pt}" for pt in sorted(COLORMAP_PLOT_TYPES))
     return (
         f"{act}\n"
         "string __gn$ = page.name$;\n"
@@ -1130,18 +1199,31 @@ def build_inspect_graph_script(graph_name: str) -> str:
         "    layer.unit = __prev_unit;\n"
         "    int __np = 0;\n"
         "    doc -e DY { __np++; }\n"
+        "    int __has_cmap = 0;\n"
         "    for (int __pi = 1; __pi <= __np; __pi++) {\n"
         "        range __dp = $(__pi);\n"
         "        int __pt; get __dp -pt __pt;\n"
+        f"        if ({cmap_cond}) {{ __has_cmap = 1; }}\n"
         "        range -w __src = $(__pi);\n"
         f'        type "{SENTINEL}{fs}PLOTREF{fs}$(__li){fs}$(__pi){fs}$(__pt){fs}%(__src)";\n'
+        "    }\n"
+        "    if (__has_cmap == 1) {\n"
+        "        string __cpal$ = layer.cmap.palette$;\n"
+        f'        type "{SENTINEL}{fs}CMAP{fs}$(__li){fs}%(__cpal$){fs}$(layer.cmap.zmin){fs}'
+        f'$(layer.cmap.zmax){fs}$(layer.cmap.numMajorLevels){fs}$(layer.cmap.numMinorLevels)";\n'
         "    }\n"
         "    if (!layer.is3D) {\n"
         "    doc -e G {\n"
         "        if (%B.type == 0 || %B.type == 2 || %B.type == 3) {\n"
         '            string __lbn$ = "%B";\n'
+        "            string __lbt$ = %B.text$;\n"
         f'            type "{SENTINEL}{fs}LABEL{fs}$(__li){fs}%(__lbn$){fs}$(%B.x){fs}$(%B.y){fs}'
         f'$(%B.fsize){fs}$(%B.rotate){fs}$(%B.attach)";\n'
+        f'            type "{SENTINEL}{fs}LABELMETA{fs}$(__li){fs}%(__lbn$){fs}$(%B.left){fs}'
+        f'$(%B.top){fs}$(%B.width){fs}$(%B.height){fs}$(%B.font){fs}$(%B.background)";\n'
+        f'            type "{SENTINEL}{fs}LABELTEXT_BEGIN{fs}$(__li){fs}%(__lbn$)";\n'
+        "            type __lbt$;\n"
+        f'            type "{SENTINEL}{fs}LABELTEXT_END{fs}$(__li){fs}%(__lbn$)";\n'
         "        }\n"
         "    }\n"
         "    }\n"
