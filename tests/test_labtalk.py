@@ -374,7 +374,13 @@ def test_structured_plot_kind_commands_and_bar_column_switches() -> None:
         "set %C -z 6;",
     ]
     assert build_curve_style_lines(plot_index=1) == []
-    with pytest.raises(ValueError, match="bar_gap_pct"):
-        build_curve_style_lines(plot_index=1, bar_gap_pct=100.0)
-    with pytest.raises(ValueError, match="symbol_size_pt"):
-        build_curve_style_lines(plot_index=1, symbol_size_pt=0.0)
+    nonfinite = (float("nan"), float("inf"), float("-inf"))
+    for value in (100.0, *nonfinite):
+        with pytest.raises(ValueError, match="bar_gap_pct"):
+            build_curve_style_lines(plot_index=1, bar_gap_pct=value)
+    for value in (0.0, *nonfinite):
+        with pytest.raises(ValueError, match="symbol_size_pt"):
+            build_curve_style_lines(plot_index=1, symbol_size_pt=value)
+    for value in nonfinite:
+        with pytest.raises(ValueError, match=r"Curve line width.*finite"):
+            build_curve_style_lines(plot_index=1, width_pt=value)

@@ -204,9 +204,12 @@ def mm_to_page_units(mm: float, page_unit: int = 3) -> float:
 
 def pt_to_curve_width(pt: float) -> int:
     """Convert curve width in points to Origin ``set %C -w`` units (1/500 pt)."""
-    if pt <= 0:
-        raise ValueError(f"Curve line width must be positive, got {pt} pt.")
-    return round(pt * 500.0)
+    width_units = pt * 500.0
+    if pt <= 0 or not math.isfinite(width_units):
+        raise ValueError(
+            f"Curve line width must be positive and finite in Origin units, got {pt} pt."
+        )
+    return round(width_units)
 
 
 def curve_width_to_pt(width_units: int) -> float:
@@ -287,11 +290,11 @@ def build_curve_style_lines(
     if bar_gap_pct is not None:
         if not (0.0 <= bar_gap_pct < 100.0):
             raise ValueError(f"bar_gap_pct must be in [0, 100), got {bar_gap_pct}.")
-        style_cmds.append(f"set %C -vg {bar_gap_pct:g};")
+        style_cmds.append(f"set %C -vg {bar_gap_pct:.17g};")
     if symbol_size_pt is not None:
-        if symbol_size_pt <= 0:
-            raise ValueError(f"symbol_size_pt must be positive, got {symbol_size_pt}.")
-        style_cmds.append(f"set %C -z {symbol_size_pt:g};")
+        if not math.isfinite(symbol_size_pt) or symbol_size_pt <= 0:
+            raise ValueError(f"symbol_size_pt must be finite and positive, got {symbol_size_pt}.")
+        style_cmds.append(f"set %C -z {symbol_size_pt:.17g};")
     if not style_cmds:
         return []
     return [f"layer.plot = {plot_index};", *style_cmds]

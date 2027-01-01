@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
+from pydantic import ValidationError
 
 from _png import _make_minimal_png
 from origin_mcp import paths as paths_mod
@@ -36,6 +37,7 @@ from origin_mcp.tools.models import (
 )
 
 _FS = FIELD_SEP
+_LT_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
 
 class StrictMockOriginRuntime:
@@ -76,6 +78,7 @@ class StrictMockOriginRuntime:
         self.inject_stale_dataset: str | None = None
         self.inject_label_drift_x: float = 0.0
         self.force_ok_false: bool = False
+        self.abort_reference_circle: bool = False
 
         # Pre-populated project objects (including `|` in Long Names to test H10!)
         self.workbooks: dict[str, dict[str, Any]] = {
@@ -610,7 +613,7 @@ class StrictMockOriginRuntime:
                     ("y_inc", r"layer\.y\.inc"),
                     ("x_reverse", r"layer\.x\.reverse"),
                 ):
-                    sm = re.search(rf"{prop}\s*=\s*([\d.-]+);", line)
+                    sm = re.search(rf"{prop}\s*=\s*({_LT_NUMBER});", line)
                     if sm:
                         layers[curr_layer][attr] = (
                             int(float(sm.group(1))) if attr == "x_reverse" else float(sm.group(1))
@@ -738,11 +741,33 @@ class StrictMockOriginRuntime:
                             )
                         )
                 if f"{SENTINEL}{_FS}REFCIRCLE{_FS}{li}{_FS}" in script:
-                    rc_n = re.search(r"wks\.maxrows\s*=\s*(\d+);", script)
-                    rc_r = re.search(r"col\(2\)\[__ri\]\s*=\s*([\d.-]+);", script)
+                    assert (
+                        "newbook sheet:=1 hidden:=1 result:=__refbk$;\n"
+                        f'type "{SENTINEL}{_FS}REFBOOK{_FS}{li}{_FS}%(__refbk$)";'
+                    ) in script
+                    assert re.search(rf"layer -z {_LT_NUMBER}, [01];", script)
+                    helper_name = f"Ref{gname}"
+                    wb = self.workbooks[helper_name] = {
+                        "long_name": "",
+                        "folder": self.active_folder,
+                        "rows": 0,
+                        "cols": [],
+                        "hidden": True,
+                    }
+                    logs.append(_FS.join([SENTINEL, "REFBOOK", str(li), helper_name]))
+                    if self.abort_reference_circle:
+                        return {
+                            "ok": False,
+                            "log": "\n".join(ln for ln in logs if f"{_FS}COMPOSED{_FS}" not in ln),
+                            "active_window": gname,
+                        }
+                    rc_n = re.search(r"__refwks\.maxrows\s*=\s*(\d+);", script)
+                    rc_r = re.search(rf"__refy\[__ri\]\s*=\s*({_LT_NUMBER});", script)
+                    assert rc_n is not None and rc_r is not None
                     rc_pi = len(ldata["plots"]) + 1
-                    n_rc = int(rc_n.group(1)) if rc_n else 361
-                    rad = float(rc_r.group(1)) if rc_r else 1.0
+                    n_rc = int(rc_n.group(1))
+                    rad = float(rc_r.group(1))
+                    wb["rows"] = n_rc
                     logs.append(
                         _FS.join(
                             [
@@ -2102,11 +2127,7 @@ def test_structured_histogram_box_bar_column_and_univariate_guards(
     mock_bridge_env: Any,
 ) -> None:
     """Verify bar/column styling switches, histogram/box indexed readback, and univariate guards."""
-    from pydantic import ValidationError
-
     client, runtime, *_ = mock_bridge_env
-    assert len(TOOL_NAMES) == 12
-
     # 1. Horizontal bar (215) and column (203) with verified -pfb / -pbc / -vg / -w switches.
     bar_res = impl.origin_compose_figure(
         client,
@@ -2317,13 +2338,12 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
     assert "plotxy iy:=[Rose24]1!(A,B) plot:=230" in script
     assert "layer -z 0, 0;" in script
     assert "layer -b pr" not in script
-    assert "newbook;" in script
-    assert "win -ch 1;" in script
-    assert "wks.maxrows = 361;" in script
-    # Radial limits must be applied AFTER the reference circle plotxy.
+    assert "newbook sheet:=1 hidden:=1 result:=__refbk$;" in script
+    assert "__refwks.maxrows = 361;" in script
+    # Both axes must be configured after the reference-circle plotxy.
     ref_plot_pos = script.index("plotxy iy:=[%(__refbk$)]1!(A,B) plot:=200")
-    radial_to_pos = script.index("layer.y.to = 2;")
-    assert radial_to_pos > ref_plot_pos
+    assert script.index("layer.x.inc = 30;") > ref_plot_pos
+    assert script.index("layer.y.to = 2;") > ref_plot_pos
 
     assert res.verified_bindings[0].native_plot_type == 230
     assert res.verified_bindings[0].n_points == 24
@@ -2332,6 +2352,7 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
     assert res.layer_scales[0].y_to == pytest.approx(2.0)
     assert len(res.reference_circles) == 1
     rc = res.reference_circles[0]
+    assert runtime.workbooks[rc.helper_book_short_name]["hidden"] is True
     assert rc.n_points == 361
     assert rc.native_plot_type == 200
     assert rc.angular_first == pytest.approx(0.0)
@@ -2398,6 +2419,104 @@ def test_polar_bar_24_sector_rose_reference_circle_and_independent_ticks(
     assert "layer.y.label.pt = 7;" in both_axes
     assert "layer.x.ticks" not in both_axes
     assert "layer.y.ticks" not in both_axes
+
+    for spec_fields, expected in (
+        ({"y_major_ticks": "in"}, "layer.y.ticks = (layer.y.ticks & 12) + 1;"),
+        ({"y_minor_tick_dir": "both"}, "layer.y.ticks = (layer.y.ticks & 3) + 12;"),
+        ({"x_major_ticks": "out"}, "layer.x.ticks = (layer.x.ticks & 12) + 2;"),
+        (
+            {"x_major_ticks": None, "x_minor_tick_dir": "none"},
+            "layer.x.ticks = (layer.x.ticks & 3) + 0;",
+        ),
+        ({"y_major_ticks": None}, None),
+    ):
+        spec = LayerStyleSpec.model_validate({"layer_index": 1, "polar": True, **spec_fields})
+        impl.origin_style_layers(client, graph_name=res.short_name, layers=[spec])
+        script = runtime.executed_scripts[-1]
+        commands = [line for line in script.splitlines() if ".ticks = " in line]
+        assert commands == ([expected] if expected else [])
+    with pytest.raises(ValidationError, match=r"PolarAxisSpec\.angular_direction"):
+        LayerStyleSpec(layer_index=1, polar=True, x_reverse=False)
+    assert LayerStyleSpec(layer_index=1, x_reverse=False).x_reverse is False
+
+
+def test_reference_circle_failure_and_retry_report_distinct_hidden_helpers(
+    mock_bridge_env: Any,
+) -> None:
+    client, runtime, *_ = mock_bridge_env
+    runtime.abort_reference_circle = True
+    radius = 1234567.5
+    layer = LayerComposeSpec(
+        layer_index=1,
+        left_mm=15,
+        top_mm=15,
+        width_mm=60,
+        height_mm=60,
+        polar=PolarAxisSpec(reference_circle=PolarReferenceCircleSpec(radius=radius)),
+    )
+
+    with pytest.raises(OriginMCPError) as exc:
+        impl.origin_compose_figure(client, layers=[layer])
+
+    assert exc.value.code == ErrorCode.LABTALK_RUNTIME_ERROR
+    [book] = exc.value.details["reference_circle_workbooks"]
+    assert exc.value.details["graph_name"] in runtime.graphs
+    assert runtime.workbooks[book]["hidden"] is True
+    assert runtime.workbooks[book]["rows"] == 0
+
+    runtime.abort_reference_circle = False
+    retry = impl.origin_compose_figure(client, layers=[layer])
+    [circle] = retry.reference_circles
+    assert circle.helper_book_short_name != book
+    assert runtime.workbooks[circle.helper_book_short_name]["hidden"] is True
+    assert circle.radius_mid == radius
+
+
+def test_new_plot_and_style_numbers_reject_nonfinite_values() -> None:
+    for model, base, fields in (
+        (PolarReferenceCircleSpec, {"radius": 1}, ("radius", "width_pt")),
+        (
+            PolarAxisSpec,
+            {},
+            (
+                "angular_from",
+                "angular_to",
+                "angular_inc",
+                "angular_zero_deg",
+                "radial_from",
+                "radial_to",
+                "radial_inc",
+            ),
+        ),
+        (
+            PlotBindingSpec,
+            {"book_short_name": "Book1", "y_col": "B"},
+            (
+                "width_pt",
+                "bar_gap_pct",
+                "symbol_size_pt",
+            ),
+        ),
+        (CurveStyleSpec, {"plot_index": 1}, ("width_pt", "bar_gap_pct", "symbol_size_pt")),
+        (
+            LayerStyleSpec,
+            {"layer_index": 1, "polar": True},
+            (
+                "x_thickness_pt",
+                "y_thickness_pt",
+                "x_tick_length_pt",
+                "y_tick_length_pt",
+                "x_minor_tick_length_pt",
+                "y_minor_tick_length_pt",
+                "x_tick_label_pt",
+                "y_tick_label_pt",
+            ),
+        ),
+    ):
+        for field in fields:
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with pytest.raises(ValidationError, match="finite_number"):
+                    model.model_validate({**base, field: value})
 
 
 def test_polar_bar_incomplete_readback_and_layout_guards(

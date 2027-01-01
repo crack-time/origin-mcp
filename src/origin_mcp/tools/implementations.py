@@ -2069,7 +2069,7 @@ def origin_edit_worksheet(
 
 def _parse_scale_record(rec: list[str]) -> LayerScaleInfo | None:
     """Strictly parse a ``SCALE`` sentinel record; return None if truncated or non-finite."""
-    if len(rec) < 10 or rec[0] != "SCALE":
+    if len(rec) != 10 or rec[0] != "SCALE":
         return None
     li = _record_int(rec[1])
     x_from = _optional_float(rec[2])
@@ -2106,9 +2106,11 @@ def _parse_scale_record(rec: list[str]) -> LayerScaleInfo | None:
     )
 
 
-def _parse_ref_circle_record(rec: list[str]) -> ReferenceCircleInfo | None:
+def _parse_ref_circle_record(
+    rec: list[str], reference_books: dict[int, str]
+) -> ReferenceCircleInfo | None:
     """Strictly parse a ``REFCIRCLE`` sentinel record; return None if truncated or non-finite."""
-    if len(rec) < 10 or rec[0] != "REFCIRCLE":
+    if len(rec) != 10 or rec[0] != "REFCIRCLE":
         return None
     li = _record_int(rec[1])
     pi = _record_int(rec[2])
@@ -2121,7 +2123,7 @@ def _parse_ref_circle_record(rec: list[str]) -> ReferenceCircleInfo | None:
     native = _record_int(rec[9])
     if (
         li is None
-        or li < 1
+        or li not in reference_books
         or pi is None
         or pi < 1
         or n_pts is None
@@ -2137,6 +2139,7 @@ def _parse_ref_circle_record(rec: list[str]) -> ReferenceCircleInfo | None:
     return ReferenceCircleInfo(
         layer_index=li,
         plot_index=pi,
+        helper_book_short_name=reference_books[li],
         n_points=n_pts,
         angular_first=a_first,
         angular_last=a_last,
@@ -2355,31 +2358,29 @@ def origin_compose_figure(
 
         if is_polar_figure:
             polar = spec.polar or PolarAxisSpec()
-            # Explicitly set polar zero angle and angular direction independently via `layer -z`.
-            dir_code = 1 if polar.angular_direction == "cw" else 0
-            lines.append(f"layer -z {polar.angular_zero_deg:g}, {dir_code};")
-            lines.append(f"layer.x.from = {polar.angular_from:g};")
-            lines.append(f"layer.x.to = {polar.angular_to:g};")
-            if polar.angular_inc is not None:
-                lines.append(f"layer.x.inc = {polar.angular_inc:g};")
 
             if polar.reference_circle is not None:
                 ref = polar.reference_circle
                 ref_plot_idx = len(spec.plots) + 1
-                span = polar.angular_to - polar.angular_from
                 denom = ref.n_points - 1
-                lines.append("newbook;")
-                lines.append("string __refbk$ = page.name$;")
-                lines.append("wks.ncols = 2;")
-                lines.append(f"wks.maxrows = {ref.n_points};")
+                # A hidden newbook does not become active. Use its returned name for every write.
+                lines.append('string __refbk$ = "";')
+                lines.append("newbook sheet:=1 hidden:=1 result:=__refbk$;")
+                lines.append(f'type "{SENTINEL}{fs}REFBOOK{fs}{spec.layer_index}{fs}%(__refbk$)";')
+                lines.append('if ("%(__refbk$)" == "") { return; }')
+                lines.append("range __refwks = [%(__refbk$)]1!;")
+                lines.append("__refwks.ncols = 2;")
+                lines.append(f"__refwks.maxrows = {ref.n_points};")
+                lines.append("range __refx = [%(__refbk$)]1!1;")
+                lines.append("range __refy = [%(__refbk$)]1!2;")
                 lines.append(f"for (int __ri = 1; __ri <= {ref.n_points}; __ri++) {{")
+                lines.append(f"    double __frac = (__ri - 1) / {denom};")
                 lines.append(
-                    f"    col(1)[__ri] = {polar.angular_from:g} + "
-                    f"(__ri - 1) * ({span:g}) / {denom};"
+                    f"    __refx[__ri] = (1 - __frac) * ({polar.angular_from:.17g}) + "
+                    f"__frac * ({polar.angular_to:.17g});"
                 )
-                lines.append(f"    col(2)[__ri] = {ref.radius:g};")
+                lines.append(f"    __refy[__ri] = {ref.radius:.17g};")
                 lines.append("}")
-                lines.append("win -ch 1;")
                 lines.append("win -a %(__gn$);")
                 lines.append(f"layer -s {spec.layer_index};")
                 lines.append(
@@ -2408,14 +2409,20 @@ def origin_compose_figure(
                     f'$(__rcy[1]){fs}$(__rcy[__rcmid]){fs}$(__rcy[__rcn]){fs}$(__rcpt)";'
                 )
 
-            # Apply explicit radial limits/interval AFTER all plots (including reference circle)
-            # so Origin's auto-rescale from adding overlays cannot override them.
+            # Apply orientation and both scales after all plots. The overlay can reset
+            # angular tick intervals as well as radial bounds through Origin's auto-rescale.
+            dir_code = 1 if polar.angular_direction == "cw" else 0
+            lines.append(f"layer -z {polar.angular_zero_deg:.17g}, {dir_code};")
+            lines.append(f"layer.x.from = {polar.angular_from:.17g};")
+            lines.append(f"layer.x.to = {polar.angular_to:.17g};")
+            if polar.angular_inc is not None:
+                lines.append(f"layer.x.inc = {polar.angular_inc:.17g};")
             if polar.radial_from is not None:
-                lines.append(f"layer.y.from = {polar.radial_from:g};")
+                lines.append(f"layer.y.from = {polar.radial_from:.17g};")
             if polar.radial_to is not None:
-                lines.append(f"layer.y.to = {polar.radial_to:g};")
+                lines.append(f"layer.y.to = {polar.radial_to:.17g};")
             if polar.radial_inc is not None:
-                lines.append(f"layer.y.inc = {polar.radial_inc:g};")
+                lines.append(f"layer.y.inc = {polar.radial_inc:.17g};")
             lines.append(
                 f'type "{SENTINEL}{fs}SCALE{fs}{spec.layer_index}{fs}'
                 f"$(layer.x.from){fs}$(layer.x.to){fs}$(layer.x.inc){fs}"
@@ -2443,7 +2450,7 @@ def origin_compose_figure(
         res = {"log": exc.details.get("log", "")}
     records = _parse_sentinel_records(str(res.get("log") or ""))
     if failure is not None and not any(
-        len(r) > 1 and r[0] in ("CREATED", "COMPOSED") for r in records
+        len(r) > 1 and r[0] in ("CREATED", "COMPOSED", "REFBOOK") for r in records
     ):
         # Connectivity, blocked UI and timeout hints must remain unchanged.
         raise failure
@@ -2451,6 +2458,7 @@ def origin_compose_figure(
     composed_rec: list[str] | None = None
     bindings_by_key: dict[tuple[int, int], PlottedDatasetInfo] = {}
     scales_by_layer: dict[int, LayerScaleInfo] = {}
+    reference_books: dict[int, str] = {}
     ref_circles_by_layer: dict[int, ReferenceCircleInfo] = {}
     warnings: list[str] = []
 
@@ -2474,8 +2482,12 @@ def origin_compose_figure(
             parsed_scale = _parse_scale_record(rec)
             if parsed_scale is not None:
                 scales_by_layer[parsed_scale.layer_index] = parsed_scale
+        elif kind == "REFBOOK" and len(rec) == 3:
+            ref_layer = _record_int(rec[1])
+            if ref_layer is not None and ref_layer > 0 and rec[2]:
+                reference_books[ref_layer] = rec[2]
         elif kind == "REFCIRCLE":
-            parsed_rc = _parse_ref_circle_record(rec)
+            parsed_rc = _parse_ref_circle_record(rec, reference_books)
             if parsed_rc is not None:
                 ref_circles_by_layer[parsed_rc.layer_index] = parsed_rc
 
@@ -2663,12 +2675,16 @@ def origin_compose_figure(
                     else:
                         verified_ref_circles.append(rc)
 
+    reference_book_details = (
+        {"reference_circle_workbooks": list(reference_books.values())} if reference_books else {}
+    )
     if failure is not None or composed_rec is None:
         created = next(
             (r[1] for r in records if len(r) > 1 and r[0] in ("CREATED", "COMPOSED")), None
         )
         diagnostic = {
             "graph_name": created,
+            **reference_book_details,
             "completed_bindings": sum(b.sample_readback_complete for b in bindings_by_key.values()),
             "verified_bindings": [b.model_dump() for b in verified],
             "mismatches": mismatches,
@@ -2687,13 +2703,32 @@ def origin_compose_figure(
         )
 
     if mismatches:
+        polar_readback_failed = any(
+            m["reason"]
+            in {
+                "incomplete_scale_readback",
+                "incomplete_reference_circle_readback",
+                "reference_circle_mismatch",
+            }
+            for m in mismatches
+        )
         raise OriginMCPError(
             ErrorCode.DATA_BINDING_MISMATCH,
-            f"Data-binding readback failed for {len(mismatches)} plotted dataset(s).",
-            details={"graph_name": composed_rec[1], "mismatches": mismatches},
+            (
+                "Polar figure readback failed."
+                if polar_readback_failed
+                else f"Data-binding readback failed for {len(mismatches)} plotted dataset(s)."
+            ),
+            details={
+                "graph_name": composed_rec[1],
+                **reference_book_details,
+                "mismatches": mismatches,
+            },
             hint=(
-                "Verify workbook short names via `origin_import_table` or `origin_list_project` "
-                "(remember `newbook` appends a counter such as `Data1`)."
+                "Inspect the graph and its reference-circle workbook before retrying."
+                if polar_readback_failed
+                else "Verify workbook short names via `origin_import_table` or "
+                "`origin_list_project` (remember `newbook` appends a counter such as `Data1`)."
             ),
         )
 
@@ -2773,28 +2808,25 @@ def origin_style_layers(
             th = spec.box_thickness_pt
             lines.append(f"layer.x2.thickness = {th:g}; layer.y2.thickness = {th:g};")
 
-        emit_x_ticks = (
-            ("x_major_ticks" in fields_set or "x_minor_tick_dir" in fields_set)
-            if spec.polar
-            else True
-        )
-        emit_y_ticks = (
-            ("y_major_ticks" in fields_set or "y_minor_tick_dir" in fields_set)
-            if spec.polar
-            else True
-        )
-        if emit_x_ticks and (spec.x_major_ticks is not None or spec.x_minor_tick_dir is not None):
-            x_mask = tick_mode_to_bitmask(
-                spec.x_major_ticks or "none",
-                spec.x_minor_tick_dir or "none",
-            )
-            lines.append(f"layer.x.ticks = {x_mask};")
-        if emit_y_ticks and (spec.y_major_ticks is not None or spec.y_minor_tick_dir is not None):
-            y_mask = tick_mode_to_bitmask(
-                spec.y_major_ticks or "none",
-                spec.y_minor_tick_dir or "none",
-            )
-            lines.append(f"layer.y.ticks = {y_mask};")
+        for axis, major, minor in (
+            ("x", spec.x_major_ticks, spec.x_minor_tick_dir),
+            ("y", spec.y_major_ticks, spec.y_minor_tick_dir),
+        ):
+            if spec.polar:
+                if f"{axis}_major_ticks" not in fields_set:
+                    major = None
+                if f"{axis}_minor_tick_dir" not in fields_set:
+                    minor = None
+            if major is None and minor is None:
+                continue
+            tick_property = f"layer.{axis}.ticks"
+            new_mask = tick_mode_to_bitmask(major or "none", minor or "none")
+            if spec.polar and (major is None or minor is None):
+                # Origin stores the major and minor directions in separate pairs of bits.
+                preserve_mask = 3 if major is None else 12
+                lines.append(f"{tick_property} = ({tick_property} & {preserve_mask}) + {new_mask};")
+            else:
+                lines.append(f"{tick_property} = {new_mask};")
         if spec.closed_box and not spec.polar:
             # Note: Do NOT set `layer.x2.showLabels = 0` — in Origin 2027 it aliases and hides
             # primary `layer.x.showLabels`! Setting `x2.ticks = 0` / `y2.ticks = 0` cleanly
