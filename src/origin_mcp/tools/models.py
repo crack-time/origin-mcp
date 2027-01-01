@@ -4,16 +4,22 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator, model_validator
 
-from origin_mcp.labtalk import CornerTickCheckResult, TickDirection
+from origin_mcp.labtalk import (
+    UNIVARIATE_PLOT_KINDS,
+    CornerTickCheckResult,
+    TickDirection,
+)
+from origin_mcp.labtalk import AngularDirection as AngularDirection
+from origin_mcp.labtalk import LineStyle as LineStyle
+from origin_mcp.labtalk import PlotKind as PlotKind
 
 ColumnDesignation = Literal["X", "Y", "Z", "YErr", "XErr", "Label", "Disregard"]
 AxisSide = Literal["bottom", "top"]
 MergeDirection = Literal["horz", "vert"]
 PfitMargin = Literal["tight", "border"]
 ExportFormat = Literal["png", "pdf"]
-PlotKind = Literal["line", "scatter", "line_symbol", "column", "bar", "area"]
 
 
 # ---------------------------------------------------------------------------
@@ -427,8 +433,78 @@ class EditWorksheetResult(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class PolarReferenceCircleSpec(BaseModel):
+    """Constant-radius reference circle overlaid on a polar layer."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    radius: float = Field(gt=0, description="Constant radial value for the reference circle")
+    color_hex: str = Field(default="#666666", description="Hex RGB line color")
+    width_pt: float = Field(default=0.8, gt=0, description="Reference circle line width in pt")
+    line_style: LineStyle = Field(default="dash", description="Reference circle line style")
+    n_points: int = Field(
+        default=361,
+        ge=36,
+        le=3600,
+        description="Angular sample count (closed at angular_to)",
+    )
+
+
+class PolarAxisSpec(BaseModel):
+    """Polar angular and radial axis configuration for pre-binned polar bar / rose charts."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    angular_from: float = Field(default=0.0, description="Angular axis start (degrees)")
+    angular_to: float = Field(default=360.0, description="Angular axis end (degrees)")
+    angular_inc: float | None = Field(
+        default=None, gt=0, description="Angular major tick interval (degrees)"
+    )
+    angular_zero_deg: float = Field(
+        default=0.0,
+        ge=-360.0,
+        le=360.0,
+        description="Polar zero-degree start angle in degrees (0 = +x / 3 o'clock, 90 = +y)",
+    )
+    angular_direction: AngularDirection = Field(
+        default="ccw",
+        description="Angular direction: 'ccw' (counterclockwise) or 'cw' (clockwise)",
+    )
+    radial_from: float | None = Field(default=None, description="Radial axis lower bound")
+    radial_to: float | None = Field(default=None, description="Radial axis upper bound")
+    radial_inc: float | None = Field(default=None, gt=0, description="Radial major tick interval")
+    reference_circle: PolarReferenceCircleSpec | None = Field(
+        default=None,
+        description="Optional constant-radius reference circle overlaid on the polar layer",
+    )
+
+    @field_validator("angular_direction", mode="before")
+    @classmethod
+    def _normalize_direction(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered == "counterclockwise":
+                return "ccw"
+            if lowered == "clockwise":
+                return "cw"
+            return lowered
+        return value
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> PolarAxisSpec:
+        if self.angular_to <= self.angular_from:
+            raise ValueError("angular_to must be strictly greater than angular_from.")
+        if (
+            self.radial_from is not None
+            and self.radial_to is not None
+            and self.radial_to <= self.radial_from
+        ):
+            raise ValueError("radial_to must be strictly greater than radial_from.")
+        return self
+
+
 class PlotBindingSpec(BaseModel):
-    """Dataset plotted into a layer, with optional numeric readback assertions."""
+    """Dataset plotted into a layer, with optional inline styling and readback assertions."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -437,8 +513,31 @@ class PlotBindingSpec(BaseModel):
     x_col: str = Field(default="A", min_length=1)
     plot_kind: PlotKind | None = Field(
         default=None,
-        description="Native XY plot kind. Omit to infer a known template or use line. "
-        "Specialized error, XYZ, matrix, and polar plots require dedicated LabTalk.",
+        description=(
+            "Native Origin plot kind: 'line' (200), 'scatter' (201), 'line_symbol' (202), "
+            "'column' (203), 'area' (204), 'box' (206), 'bar' (215), 'histogram' (219), "
+            "or 'polar_bar' (230). Omit to infer from a recognized template or default to line."
+        ),
+    )
+    color_hex: str | None = Field(default=None, description="Hex RGB color, e.g. '#1A73E8'")
+    fill_color_hex: str | None = Field(
+        default=None, description="Fill hex RGB color for bar/column/area/polar_bar (-pfb)"
+    )
+    border_color_hex: str | None = Field(
+        default=None, description="Border hex RGB color for bar/column/polar_bar (-pbc)"
+    )
+    width_pt: FiniteFloat | None = Field(
+        default=None, gt=0, description="Line or border width in pt"
+    )
+    line_style: LineStyle | None = Field(
+        default=None,
+        description="Line style: solid, dash, dot, dash_dot, dash_dot_dot, short_dash",
+    )
+    bar_gap_pct: FiniteFloat | None = Field(
+        default=None, ge=0, lt=100, description="Bar/column/sector gap percentage in [0, 100)"
+    )
+    symbol_size_pt: FiniteFloat | None = Field(
+        default=None, gt=0, description="Symbol size in pt for scatter/line_symbol"
     )
     expected_x_first: float | None = None
     expected_x_mid: float | None = None
@@ -446,9 +545,21 @@ class PlotBindingSpec(BaseModel):
     expected_x_last: float | None = None
     tolerance: float = Field(default=1e-4, gt=0)
 
+    @model_validator(mode="after")
+    def _validate_univariate_assertions(self) -> PlotBindingSpec:
+        if self.plot_kind in UNIVARIATE_PLOT_KINDS and any(
+            v is not None
+            for v in (self.expected_x_first, self.expected_x_mid, self.expected_x_last)
+        ):
+            raise ValueError(
+                f"Univariate plot_kind '{self.plot_kind}' has no X column; "
+                "expected_x_first/expected_x_mid/expected_x_last are not supported."
+            )
+        return self
+
 
 class LayerComposeSpec(BaseModel):
-    """Physical geometry (mm) and datasets for one layer in a composed figure."""
+    """Physical geometry (mm), datasets, and optional polar axis config for one layer."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -458,6 +569,43 @@ class LayerComposeSpec(BaseModel):
     width_mm: float = Field(gt=0)
     height_mm: float = Field(gt=0)
     plots: list[PlotBindingSpec] = Field(default_factory=list)
+    polar: PolarAxisSpec | None = Field(
+        default=None,
+        description="Optional polar angular/radial scale and reference-circle settings",
+    )
+
+
+class LayerScaleInfo(BaseModel):
+    """Verified axis scale readback for a composed layer (angular/radial on polar layers)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    layer_index: int
+    x_from: float
+    x_to: float
+    x_inc: float
+    y_from: float
+    y_to: float
+    y_inc: float
+    x_reverse: int = 0
+    is_polar: bool = Field(default=False, description="Whether composition requested a polar layer")
+
+
+class ReferenceCircleInfo(BaseModel):
+    """Verified readback for a constant-radius reference circle on a polar layer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    layer_index: int
+    plot_index: int
+    helper_book_short_name: str
+    n_points: int
+    angular_first: float
+    angular_last: float
+    radius_first: float
+    radius_mid: float
+    radius_last: float
+    native_plot_type: int
 
 
 class ComposeFigureResult(BaseModel):
@@ -470,6 +618,9 @@ class ComposeFigureResult(BaseModel):
     width_mm: float
     height_mm: float
     verified_bindings: list[PlottedDatasetInfo] = Field(default_factory=list)
+    layer_scales: list[LayerScaleInfo] = Field(default_factory=list)
+    reference_circles: list[ReferenceCircleInfo] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -478,29 +629,64 @@ class ComposeFigureResult(BaseModel):
 
 
 class CurveStyleSpec(BaseModel):
-    """Publication style for one curve in a layer."""
+    """Publication style for one curve or bar/column/sector series in a layer."""
 
     model_config = ConfigDict(extra="forbid")
 
     plot_index: int = Field(ge=1)
     color_hex: str | None = Field(default=None, description="Hex RGB color, e.g. '#1A73E8'")
-    width_pt: float | None = Field(default=None, gt=0, description="Line width in pt, e.g. 1.05")
+    fill_color_hex: str | None = Field(
+        default=None, description="Fill hex RGB color for bar/column/area/polar_bar (-pfb)"
+    )
+    border_color_hex: str | None = Field(
+        default=None, description="Border hex RGB color for bar/column/polar_bar (-pbc)"
+    )
+    width_pt: FiniteFloat | None = Field(
+        default=None, gt=0, description="Line width in pt, e.g. 1.05"
+    )
+    line_style: LineStyle | None = Field(
+        default=None,
+        description="Line style: solid, dash, dot, dash_dot, dash_dot_dot, short_dash",
+    )
+    bar_gap_pct: FiniteFloat | None = Field(
+        default=None, ge=0, lt=100, description="Bar/column/sector gap percentage in [0, 100)"
+    )
+    symbol_size_pt: FiniteFloat | None = Field(
+        default=None, gt=0, description="Symbol size in pt for scatter/line_symbol"
+    )
 
 
 class LayerStyleSpec(BaseModel):
-    """Declarative publication styling for a single layer."""
+    """Declarative publication styling for a single layer (cartesian or polar).
+
+    On polar layers (``polar=True``), X controls the angular axis and Y controls the radial
+    axis; per-axis overrides (``x_*`` / ``y_*``) keep angular and radial tick/label styling
+    independent and never touch cartesian ``x2``/``y2`` spines.
+    Polar styles preserve the layer's geometry units and scale mode. Omitted or null polar
+    tick directions and minor tick counts preserve the corresponding settings.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     layer_index: int = Field(ge=1)
     box_thickness_pt: float | None = Field(default=0.65, gt=0)
+    x_thickness_pt: FiniteFloat | None = Field(default=None, gt=0)
+    y_thickness_pt: FiniteFloat | None = Field(default=None, gt=0)
     closed_box: bool = True
-    x_major_ticks: TickDirection = "out"
-    x_minor_tick_dir: TickDirection = "out"
-    y_major_ticks: TickDirection = "out"
-    y_minor_tick_dir: TickDirection = "out"
+    polar: bool = Field(
+        default=False,
+        description="Set True for polar layers so cartesian x2/y2 spines are not modified",
+    )
+    x_major_ticks: TickDirection | None = "out"
+    x_minor_tick_dir: TickDirection | None = "out"
+    y_major_ticks: TickDirection | None = "out"
+    y_minor_tick_dir: TickDirection | None = "out"
     tick_length_pt: float | None = Field(default=3.4, gt=0)
+    x_tick_length_pt: FiniteFloat | None = Field(default=None, gt=0)
+    y_tick_length_pt: FiniteFloat | None = Field(default=None, gt=0)
     minor_tick_length_pt: float | None = Field(default=2.0, gt=0)
+    x_minor_tick_length_pt: FiniteFloat | None = Field(default=None, gt=0)
+    y_minor_tick_length_pt: FiniteFloat | None = Field(default=None, gt=0)
     x_from: float | None = None
     x_to: float | None = None
     y_from: float | None = None
@@ -509,11 +695,28 @@ class LayerStyleSpec(BaseModel):
     y_inc: float | None = Field(default=None, gt=0)
     x_minor_ticks: int | None = Field(default=1, ge=0)
     y_minor_ticks: int | None = Field(default=1, ge=0)
+    x_reverse: bool | None = Field(
+        default=None,
+        description=(
+            "Reverse cartesian X-axis orientation (not polar angular direction; "
+            "use PolarAxisSpec.angular_direction for polar CCW/CW)"
+        ),
+    )
     x_show_labels: bool | None = None
     y_show_labels: bool | None = None
     tick_label_pt: float | None = Field(default=7.5, gt=0)
+    x_tick_label_pt: FiniteFloat | None = Field(default=None, gt=0)
+    y_tick_label_pt: FiniteFloat | None = Field(default=None, gt=0)
     curves: list[CurveStyleSpec] = Field(default_factory=list)
     remove_default_titles: bool = False
+
+    @model_validator(mode="after")
+    def _validate_polar_direction(self) -> LayerStyleSpec:
+        if self.polar and self.x_reverse is not None:
+            raise ValueError(
+                "x_reverse applies to Cartesian layers. Use PolarAxisSpec.angular_direction."
+            )
+        return self
 
 
 class StyleLayersResult(BaseModel):

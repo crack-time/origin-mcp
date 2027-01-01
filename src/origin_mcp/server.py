@@ -176,7 +176,7 @@ def create_server(
         fit_page: bool = False,
         target: str | None = None,
     ) -> dict[str, Any]:
-        """Compose native XY plots; verify indexed X/Y bindings and plot types."""
+        """Compose native XY, univariate (histogram/box), and pre-binned polar bar plots."""
         return _execute_tool(
             lambda: impl.origin_compose_figure(
                 bridge_client,

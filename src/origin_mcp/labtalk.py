@@ -22,6 +22,43 @@ FIELD_SEP = "<|OMCP|>"  # Printable ASCII delimiter immune to `|` and Win32 cont
 COLORMAP_PLOT_TYPES: frozenset[int] = frozenset({105, 220, 226, 242, 243})
 
 TickDirection = Literal["none", "in", "out", "both"]
+PlotKind = Literal[
+    "line",
+    "scatter",
+    "line_symbol",
+    "column",
+    "bar",
+    "area",
+    "histogram",
+    "box",
+    "polar_bar",
+]
+LineStyle = Literal["solid", "dash", "dot", "dash_dot", "dash_dot_dot", "short_dash"]
+AngularDirection = Literal["ccw", "cw"]
+
+PLOT_TYPE_IDS: dict[PlotKind, int] = {
+    "line": 200,
+    "scatter": 201,
+    "line_symbol": 202,
+    "column": 203,
+    "area": 204,
+    "box": 206,
+    "bar": 215,
+    "histogram": 219,
+    "polar_bar": 230,
+}
+UNIVARIATE_PLOT_KINDS: frozenset[PlotKind] = frozenset({"histogram", "box"})
+POLAR_PLOT_KINDS: frozenset[PlotKind] = frozenset({"polar_bar"})
+POLAR_BAR_TEMPLATE = "PolarThetaRBar"
+
+LINE_STYLE_CODES: dict[LineStyle, int] = {
+    "solid": 0,
+    "dash": 1,
+    "dot": 2,
+    "dash_dot": 3,
+    "dash_dot_dot": 4,
+    "short_dash": 5,
+}
 
 _HEX_COLOR_RE = re.compile(r"^#?(?P<hex>[0-9A-Fa-f]{6})$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -167,14 +204,100 @@ def mm_to_page_units(mm: float, page_unit: int = 3) -> float:
 
 def pt_to_curve_width(pt: float) -> int:
     """Convert curve width in points to Origin ``set %C -w`` units (1/500 pt)."""
-    if pt <= 0:
-        raise ValueError(f"Curve line width must be positive, got {pt} pt.")
-    return round(pt * 500.0)
+    width_units = pt * 500.0
+    if pt <= 0 or not math.isfinite(width_units):
+        raise ValueError(
+            f"Curve line width must be positive and finite in Origin units, got {pt} pt."
+        )
+    return round(width_units)
 
 
 def curve_width_to_pt(width_units: int) -> float:
     """Convert Origin ``set %C -w`` units (1/500 pt) back to points."""
     return width_units / 500.0
+
+
+def plot_kind_to_id(plot_kind: PlotKind) -> int:
+    """Return Origin's native ``plot:=`` integer ID for a structured *plot_kind*."""
+    return PLOT_TYPE_IDS[plot_kind]
+
+
+def line_style_to_code(style: LineStyle) -> int:
+    """Return Origin's ``set %C -d`` integer code for a *LineStyle*."""
+    return LINE_STYLE_CODES[style]
+
+
+def build_plot_command(
+    *,
+    book_short_name: str,
+    x_col: str,
+    y_col: str,
+    plot_kind: PlotKind = "line",
+    layer_index: int = 1,
+    graph_var: str = "__gn",
+) -> str:
+    """Build deterministic ``plotxy`` LabTalk command with explicit X/Y binding.
+
+    Univariate kinds (``histogram``, ``box``) bind a single column ``iy:=[Book]1!y_col``
+    (compatible with both X- and Y-designated columns in live Origin); all XY and polar
+    kinds bind ``(x_col, y_col)`` explicitly so Origin never guesses the X column.
+    """
+    plot_id = plot_kind_to_id(plot_kind)
+    if plot_kind in UNIVARIATE_PLOT_KINDS:
+        return (
+            f"plotxy iy:=[{book_short_name}]1!{y_col} "
+            f"plot:={plot_id} ogl:=[%({graph_var}$)]{layer_index}! legend:=0;"
+        )
+    return (
+        f"plotxy iy:=[{book_short_name}]1!({x_col},{y_col}) "
+        f"plot:={plot_id} ogl:=[%({graph_var}$)]{layer_index}! legend:=0;"
+    )
+
+
+def build_curve_style_lines(
+    *,
+    plot_index: int,
+    color_hex: str | None = None,
+    fill_color_hex: str | None = None,
+    border_color_hex: str | None = None,
+    width_pt: float | None = None,
+    line_style: LineStyle | None = None,
+    bar_gap_pct: float | None = None,
+    symbol_size_pt: float | None = None,
+) -> list[str]:
+    """Build LabTalk ``set %C`` styling lines for a single plotted dataset.
+
+    Uses Origin's documented bar/column/pattern switches:
+    - ``-c``: primary line/symbol/plot color
+    - ``-pfb``: bar/column/pattern fill color
+    - ``-pbc``: bar/column/pattern border color
+    - ``-w``: line/border width in 1/500 pt
+    - ``-d``: line style code (0=solid, 1=dash, 2=dot, 3=dash_dot, 4=dash_dot_dot, 5=short_dash)
+    - ``-vg``: bar/column/sector gap percentage in [0, 100)
+    - ``-z``: symbol size in pt
+    """
+    style_cmds: list[str] = []
+    if color_hex is not None:
+        style_cmds.append(f"set %C -c {hex_to_labtalk_color(color_hex)};")
+    if fill_color_hex is not None:
+        style_cmds.append(f"set %C -pfb {hex_to_labtalk_color(fill_color_hex)};")
+    if border_color_hex is not None:
+        style_cmds.append(f"set %C -pbc {hex_to_labtalk_color(border_color_hex)};")
+    if width_pt is not None:
+        style_cmds.append(f"set %C -w {pt_to_curve_width(width_pt)};")
+    if line_style is not None:
+        style_cmds.append(f"set %C -d {line_style_to_code(line_style)};")
+    if bar_gap_pct is not None:
+        if not (0.0 <= bar_gap_pct < 100.0):
+            raise ValueError(f"bar_gap_pct must be in [0, 100), got {bar_gap_pct}.")
+        style_cmds.append(f"set %C -vg {bar_gap_pct:.17g};")
+    if symbol_size_pt is not None:
+        if not math.isfinite(symbol_size_pt) or symbol_size_pt <= 0:
+            raise ValueError(f"symbol_size_pt must be finite and positive, got {symbol_size_pt}.")
+        style_cmds.append(f"set %C -z {symbol_size_pt:.17g};")
+    if not style_cmds:
+        return []
+    return [f"layer.plot = {plot_index};", *style_cmds]
 
 
 def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:

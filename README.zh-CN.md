@@ -104,6 +104,10 @@ INI 或 Gallery 注册文件被锁时不会重放旧快照；启动脚本或无�
 若被保留，则报告卸载未完成，不会静默删除。已确认停止的 Bridge 若握手文件被锁，
 解除锁定后重试；只清理记录中未被替换的握手文件。
 
+结构化绘图类型（`line`、`scatter`、`line_symbol`、`column`、`bar`、`area`、`histogram`、`box`
+以及支持预分箱数据、参考圆和独立角向/径向刻度样式的 `polar_bar` 玫瑰图）详见
+[类型化绘图说明](docs/typed-plotting.md)。
+
 功能变更、兼容性与升级步骤参见 [v0.5.1 Release 说明](docs/release-notes-v0.5.1.md)；
 早期说明见 [v0.5.0 Release 说明](docs/release-notes-v0.5.0.md) 与
 [v0.4.0 Release 说明](docs/release-notes-v0.4.0.md)。
