@@ -79,6 +79,8 @@ class StatusResult(BaseModel):
     handshake_path: str = ""
     instance_count: int = 0
     selected_target: str | None = None
+    selected_project_path: str | None = None
+    pruned_stale_details: list[dict[str, Any]] = Field(default_factory=list)
     selection_required: bool = False
     instances: list[OriginInstanceSummary] = Field(default_factory=list)
 

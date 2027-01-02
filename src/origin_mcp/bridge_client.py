@@ -240,6 +240,7 @@ class DiscoveredInstance(BridgeCandidate):
     status: dict[str, Any] | None = None
     is_legacy: bool = False
     status_error: OriginMCPError | None = None
+    expected_project_path: str | None = None
 
     @property
     def project_verified(self) -> bool:
@@ -299,6 +300,19 @@ class DiscoveredInstance(BridgeCandidate):
             raise OriginMCPError(
                 ErrorCode.INTERNAL_ERROR,
                 f"Origin instance {self.instance_id} did not return live project status.",
+            )
+        if self.expected_project_path is not None and (
+            _normalize_match_path(self.project_path)
+            != _normalize_match_path(self.expected_project_path)
+        ):
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_TARGET_NOT_FOUND,
+                f"The selected project is no longer open in Origin {self.instance_id}.",
+                details={
+                    "expected_project_path": self.expected_project_path,
+                    "actual_project_path": self.project_path,
+                },
+                hint="Reopen the selected project or deliberately select a new target.",
             )
 
     @property
@@ -400,6 +414,7 @@ class DiscoveryReport:
 
     instances: list[DiscoveredInstance] = field(default_factory=list)
     pruned_files: list[Path] = field(default_factory=list)
+    pruned_details: list[DiscoveryFailure] = field(default_factory=list)
     unreachable_files: list[Path] = field(default_factory=list)
     unreachable_details: list[DiscoveryFailure] = field(default_factory=list)
 
@@ -434,6 +449,7 @@ def build_no_live_instances_error(
     details: dict[str, Any] = {
         "instances_dir": str(client.instances_dir),
         "pruned_stale_files": [str(p) for p in report.pruned_files],
+        "pruned_stale_details": [failure.to_dict() for failure in report.pruned_details],
         "unreachable_files": [str(p) for p in report.unreachable_files],
         "unreachable_details": [f.to_dict() for f in report.unreachable_details],
     }
@@ -468,16 +484,6 @@ def build_no_live_instances_error(
 
 
 _Candidate = TypeVar("_Candidate", bound=BridgeCandidate)
-
-
-def _uses_project_selector(target: str | None, candidate: BridgeCandidate) -> bool:
-    if target is None:
-        return False
-    key = target.strip().lower()
-    return not (
-        key.startswith(("pid:", "port:"))
-        or (key.isdigit() and int(key) in (candidate.pid, candidate.port))
-    )
 
 
 def match_target(
@@ -663,7 +669,7 @@ class OriginBridgeClient:
         self._heartbeat_timeout_s = heartbeat_timeout_s
         self._discovery_timeout_s = discovery_timeout_s
         self._selection_lock = threading.Lock()
-        self._selected_key: tuple[int, str] | None = None
+        self._selection: tuple[int, str, str | None] | None = None
 
     @property
     def is_pinned_single_file(self) -> bool:
@@ -696,41 +702,53 @@ class OriginBridgeClient:
     def selected_target(self) -> str | None:
         """Return the currently pinned session sticky target (``'pid:<N>'``), if any."""
         with self._selection_lock:
-            if self._selected_key is None:
+            if self._selection is None:
                 return None
-            return f"pid:{self._selected_key[0]}"
+            return f"pid:{self._selection[0]}"
 
     def select_instance(self, instance: DiscoveredInstance) -> None:
         """Pin *instance* as this client's session-scoped default target."""
         with self._selection_lock:
-            self._selected_key = (instance.pid, instance.handshake.token)
+            self._selection = (
+                instance.pid,
+                instance.handshake.token,
+                instance.expected_project_path,
+            )
+
+    @property
+    def selected_project_path(self) -> str | None:
+        with self._selection_lock:
+            return self._selection[2] if self._selection is not None else None
 
     def clear_selection(self) -> None:
         """Clear any session-scoped sticky target."""
         with self._selection_lock:
-            self._selected_key = None
+            self._selection = None
 
     def is_selected(self, instance: BridgeCandidate) -> bool:
         with self._selection_lock:
-            return self._selected_key == (instance.pid, instance.handshake.token)
+            return self._selection is not None and self._selection[:2] == (
+                instance.pid,
+                instance.handshake.token,
+            )
 
     def resolve_selected(
         self,
         instances: Sequence[_Candidate],
-    ) -> tuple[_Candidate | None, str | None]:
+    ) -> tuple[_Candidate | None, str | None, str | None]:
         """Look up the active sticky target inside *instances*.
 
-        Returns the candidate for the selected PID/token, or its ID if it is absent.
-        Selection persists until the caller selects another candidate or explicitly clears it.
+        Return the candidate, its unavailable ID if absent, and the optional project binding.
         """
         with self._selection_lock:
-            key = self._selected_key
-        if key is None:
-            return None, None
+            selection = self._selection
+        if selection is None:
+            return None, None, None
+        pid, token, project = selection
         for inst in instances:
-            if (inst.pid, inst.handshake.token) == key:
-                return inst, None
-        return None, f"pid:{key[0]}"
+            if (inst.pid, inst.handshake.token) == (pid, token):
+                return inst, None, project
+        return None, f"pid:{pid}", project
 
     def load_handshake(self) -> HandshakeInfo:
         """Read and validate the active pinned handshake (or resolve when in registry mode)."""
@@ -945,11 +963,11 @@ class OriginBridgeClient:
                 if exc.code == ErrorCode.BRIDGE_UNREACHABLE and exc.details.get(
                     "connection_refused"
                 ):
+                    _record_failure("connection_refused", exc.message)
                     if prune_stale and _safe_unlink_if_unchanged(
                         hs_path, expected_mtime_ns=mtime_ns, expected_size=size
                     ):
                         return None, hs_path, None
-                    _record_failure("connection_refused", exc.message)
                     return None, None, hs_path
                 if "bridge_protocol_version" in exc.details:
                     _record_failure(
@@ -1179,6 +1197,7 @@ class OriginBridgeClient:
             )
 
         live_instances: list[DiscoveredInstance] = []
+        pruned_details: list[DiscoveryFailure] = []
         max_workers = min(8, len(valid_candidates))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs: list[tuple[Any, list[DiscoveryFailure]]] = []
@@ -1203,6 +1222,7 @@ class OriginBridgeClient:
                     live_instances.append(live)
                 if pruned_path is not None:
                     pruned.append(pruned_path)
+                    pruned_details.extend(fbox)
                 if unreach_path is not None:
                     unreachable.append(unreach_path)
                     if fbox:
@@ -1216,6 +1236,7 @@ class OriginBridgeClient:
         return DiscoveryReport(
             instances=live_instances,
             pruned_files=pruned,
+            pruned_details=pruned_details,
             unreachable_files=unreachable,
             unreachable_details=unreachable_details,
         )
@@ -1238,9 +1259,7 @@ class OriginBridgeClient:
         return self._make_pinned_client(
             matched.handshake,
             matched.handshake_path,
-            expected_project_path=(
-                matched.project_path if _uses_project_selector(target, matched) else None
-            ),
+            expected_project_path=matched.expected_project_path,
         )
 
     def resolve_target(
@@ -1261,24 +1280,63 @@ class OriginBridgeClient:
 
         if target is not None:
             selector = target.strip().lower()
+            pruned = [f.candidate for f in report.pruned_details if f.candidate is not None]
             if selector.startswith(("pid:", "port:")) or (
                 selector.isdigit()
                 and any(
-                    int(selector) in (candidate.pid, candidate.port) for candidate in candidates
+                    int(selector) in (candidate.pid, candidate.port)
+                    for candidate in [*candidates, *pruned]
                 )
             ):
-                return require_supported(match_target(candidates, target))
+                try:
+                    return require_supported(match_target(candidates, target))
+                except OriginMCPError as exc:
+                    if exc.code != ErrorCode.ORIGIN_TARGET_NOT_FOUND or not pruned:
+                        raise
+                    # A refused, pruned handshake is diagnostic evidence only.
+                    try:
+                        stale = match_target(pruned, target)
+                    except OriginMCPError:
+                        raise exc from None
+                    raise stale.error from None
             refreshed = self._refresh_statuses(report.instances)
-            matched = require_supported(
-                match_target([*refreshed, *report.failed_candidates], target)
+            verified = [inst for inst in refreshed if inst.project_verified]
+            candidates = [*refreshed, *report.failed_candidates]
+            try:
+                matched = match_target(verified, target)
+            except OriginMCPError as exc:
+                if exc.code != ErrorCode.ORIGIN_TARGET_NOT_FOUND:
+                    raise
+                # Unverified names can explain failure, but cannot select an instance.
+                matched = require_supported(match_target(candidates, target))
+                matched.require_status()
+
+            unresolved: list[BridgeCandidate] = [
+                inst for inst in refreshed if not inst.project_verified
+            ]
+            unresolved.extend(
+                failure.candidate
+                for failure in report.unreachable_details
+                if failure.candidate is not None
+                and failure.reason not in ("connection_refused", "auth_failed", "pid_mismatch")
             )
-            # Cached paths can help explain a failed selection but never authorize
-            # an operation against the current project.
+            if unresolved:
+                raise OriginMCPError(
+                    ErrorCode.AMBIGUOUS_ORIGIN_TARGET,
+                    f"Cannot verify that project target {target!r} is unique.",
+                    details={
+                        "target": target,
+                        "matched_instances": [matched.to_brief_dict()],
+                        "instances": [inst.to_brief_dict() for inst in candidates],
+                        "unresolved_instances": [inst.to_brief_dict() for inst in unresolved],
+                    },
+                    hint="Wait for project status or select the intended PID or port explicitly.",
+                )
             matched.require_compatible()
             matched.require_status()
-            return matched
+            return replace(matched, expected_project_path=matched.project_path)
 
-        selected, absent_id = self.resolve_selected(candidates)
+        selected, absent_id, expected_project = self.resolve_selected(candidates)
         if absent_id is not None:
             raise OriginMCPError(
                 ErrorCode.ORIGIN_TARGET_NOT_FOUND,
@@ -1288,6 +1346,7 @@ class OriginBridgeClient:
                 ),
                 details={
                     "selected_target": absent_id,
+                    "pruned_stale_details": [f.to_dict() for f in report.pruned_details],
                     "available_instances": [inst.to_brief_dict() for inst in candidates],
                 },
                 hint=(
@@ -1297,7 +1356,7 @@ class OriginBridgeClient:
             )
 
         if selected is not None and not require_explicit_when_multiple:
-            return require_supported(selected)
+            return replace(require_supported(selected), expected_project_path=expected_project)
 
         if not report.instances and not report.incompatible:
             raise build_no_live_instances_error(self, report)

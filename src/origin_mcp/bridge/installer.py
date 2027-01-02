@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import codecs
 import configparser
 import contextlib
+import hashlib
 import os
 import re
 import shutil
@@ -12,6 +14,7 @@ import stat
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.parsers import expat
@@ -72,8 +75,9 @@ def _render_bridge_manifest(port: int) -> bytes:
     return content.encode("utf-16")
 
 
-def _render_autostart_script(*, port: int) -> str:
+def _render_autostart_script(*, port: int, payload: str | None = None) -> str:
     # The sole startup entry point; it runs silently on the Origin UI thread.
+    payload_path = f" / {payload!r}" if payload else ""
     return f'''# Origin user-profile startup hook; executed on Origin's UI thread.
 from __future__ import annotations
 
@@ -84,7 +88,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
-_APP_DIR = Path(__file__).resolve().parent
+_APP_DIR = Path(__file__).resolve().parent{payload_path}
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
@@ -189,7 +193,10 @@ def _remove_package_ranges(original: bytes, managed: set[int], count: int) -> by
 
 
 def remove_gallery_registration(
-    apps_dir: Path, *, include_legacy: bool = False, managed_labels: set[str] | None = None
+    apps_dir: Path,
+    *,
+    include_legacy: bool = False,
+    cleanup: Callable[[str, str], None] | None = None,
 ) -> Path | None:
     """Remove only origin-mcp Gallery registrations; never create or replay the registry."""
     opx = apps_dir / "OPXList.xml"
@@ -222,11 +229,16 @@ def remove_gallery_registration(
             ):
                 raise ValueError(f"Cannot verify ownership of Gallery registration {label!r}")
             managed.add(index)
-            if managed_labels is not None:
-                managed_labels.add(label)
         if not managed:
             return opx
         updated = _remove_package_ranges(original, managed, len(packages))
+        if opx.read_bytes() != original:
+            raise ValueError("OPXList.xml changed; refusing to overwrite")
+        if cleanup is not None:
+            # Keep the registry as ownership evidence until cleanup finishes.
+            for index in sorted(managed):
+                package = packages[index]
+                cleanup(package.attrib["Label"], package.findtext("FileNameList") or "")
         if opx.read_bytes() != original:
             raise ValueError("OPXList.xml changed; refusing to overwrite")
         _atomic_write(opx, updated, retry=False)
@@ -298,6 +310,8 @@ def revoke_bridge_autostart(origin_user_files: Path | None) -> tuple[Path, bool]
 
 _REFRESH_PREFIX = ".origin-mcp-refresh-"
 _REFRESH_MARKER = "origin-mcp-owner"
+_PAYLOAD_PREFIX = ".origin-mcp-payload-"
+_PAYLOAD_MARKER = "origin-mcp-payload"
 
 
 def _directory_exists(path: Path) -> bool:
@@ -345,11 +359,13 @@ def _app_manifest(app_dir: Path, *, recover_first_write: bool = False) -> config
 
 def _installed_port(app_dir: Path, config: configparser.ConfigParser) -> int:
     # The released v0.6.0 launcher carried this value before bridge.ini did.
-    if config.has_option("Bridge", "Port"):
-        return validate_bridge_port(config.get("Bridge", "Port"))
     script = plain_bytes(app_dir / "autostart_bridge.py") or b""
     match = re.search(rb"""ORIGIN_MCP_BRIDGE_PORT["'],\s*["'](\d+)["']""", script)
-    return validate_bridge_port(match[1].decode("ascii")) if match else DEFAULT_BRIDGE_PORT
+    if match:
+        return validate_bridge_port(match[1].decode("ascii"))
+    if config.has_option("Bridge", "Port"):
+        return validate_bridge_port(config.get("Bridge", "Port"))
+    return DEFAULT_BRIDGE_PORT
 
 
 def _refresh_marker(directory: Path) -> bytes:
@@ -364,7 +380,8 @@ def recover_app_refreshes(app_dir: Path) -> None:
         if plain_bytes(work / _REFRESH_MARKER) != _refresh_marker(work):
             continue
         _directory_exists(work)
-        if set(p.name for p in work.iterdir()) - {_REFRESH_MARKER, "stage", "backup", "binding"}:
+        managed = {"stage", "backup", "binding", "payload"}
+        if set(p.name for p in work.iterdir()) - {_REFRESH_MARKER, *managed}:
             raise OriginMCPError(
                 ErrorCode.PATH_STAGING_ERROR, f"Unexpected refresh entries in {work}"
             )
@@ -380,77 +397,119 @@ def recover_app_refreshes(app_dir: Path) -> None:
                         ErrorCode.PATH_STAGING_ERROR,
                         f"App directory changed during publication. Backup preserved in {work}.",
                     )
-        for name in ("stage", "backup", "binding"):
+        for name in sorted(managed):
             _remove_existing_path_with_retry(work / name)
         (work / _REFRESH_MARKER).unlink()
         work.rmdir()
 
 
-def _app_snapshot(root: Path) -> dict[Path, tuple[int, int, int, int]]:
-    """Detect changes to App files while the replacement is being prepared."""
-    snapshot = {}
-
-    def failed(error: OSError) -> None:
-        raise error
-
-    for directory, subdirs, files in os.walk(root, onerror=failed):
-        for name in (*subdirs, *files):
-            path = Path(directory) / name
-            info = path.lstat()
-            if getattr(
-                info, "st_file_attributes", 0
-            ) & stat.FILE_ATTRIBUTE_REPARSE_POINT and not stat.S_ISLNK(info.st_mode):
-                raise OSError(f"Unsupported reparse point in the Origin Bridge App: {path}")
-            snapshot[path.relative_to(root)] = (
-                info.st_mode,
-                info.st_ino,
-                info.st_size,
-                info.st_mtime_ns,
-            )
-    return snapshot
+def _payload_owned(payload: Path) -> bool:
+    return (
+        re.fullmatch(r"\.origin-mcp-payload-[0-9a-f]{64}-[a-z0-9_]+", payload.name) is not None
+        and _directory_exists(payload)
+        and plain_bytes(payload / _PAYLOAD_MARKER) == payload.name.encode("ascii")
+    )
 
 
-def _stage_app(app_dir: Path, stage: Path, *, port: int, exists: bool) -> list[Path]:
-    if exists:
-        shutil.copytree(app_dir, stage, symlinks=True)
-    else:
-        stage.mkdir()
-    package = stage / "origin_mcp_bridge"
-    if not _directory_exists(package):
-        package.mkdir()
-
-    files = {
-        Path(BRIDGE_MANIFEST): _render_bridge_manifest(port),
-        Path("autostart_bridge.py"): _render_autostart_script(port=port).encode(),
-    }
+def _stage_runtime(stage: Path) -> tuple[str, dict[str, bytes]]:
     source = Path(__file__).resolve().parent
+    package = stage / "origin_mcp_bridge"
+    package.mkdir(parents=True)
+    modules: dict[str, bytes] = {}
+    digest = hashlib.sha256()
     for name in _BRIDGE_MODULES:
-        files[Path("origin_mcp_bridge") / name] = _rewrite_bridge_imports(
-            (source / name).read_text(encoding="utf-8")
-        ).encode()
-    for relative, data in files.items():
-        path = stage / relative
-        plain_bytes(path)  # Refuse to overwrite reparse points or special files.
-        if relative.name == BRIDGE_MANIFEST:
-            path.write_bytes(data)
-        else:
-            path.write_text(data.decode(), encoding="utf-8", newline="")
+        script = _rewrite_bridge_imports((source / name).read_text(encoding="utf-8"))
+        path = package / name
+        path.write_text(script, encoding="utf-8", newline="")
+        data = script.encode()
         if plain_bytes(path) != data:
             raise OSError(f"Could not verify staged Bridge file {path}")
-    for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
-        path = stage / name
-        if plain_bytes(path) is not None:
-            path.unlink()
-    for directory in (stage, package):
-        cache = directory / "__pycache__"
-        if _directory_exists(cache):
-            for entry in cache.glob("*.pyc"):
-                if (
-                    entry.name.split(".", 1)[0] + ".py" in (*_BRIDGE_MODULES, "autostart_bridge.py")
-                    and plain_bytes(entry) is not None
-                ):
-                    entry.unlink()
-    return [app_dir / relative for relative in files]
+        modules[name] = data
+        digest.update(hashlib.sha256(data).digest())
+    return digest.hexdigest(), modules
+
+
+def _select_payload(
+    app: Path, work: Path, digest: str, modules: dict[str, bytes]
+) -> tuple[Path, Path | None]:
+    def matches(directory: Path) -> bool:
+        package = directory / "origin_mcp_bridge"
+        return _directory_exists(package) and all(
+            plain_bytes(package / name) == data for name, data in modules.items()
+        )
+
+    if matches(app):
+        return app, None
+    for payload in sorted(app.glob(f"{_PAYLOAD_PREFIX}{digest}-*")):
+        if _payload_owned(payload) and matches(payload):
+            return payload, None
+
+    nonce = work.name.removeprefix(_REFRESH_PREFIX)
+    payload = app / f"{_PAYLOAD_PREFIX}{digest}-{nonce}"
+    if _directory_exists(payload):
+        raise OSError(f"Unexpected Bridge payload at {payload}")
+    pending = work / "payload"
+    pending.mkdir()
+    (pending / _PAYLOAD_MARKER).write_bytes(payload.name.encode("ascii"))
+    os.rename(work / "stage" / "origin_mcp_bridge", pending / "origin_mcp_bridge")
+    return payload, pending
+
+
+def _clean_registered_artifacts(apps: Path, label: str, inventory: str) -> list[Path]:
+    """Retire only inventoried legacy artifacts while the registry still proves ownership."""
+    entries = base64.b64decode("".join(inventory.split()), validate=True).decode("utf-8")
+    listed = {item.replace("\\", "/").casefold() for item in entries.split("\0") if item}
+    removed: list[Path] = []
+    archive = apps / f"{label}.opx"
+    if archive.name.casefold() in listed and plain_bytes(archive) is not None:
+        archive.unlink()
+        removed.append(archive)
+    if label != APP_NAME:
+        directory = apps / label
+        if _directory_exists(directory):
+            for name in (
+                "package.ini",
+                "AppIcon.png",
+                "Launch.ogs",
+                "start_bridge.py",
+                "stop_bridge.py",
+            ):
+                path = directory / name
+                if f"{label}/{name}".casefold() in listed and plain_bytes(path) is not None:
+                    path.unlink()
+                    removed.append(path)
+            package_dir = directory / "origin_mcp_bridge"
+            if _directory_exists(package_dir):
+                for name in _BRIDGE_MODULES:
+                    path = package_dir / name
+                    if (
+                        f"{label}/origin_mcp_bridge/{name}".casefold() in listed
+                        and plain_bytes(path) is not None
+                    ):
+                        path.unlink()
+                        removed.append(path)
+                if not any(package_dir.iterdir()):
+                    package_dir.rmdir()
+                    removed.append(package_dir)
+            if not any(directory.iterdir()):
+                directory.rmdir()
+                removed.append(directory)
+    return removed
+
+
+def _known_launcher(app: Path, port: int) -> None:
+    path = app / "autostart_bridge.py"
+    raw = plain_bytes(path)
+    if raw is None:
+        return
+    link = re.search(
+        rb"^_APP_DIR = Path\(__file__\).resolve\(\).parent / '([.a-z0-9_-]+)'$", raw, re.M
+    )
+    payload = link[1].decode("ascii") if link else None
+    if raw != _render_autostart_script(port=port, payload=payload).encode():
+        raise OriginMCPError(
+            ErrorCode.PATH_STAGING_ERROR, f"Cannot verify ownership of Bridge launcher {path}"
+        )
 
 
 def install_bridge_apps(
@@ -509,10 +568,16 @@ def install_bridge_apps(
             if auto_start is True and origin_user_files is not None
             else None
         )
+        already_registered = (
+            startup_plan is not None
+            and startup_plan.original_event is not None
+            and startup_plan.original_ini == startup_plan.updated_ini
+        )
         installation = Installation(
             apps_dir,
             origin_user_files,
-            recover_first_write=not exists and startup_plan is not None,
+            recover_first_write=startup_plan is not None,
+            require_complete_path=exists and not already_registered,
         )
         if installation.state is not None and installation.state.stopped:
             raise OriginMCPError(
@@ -534,36 +599,66 @@ def install_bridge_apps(
                 if exists
                 else None
             )
+            if (
+                exists
+                and installation.original is not None
+                and installation.state is None
+                and plain_bytes(app_dir / BRIDGE_MANIFEST) is None
+            ):
+                raise OriginMCPError(
+                    ErrorCode.PATH_STAGING_ERROR,
+                    "Cannot associate a truncated binding with this legacy Gallery App.",
+                )
+            existing_port = _installed_port(app_dir, manifest) if manifest else DEFAULT_BRIDGE_PORT
+            if exists:
+                _known_launcher(app_dir, existing_port)
             if port is None:
-                port = _installed_port(app_dir, manifest) if manifest else DEFAULT_BRIDGE_PORT
+                port = existing_port
             work = Path(tempfile.mkdtemp(prefix=_REFRESH_PREFIX, dir=apps_dir))
             (work / _REFRESH_MARKER).write_bytes(_refresh_marker(work))
             stage = work / "stage"
-            snapshot = _app_snapshot(app_dir) if exists else None
-            created = _stage_app(app_dir, stage, port=port, exists=exists)
+            digest, modules = _stage_runtime(stage)
+            payload, pending = (
+                _select_payload(app_dir, work, digest, modules) if exists else (app_dir, None)
+            )
+            manifest_file = stage / BRIDGE_MANIFEST
+            launcher = stage / "autostart_bridge.py"
+            for path, data in (
+                (manifest_file, _render_bridge_manifest(port)),
+                (
+                    launcher,
+                    _render_autostart_script(
+                        port=port, payload=payload.name if payload != app_dir else None
+                    ).encode(),
+                ),
+            ):
+                if path.write_bytes(data) != len(data) or plain_bytes(path) != data:
+                    raise OSError(f"Could not verify staged Bridge file {path}")
             if auto_start is True and origin_user_files is not None:
                 installation.reserve(origin_user_files, stage=work / "binding")
 
-            managed_labels: set[str] = set()
-            opx_list_path = remove_gallery_registration(
-                apps_dir, include_legacy=replace, managed_labels=managed_labels
-            )
             removed: list[Path] = []
+
+            def clean(label: str, inventory: str) -> None:
+                removed.extend(_clean_registered_artifacts(apps_dir, label, inventory))
+
+            opx_list_path = remove_gallery_registration(
+                apps_dir, include_legacy=replace, cleanup=clean if replace else None
+            )
             if exists:
-                backup = work / "backup"
-                replace_file_with_retry(app_dir, backup)
-                if _app_snapshot(backup) != snapshot:
-                    raise OSError("The installed App changed during setup. Retry setup.")
-                removed.append(app_dir)
-            replace_file_with_retry(stage, app_dir)
-            for name in sorted(managed_labels):
-                legacy_paths = [apps_dir / f"{name}.opx"]
-                if name != APP_NAME:
-                    legacy_paths.append(apps_dir / name)
-                for path in legacy_paths:
-                    if path.exists():
-                        _remove_existing_path_with_retry(path)
-                        removed.append(path)
+                # The directory and old launcher remain usable until the new
+                # launcher switches atomically to a complete immutable package.
+                if pending is not None:
+                    replace_file_with_retry(pending, payload)
+                replace_file_with_retry(launcher, app_dir / launcher.name)
+                replace_file_with_retry(manifest_file, app_dir / manifest_file.name)
+            else:
+                replace_file_with_retry(stage, app_dir)
+            created = [
+                app_dir / launcher.name,
+                app_dir / manifest_file.name,
+                *(payload / "origin_mcp_bridge" / name for name in modules),
+            ]
             recover_app_refreshes(app_dir)
         except (OSError, UnicodeError, ValueError, configparser.Error) as exc:
             with contextlib.suppress(OSError, OriginMCPError, UnicodeError, configparser.Error):

@@ -50,8 +50,11 @@ After Origin loads the Bridge on its next normal launch, run
 reports the selected PID, live project, versions, and protocol. If multiple
 windows are listed, run `origin-mcp doctor --target pid:<PID>` and pass the
 same target to MCP tools, or set a session default with
-`origin_status(target="pid:<PID>", select=True)`. If the selected window
-becomes unavailable, retry that window or explicitly select another.
+`origin_status(target="pid:<PID>", select=True)`. Selecting by `pid:<PID>` or
+`port:<PORT>` pins that window, whereas selecting by project name or path pins
+both the window and that verified project until you reselect or reopen it. If
+the selected window becomes unavailable, retry that window or explicitly select
+another.
 If doctor reports a required
 update, use the instructions in its error to install matching components
 before continuing.

@@ -458,6 +458,8 @@ def _status_from_instance(
     *,
     all_instances: Sequence[OriginInstanceSummary],
     selected_target: str | None,
+    selected_project_path: str | None,
+    pruned_stale_details: list[dict[str, Any]],
 ) -> StatusResult:
     return StatusResult(
         connected=True,
@@ -480,6 +482,8 @@ def _status_from_instance(
         handshake_path=str(inst.handshake_path),
         instance_count=len(all_instances),
         selected_target=selected_target,
+        selected_project_path=selected_project_path,
+        pruned_stale_details=pruned_stale_details,
         instances=list(all_instances),
     )
 
@@ -506,6 +510,7 @@ def origin_status(
         prune_stale=not client.is_pinned_single_file,
         status_timeout_s=timeout_s,
     )
+    pruned_stale_details = [f.to_dict() for f in report.pruned_details]
     try:
         instance = client.resolve_target(report, target)
     except OriginMCPError as exc:
@@ -530,6 +535,7 @@ def origin_status(
             ui_blocked=all(item.ui_blocked for item in summaries),
             instance_count=len(summaries),
             selection_required=True,
+            pruned_stale_details=pruned_stale_details,
             instances=summaries,
         )
 
@@ -544,6 +550,8 @@ def origin_status(
             for inst in report.candidates
         ],
         selected_target=client.selected_target,
+        selected_project_path=client.selected_project_path,
+        pruned_stale_details=pruned_stale_details,
     )
 
 

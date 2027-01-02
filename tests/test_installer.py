@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import base64
 import codecs
 import contextlib
 import ctypes
 import json
 import os
 import runpy
+import subprocess
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
@@ -20,7 +22,7 @@ import pytest
 from origin_mcp import __version__
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
-from origin_mcp.bridge.installation import BINDING_FILE
+from origin_mcp.bridge.installation import BINDING_FILE, Installation
 from origin_mcp.bridge.installer import (
     APP_NAME,
     BRIDGE_MANIFEST,
@@ -92,15 +94,27 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     root = ET.Element("OriginStorage")
     root.append(ET.Element("Package", {"Label": "Stats Advisor", "PkgID": "455"}))
     for label, pid in ((APP_NAME, 98700), (START_APP_NAME, 98701), (STOP_APP_NAME, 98702)):
-        root.append(_legacy_package(label, pid))
+        package = _legacy_package(label, pid)
+        if label != APP_NAME:
+            entries = [f"{label}.opx"]
+            if label == START_APP_NAME:
+                entries.append(f"{label}/origin_mcp_bridge/server.py")
+            ET.SubElement(package, "FileNameList").text = base64.b64encode(
+                ("\0".join(entries) + "\0\0").encode()
+            ).decode()
+        root.append(package)
     ET.ElementTree(root).write(opx, encoding="utf-8", xml_declaration=True)
     for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
         (res.app_dir / name).write_text("legacy")
     for name in (START_APP_NAME, STOP_APP_NAME):
         (apps_dir / name).mkdir()
         (apps_dir / f"{name}.opx").write_bytes(b"old-opx")
-    # A sharing conflict must leave old Gallery registration and files intact;
-    # a concurrent unrelated package must survive the explicit retry.
+    start_pkg = apps_dir / START_APP_NAME / "origin_mcp_bridge"
+    start_pkg.mkdir()
+    (start_pkg / "server.py").write_text("# legacy module")
+    (apps_dir / START_APP_NAME / "notes.txt").write_text("user notes")
+    # The registry remains as ownership evidence if publication stops.
+    # A concurrent unrelated package must survive the explicit retry.
     real_replace = os.replace
 
     def fail_registry_replace(src: Path, dst: Path) -> None:
@@ -119,11 +133,14 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     assert "Concurrent" in opx.read_text()
     res2 = install_bridge_apps(apps_dir, replace=True, port=47631)
     assert res2.opx_list_path == opx
-    assert len(res2.removed_paths) == 5
-    for name in (START_APP_NAME, STOP_APP_NAME):
-        assert not (apps_dir / name).exists() and not (apps_dir / f"{name}.opx").exists()
+    assert len(res2.removed_paths) == 0  # The first attempt already retired inventoried files.
+    assert not (apps_dir / STOP_APP_NAME).exists()
+    assert not (apps_dir / f"{START_APP_NAME}.opx").exists()
+    assert not (apps_dir / f"{STOP_APP_NAME}.opx").exists()
+    assert not start_pkg.exists()
+    assert (apps_dir / START_APP_NAME / "notes.txt").read_text() == "user notes"
     for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
-        assert not (res2.app_dir / name).exists()
+        assert (res2.app_dir / name).read_text() == "legacy"  # Not owned by the modern App.
     after = ET.parse(opx)
     assert [p.attrib["Label"] for p in after.getroot().findall("Package")] == [
         "Stats Advisor",
@@ -303,36 +320,102 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     )
     extra = app / "user-calibration.ini"
     extra.write_bytes(b"user calibration")
+    user_launch = app / "Launch.ogs"
+    user_launch.write_bytes(b"user-owned Launch.ogs")
     untouched = apps / ".origin-mcp-refresh-unowned"
     untouched.mkdir()
     (untouched / "notes").write_text("unrelated")
     registered_ini = ini.read_bytes()
+    previous_launcher = launcher.read_bytes()
+    previous_manifest = manifest.read_bytes()
+    # Force a new generation while retaining the complete previous package.
+    (app / "origin_mcp_bridge" / "runtime.py").write_bytes(
+        (app / "origin_mcp_bridge" / "runtime.py").read_bytes() + b"\n# previous release\n"
+    )
     real_replace = os.replace
-
-    def interrupt_publish(src: Path, dst: Path) -> None:
-        if Path(dst) == app and Path(src).name == "stage":
-            assert (Path(src).parent / "backup" / extra.name).read_bytes() == b"user calibration"
-            raise SystemExit(78)
-        real_replace(src, dst)
-
     repair = ["setup", "--origin-user-files", str(uff)]
-    with monkeypatch.context() as interrupted:
-        interrupted.setattr(os, "replace", interrupt_publish)
-        with pytest.raises(SystemExit) as exited:
-            cli_main(repair)
-        assert exited.value.code == 78
-    assert not app.exists()
+
+    def probe_startup() -> dict[str, Any]:
+        # Run autostart_bridge.py in a fresh interpreter (no repo src on sys.path)
+        # to confirm Origin finds a complete, importable package after each interrupt.
+        code = (
+            "import json, pathlib, runpy, sys\n"
+            "app = pathlib.Path(sys.argv[1])\n"
+            "ns = runpy.run_path(str(app / 'autostart_bridge.py'), run_name='probe')\n"
+            "import origin_mcp_bridge.runtime as rt\n"
+            "import origin_mcp_bridge.server as srv\n"
+            "import origin_mcp_bridge.ux as ux\n"
+            "import origin_mcp_bridge.wire as wire\n"
+            "probe = {}\n"
+            "def start_bridge(*, port, handshake_path, automatic):\n"
+            "    probe.update(port=port, automatic=automatic, "
+            "runtime=str(pathlib.Path(rt.__file__)), "
+            "server=str(pathlib.Path(srv.__file__)), "
+            "legacy='previous release' in pathlib.Path(rt.__file__).read_text())\n"
+            "    return {'port': port}\n"
+            "srv.start_bridge = start_bridge\n"
+            "ns['main']()\n"
+            "print(json.dumps(probe))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", code, str(app)],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={
+                "ORIGIN_MCP_TEMP_DIR": str(tmp_path / "Temp"),
+                "PATH": os.environ.get("PATH", ""),
+            },
+        )
+        result: dict[str, Any] = json.loads(proc.stdout)
+        return result
+
+    for stop_at, expect_legacy in (
+        ("payload", True),
+        ("launcher", True),
+        ("manifest", False),
+    ):
+
+        def interrupt_publish(src: Path, dst: Path, _stop: str = stop_at) -> None:
+            dst_path = Path(dst)
+            if _stop == "payload" and dst_path.name.startswith(".origin-mcp-payload-"):
+                raise SystemExit(78)
+            if _stop == "launcher" and dst_path == launcher:
+                assert any(app.glob(".origin-mcp-payload-*"))
+                raise SystemExit(78)
+            if _stop == "manifest" and dst_path == manifest:
+                raise SystemExit(78)
+            real_replace(src, dst)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(os, "replace", interrupt_publish)
+            with pytest.raises(SystemExit) as exited:
+                cli_main(repair)
+            assert exited.value.code == 78
+        if stop_at != "manifest":
+            assert launcher.read_bytes() == previous_launcher
+            assert manifest.read_bytes() == previous_manifest
+        else:
+            assert manifest.read_bytes() == previous_manifest
+        assert ini.read_bytes() == registered_ini
+        assert (uff / EVENT_FILE).exists()
+        started = probe_startup()
+        assert started["port"] == 48567
+        assert started["legacy"] is expect_legacy
     assert cli_main(repair) == 0
     capsys.readouterr()
+    assert probe_startup()["legacy"] is False
     assert extra.read_bytes() == b"user calibration"
+    assert user_launch.read_bytes() == b"user-owned Launch.ogs"
     assert "Port=48567" in manifest.read_text(encoding="utf-16")
     assert 'ORIGIN_MCP_BRIDGE_PORT", "48567"' in launcher.read_text()
     assert ini.read_bytes() == registered_ini
     assert list(apps.glob(".origin-mcp-refresh-*")) == [untouched]
-    extra.unlink()  # A separate uninstall test checks preservation of unknown files.
+    extra.unlink()  # Verify modern App Launch.ogs is retained by uninstall-bridge too.
     assert cli_main(base) == 0
     assert json.loads(capsys.readouterr().out)["auto_start"] is None
     assert (uff / EVENT_FILE).exists()
+    assert user_launch.read_bytes() == b"user-owned Launch.ogs"
     # The safe INI revocation is independent of the Gallery registry. A partial
     # uninstall reports failure and keeps the CLI available for retry.
     opx = apps / "OPXList.xml"
@@ -352,8 +435,12 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     assert (apps / APP_NAME).exists()
 
     # Repair the registry and retry. Unrelated Gallery registration and files
-    # remain, the managed App is gone, and another uninstall is idempotent.
+    # remain; modern App Launch.ogs must stop uninstall until removed by the user.
     opx.write_bytes(saved_opx)
+    assert cli_main(cmd) == 1
+    assert json.loads(capsys.readouterr().err)["failed_step"] == "bridge_files"
+    assert user_launch.read_bytes() == b"user-owned Launch.ogs"
+    user_launch.unlink()
     tree = ET.parse(opx)
     tree.getroot().append(ET.Element("Package", {"Label": "OtherApp", "PkgID": "455"}))
     tree.write(opx, encoding="utf-8")
@@ -846,8 +933,51 @@ def test_install_binds_one_profile_until_full_uninstall(
     assert cli_main(setup) == 0
     capsys.readouterr()
     assert not list(apps.glob(".origin-mcp-refresh-*"))
+    # The installed App and registered handler corroborate this short old reservation.
+    binding.write_bytes(b'{"origin_user_files":')
+    assert cli_main(["setup", "--origin-user-files", str(b)]) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == ErrorCode.PATH_STAGING_ERROR
+    assert binding.read_bytes() == b'{"origin_user_files":'
+    assert not (b / EVENT_FILE).exists()
+    assert cli_main(setup) == 0
+    capsys.readouterr()
+    assert json.loads(binding.read_bytes())["origin_user_files"] == str(a)
     assert cli_main(["uninstall-bridge", "--origin-user-files", str(a)]) == 0
     capsys.readouterr()
+
+    # Pre-autostart modern App (no Origin.ini registration yet): short prefix is
+    # ambiguous and must fail closed; complete quoted path prefix recovers only for A.
+    install_bridge_apps(apps)
+    binding.write_bytes(b'{"origin_user_files":')
+    assert cli_main(setup) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == ErrorCode.PATH_STAGING_ERROR
+    assert binding.read_bytes() == b'{"origin_user_files":'
+    assert not (a / EVENT_FILE).exists()
+    path_prefix = Installation._reservation(a).rsplit(b',"stopped":', 1)[0]
+    binding.write_bytes(path_prefix)
+    assert cli_main(["setup", "--origin-user-files", str(b)]) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == ErrorCode.PATH_STAGING_ERROR
+    assert binding.read_bytes() == path_prefix and not (b / EVENT_FILE).exists()
+    assert cli_main(setup) == 0
+    capsys.readouterr()
+    assert json.loads(binding.read_bytes())["origin_user_files"] == str(a)
+    assert cli_main(["uninstall-bridge", "--origin-user-files", str(a)]) == 0
+    capsys.readouterr()
+
+    # Legacy package.ini App with truncated binding cannot be safely associated.
+    legacy = apps / APP_NAME
+    legacy.mkdir()
+    (legacy / "package.ini").write_text(
+        "[Package]\nID=98700\nName=Origin MCP Bridge\nAuthor=origin-mcp\n",
+        encoding="utf-8",
+    )
+    binding.write_bytes(path_prefix)
+    assert cli_main(setup) == 1
+    assert "legacy Gallery App" in json.loads(capsys.readouterr().err)["error"]["message"]
+    assert binding.read_bytes() == path_prefix
+    (legacy / "package.ini").unlink()
+    legacy.rmdir()
+    binding.unlink()
 
     foreign = apps / APP_NAME
     foreign.mkdir()

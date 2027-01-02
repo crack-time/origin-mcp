@@ -97,7 +97,14 @@ class InstallationState(BaseModel):
 
 
 class Installation:
-    def __init__(self, apps: Path, uff: Path | None, *, recover_first_write: bool = False) -> None:
+    def __init__(
+        self,
+        apps: Path,
+        uff: Path | None,
+        *,
+        recover_first_write: bool = False,
+        require_complete_path: bool = False,
+    ) -> None:
         self.path = apps / BINDING_FILE
         self.original = plain_bytes(self.path)
         self.state: InstallationState | None = None
@@ -112,11 +119,16 @@ class Installation:
                         self.path,
                     )
             except ValidationError as exc:
-                # Older installers wrote the reservation directly and could leave its
-                # exact JSON prefix. Recover only before there is an App to adopt.
+                # The old installer wrote the binding directly. For an existing
+                # unregistered App, recover only if the complete quoted path survived.
                 if recover_first_write and uff is not None:
                     expected = self._reservation(uff)
-                    if len(self.original) < len(expected) and expected.startswith(self.original):
+                    path_field = expected.rsplit(b',"stopped":', 1)[0]
+                    if (
+                        len(self.original) < len(expected)
+                        and expected.startswith(self.original)
+                        and (not require_complete_path or self.original.startswith(path_field))
+                    ):
                         return
                 raise _error(
                     f"Cannot verify existing installation binding: {exc}", self.path

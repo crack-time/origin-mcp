@@ -21,11 +21,13 @@ from origin_mcp.bridge.installation import (
 )
 from origin_mcp.bridge.installer import (
     _BRIDGE_MODULES,
+    _PAYLOAD_MARKER,
     APP_NAME,
     APP_PKG_ID,
     BRIDGE_MANIFEST,
     START_APP_NAME,
     STOP_APP_NAME,
+    _payload_owned,
     recover_app_refreshes,
     remove_gallery_registration,
     revoke_bridge_autostart,
@@ -250,6 +252,7 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
 
     files: list[Path] = []
     dirs: list[Path] = []
+    payloads: list[Path] = []
     top_scripts = {"autostart_bridge.py"}
     legacy_files: set[str] = set()
     if manifest.name == "package.ini":
@@ -266,6 +269,17 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
                 _require_plain(child, directory=True)
                 scan(child, set(_BRIDGE_MODULES), set(_BRIDGE_MODULES))
                 dirs.append(child)
+            elif top and _payload_owned(child):
+                if set(path.name for path in child.iterdir()) - {
+                    _PAYLOAD_MARKER,
+                    "origin_mcp_bridge",
+                }:
+                    raise _failure("Unrecognized Bridge payload file retained", path=str(child))
+                package_dir = child / "origin_mcp_bridge"
+                if _require_plain(package_dir, directory=True):
+                    scan(package_dir, set(_BRIDGE_MODULES), set(_BRIDGE_MODULES))
+                    dirs.append(package_dir)
+                payloads.append(child)
             elif child.name == "__pycache__":
                 _require_plain(child, directory=True)
                 for cache in child.iterdir():
@@ -286,6 +300,10 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
             path.unlink()
             removed.append(str(path))
     for path in dirs:
+        path.rmdir()
+        removed.append(str(path))
+    for path in payloads:
+        (path / _PAYLOAD_MARKER).unlink()
         path.rmdir()
         removed.append(str(path))
     # Recheck ownership marker before deleting it; retry can use it after any

@@ -209,6 +209,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "handshake_exists": hs_path.is_file(),
         "pinned_handshake_mode": explicit_hs is not None,
         "pruned_stale_files": [],
+        "pruned_stale_details": [],
         "pruned_stale_count": 0,
         "unreachable_files": [],
         "unreachable_details": [],
@@ -229,6 +230,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     client = OriginBridgeClient(handshake_path=explicit_hs)
     disc = client.discover_instances(include_status=True, prune_stale=True, status_timeout_s=4.0)
     report["pruned_stale_files"] = [str(p) for p in disc.pruned_files]
+    report["pruned_stale_details"] = [f.to_dict() for f in disc.pruned_details]
     report["pruned_stale_count"] = len(disc.pruned_files)
     report["unreachable_files"] = [str(p) for p in disc.unreachable_files]
     report["unreachable_details"] = [f.to_dict() for f in disc.unreachable_details]

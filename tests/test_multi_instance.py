@@ -38,10 +38,15 @@ from origin_mcp.bridge_client import (
 from origin_mcp.cli import build_parser
 from origin_mcp.cli import main as cli_main
 from origin_mcp.protocol import BridgeResponse, ErrorCode, HandshakeInfo, OriginMCPError
+from origin_mcp.server import create_server
 from origin_mcp.tools import implementations as impl
 from origin_mcp.tools.models import LabelSpec
 from test_floating_pill import _FakePillWin32Env
-from test_tools_mock_bridge import StrictMockOriginRuntime, _install_mock_staging_path_map
+from test_tools_mock_bridge import (
+    StrictMockOriginRuntime,
+    _call_mcp_tool,
+    _install_mock_staging_path_map,
+)
 
 
 class _ProjectMockRuntime(StrictMockOriginRuntime):
@@ -557,7 +562,10 @@ def test_mixed_version_discovery_live_open_and_modal_isolation(
         assert blk_exc.value.code == ErrorCode.ORIGIN_UI_BLOCKED
         assert client.selected_target is None
 
-        assert len(impl.origin_list_project(client, target="modern.opju").graphs) == 1
+        with pytest.raises(OriginMCPError) as uncertain:
+            impl.origin_list_project(client, target="modern.opju")
+        assert uncertain.value.code == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+        assert len(impl.origin_list_project(client, target="pid:6002").graphs) == 1
     finally:
         disp_legacy.resume()
         srv_legacy.stop()
@@ -707,9 +715,13 @@ def test_accidental_mutation_guard_sticky_selection_and_zero_silent_fallback(
         assert rt_b.executed_scripts == []
 
         # 3. Pin sticky session target to 电输运.opju
-        sel = impl.origin_status(client, target="电输运.opju", select=True)
-        assert sel.selected_target == "pid:9101"
-        assert any(i.pid == 9101 and i.is_selected for i in sel.instances)
+        mcp = create_server(client=client)
+        sel = _call_mcp_tool(mcp, "origin_status", {"target": "电输运.opju", "select": True})[
+            "data"
+        ]
+        assert sel["selected_target"] == "pid:9101"
+        assert sel["selected_project_path"] == rt_a.project_path
+        assert any(i["pid"] == 9101 and i["is_selected"] for i in sel["instances"])
 
         # Omitted-target calls now route ONLY to Origin A
         impl.origin_run_labtalk(client, script='type "only_a";')
@@ -760,6 +772,26 @@ def test_accidental_mutation_guard_sticky_selection_and_zero_silent_fallback(
             bound.run_labtalk('type "blocked";')
         assert len(rt_a.executed_scripts) == len(rt_b.executed_scripts) == 1
 
+        rejected = _call_mcp_tool(mcp, "origin_run_labtalk", {"script": 'type "blocked";'})
+        assert rejected["error"]["code"] == ErrorCode.ORIGIN_TARGET_NOT_FOUND
+        with pytest.raises(OriginMCPError) as write_blocked:
+            client.for_target().write_worksheet(
+                book_name="Book1",
+                columns=[{"designation": "X", "data": [1.0]}],
+            )
+        assert write_blocked.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
+        assert (
+            _call_mcp_tool(mcp, "origin_status", {})["error"]["code"]
+            == ErrorCode.ORIGIN_TARGET_NOT_FOUND
+        )
+        assert len(rt_a.executed_scripts) == len(rt_b.executed_scripts) == 1
+        rt_a.project_path = original_path
+        assert _call_mcp_tool(mcp, "origin_run_labtalk", {"script": 'type "restored";'})["ok"]
+        pid_selection = _call_mcp_tool(mcp, "origin_status", {"target": "pid:9101", "select": True})
+        assert pid_selection["data"]["selected_project_path"] is None
+        rt_a.project_path = r"D:\manuscript\Replacement.opju"
+        assert _call_mcp_tool(mcp, "origin_run_labtalk", {"script": 'type "instance";'})["ok"]
+
         # Closing the sticky target must never silently route a write elsewhere.
         srv_a.stop()
         with pytest.raises(OriginMCPError) as stale_exc:
@@ -774,6 +806,91 @@ def test_accidental_mutation_guard_sticky_selection_and_zero_silent_fallback(
     finally:
         srv_a.stop()
         srv_b.stop()
+
+
+def test_project_selectors_require_status_from_all_eligible_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    registry = tmp_path / "origin-mcp" / "instances"
+    a, runtime_a, _ = _start_mock_instance(registry, pid=9121, project_path=r"D:\a\Same.opju")
+    b, runtime_b, _ = _start_mock_instance(registry, pid=9122, project_path=r"D:\b\Old.opju")
+    dead_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead_sock.bind(("127.0.0.1", 0))
+    dead_port = int(dead_sock.getsockname()[1])
+    dead_sock.close()
+    stale_hs = registry / "bridge-9199.json"
+    stale_payload = {
+        "host": "127.0.0.1",
+        "port": dead_port,
+        "token": "e" * 64,
+        "pid": 9199,
+        "origin_version": "10.40",
+        "started_at": "2026-12-29T00:00:00Z",
+        "bridge_version": BRIDGE_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+    }
+    write_handshake_atomic(stale_hs, stale_payload)
+    try:
+        mcp = create_server(client=OriginBridgeClient())
+        runtime_b.project_path = r"D:\b\Same.opju"
+        normal_rpc = OriginBridgeClient._raw_rpc
+
+        def timeout_b(
+            client: OriginBridgeClient, hs: HandshakeInfo, method: str, *args: Any, **kwargs: Any
+        ) -> BridgeResponse:
+            if hs.pid == 9122 and method == "status":
+                raise TimeoutError("fixture peer status timeout")
+            return normal_rpc(client, hs, method, *args, **kwargs)
+
+        with monkeypatch.context() as blocked:
+            blocked.setattr(OriginBridgeClient, "_raw_rpc", timeout_b)
+            for target in ("Same.opju", r"D:\a\Same.opju", "a/Same"):
+                assert cli_main(["doctor", "--target", target]) == 1
+                doctor = json.loads(capsys.readouterr().out)
+                assert doctor["selected_instance"] is None
+                peer = doctor["error"]["details"]["unresolved_instances"][0]
+                assert peer["pid"] == 9122 and peer["status_error"]["code"] == ErrorCode.TIMEOUT
+                for tool, args in (
+                    ("origin_status", {}),
+                    ("origin_run_labtalk", {"script": 'type "blocked";'}),
+                ):
+                    result = _call_mcp_tool(mcp, tool, {"target": target, **args})
+                    assert result["error"]["code"] == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+                    assert result["error"]["details"]["unresolved_instances"][0]["pid"] == 9122
+            assert runtime_a.executed_scripts == runtime_b.executed_scripts == []
+            for target in ("pid:9121", f"port:{a.port}"):
+                assert _call_mcp_tool(
+                    mcp,
+                    "origin_run_labtalk",
+                    {
+                        "target": target,
+                        "script": 'type "instance";',
+                    },
+                )["ok"]
+        recovered = _call_mcp_tool(mcp, "origin_status", {"target": "Same.opju"})
+        assert recovered["error"]["code"] == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+        assert all(
+            i["project_verified"] for i in recovered["error"]["details"]["matched_instances"]
+        )
+        # Verifiably exited stale process (pruned or unprunable connection_refused)
+        # must never block a unique full-path or suffix match.
+        write_handshake_atomic(stale_hs, stale_payload)
+        assert cli_main(["doctor", "--target", r"D:\a\Same.opju"]) == 0
+        doc_ok = json.loads(capsys.readouterr().out)
+        assert doc_ok["selected_instance"]["pid"] == 9121
+        assert doc_ok["pruned_stale_details"][0]["reason"] == "connection_refused"
+        write_handshake_atomic(stale_hs, stale_payload)
+        client_noprune = OriginBridgeClient()
+        no_prune_report = client_noprune.discover_instances(include_status=True, prune_stale=False)
+        assert client_noprune.resolve_target(no_prune_report, r"D:\a\Same.opju").pid == 9121
+        for target in (r"D:\a\Same.opju", "a/Same"):
+            assert _call_mcp_tool(mcp, "origin_status", {"target": target})["data"]["pid"] == 9121
+        assert len(runtime_a.executed_scripts) == 2 and runtime_b.executed_scripts == []
+    finally:
+        a.stop()
+        b.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +1007,7 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
             "bridge_version": "0.2.0",
         },
     )
+    stale_snapshot = stale_hs.read_bytes()
 
     try:
         # 1. doctor (WSL/Linux mode) — L5 regression: discover_instances called exactly once!
@@ -912,11 +1030,25 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION
         assert doc["instance_count"] == 2
         assert doc["pruned_stale_count"] == 1
+        assert doc["pruned_stale_details"][0]["reason"] == "connection_refused"
         assert not stale_hs.exists()
         assert doc["selected_instance"] is None
         assert doc["error"]["code"] == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
         assert "doctor --target pid:" in doc["selection_hint"]
         assert {item["pid"] for item in doc["instances"]} == {9501, 9502}
+        stale_hs.write_bytes(stale_snapshot)
+        assert cli_main(["doctor", "--target", "pid:9599"]) == 1
+        refused = json.loads(capsys.readouterr().out)
+        assert refused["error"]["details"]["reason"] == "connection_refused"
+        assert refused["pruned_stale_details"][0]["pid"] == 9599
+        stale_hs.write_bytes(stale_snapshot)
+        with pytest.raises(OriginMCPError) as status_refused:
+            impl.origin_status(OriginBridgeClient(), target="pid:9599")
+        assert status_refused.value.to_dict() == refused["error"]
+        stale_hs.write_bytes(stale_snapshot)
+        status_all = impl.origin_status(OriginBridgeClient())
+        assert status_all.pruned_stale_details[0]["reason"] == "connection_refused"
+        assert status_all.pruned_stale_details[0]["pid"] == 9599
 
         # Change the live project after the handshake and verify doctor reads the new path.
         rt1.project_path = r"D:\exp\新的项目.opju"
