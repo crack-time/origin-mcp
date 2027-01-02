@@ -6,12 +6,19 @@ import codecs
 import configparser
 import os
 import stat
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from origin_mcp.bridge.installation import Installation, StopReceipt, plain_bytes, portable_path
+from origin_mcp.bridge.installation import (
+    Installation,
+    StopReceipt,
+    installation_lock,
+    plain_bytes,
+    portable_path,
+)
 from origin_mcp.bridge.installer import (
     _BRIDGE_MODULES,
     APP_NAME,
@@ -19,6 +26,7 @@ from origin_mcp.bridge.installer import (
     BRIDGE_MANIFEST,
     START_APP_NAME,
     STOP_APP_NAME,
+    recover_app_refreshes,
     remove_gallery_registration,
     revoke_bridge_autostart,
 )
@@ -309,12 +317,15 @@ def uninstall_bridge_apps(
         "mcp_package": "pending",
     }
     step = "scope"
+    locks = ExitStack()
     try:
         apps_dir = verify_origin_apps_dir(apps_dir)
         if (os.environ.get(ENV_APPS_DIR) or "").strip():
             verify_origin_apps_dir(default_apps_dir(), expected=apps_dir)
         report["apps_dir"] = str(apps_dir)
-        _require_plain(apps_dir, directory=True)
+        if _require_plain(apps_dir, directory=True):
+            locks.enter_context(installation_lock(apps_dir))
+            recover_app_refreshes(apps_dir / APP_NAME)
         origin_user_files = origin_user_files.resolve(strict=True)
         report["origin_user_files"] = str(origin_user_files)
         if not _require_plain(origin_user_files / "Origin.ini", directory=False):
@@ -374,4 +385,6 @@ def uninstall_bridge_apps(
         error = exc if isinstance(exc, OriginMCPError) else _failure(str(exc))
         report["error"] = error.to_dict()
         report["retry_hint"] = _RETRY_HINT
+    finally:
+        locks.close()
     return report

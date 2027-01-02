@@ -20,7 +20,6 @@ from origin_mcp import palettes as palettes_mod
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.dispatcher import ThreadPumpDispatcher
 from origin_mcp.bridge.server import OriginBridgeServer
-from origin_mcp.bridge.wire import WireError
 from origin_mcp.bridge_client import OriginBridgeClient
 from origin_mcp.labtalk import FIELD_SEP, SENTINEL, mm_to_page_units
 from origin_mcp.protocol import ErrorCode, OriginMCPError
@@ -2015,20 +2014,20 @@ def test_origin_edit_worksheet_bulk_write_and_sheet_validation(
     assert "int __orig_active = page.active;" in runtime.executed_scripts[-1]
     assert "page.active = __orig_active;" in runtime.executed_scripts[-1]
 
-    # 5. An unadvertised RPC rejection still requires a Bridge update.
+    # 5. Missing capability advertisement prevents dispatch to the Bridge.
     server = mock_bridge_env[3]
     dispatch = server._dispatch_request
 
     def reject_write(req: dict[str, Any], request_id: str) -> tuple[dict[str, Any], bool]:
         if req["method"] == "write_worksheet":
-            raise WireError("INVALID_REQUEST", "Unknown bridge RPC method: 'write_worksheet'.")
+            pytest.fail("An unverified write reached the Bridge")
         result, stop = dispatch(req, request_id)
         if req["method"] == "heartbeat":
             result["result"].pop("methods")
         return result, stop
 
     monkeypatch.setattr(server, "_dispatch_request", reject_write)
-    with pytest.raises(OriginMCPError, match="Update is required") as incompatible:
+    with pytest.raises(OriginMCPError, match="did not advertise") as incompatible:
         impl.origin_edit_worksheet(
             client,
             book_name="Book24",

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from origin_mcp.bridge_client import (
+    BridgeCandidate,
     DiscoveredInstance,
     OriginBridgeClient,
 )
@@ -445,30 +446,11 @@ def _prune_preview_dir(preview_dir: Path, *, max_files: int = _PREVIEW_MAX_FILES
 
 
 def _instance_to_summary(
-    inst: DiscoveredInstance,
+    inst: BridgeCandidate,
     *,
     is_selected: bool = False,
 ) -> OriginInstanceSummary:
-    return OriginInstanceSummary(
-        instance_id=inst.instance_id,
-        pid=inst.pid,
-        port=inst.port,
-        host=inst.host,
-        origin_version=inst.origin_version,
-        bridge_version=inst.bridge_version,
-        project_path=inst.project_path,
-        project_name=inst.project_name,
-        active_window=inst.active_window,
-        active_folder=inst.active_folder,
-        visible=inst.visible,
-        ui_healthy=not inst.heartbeat.ui_blocked,
-        ui_blocked=inst.heartbeat.ui_blocked,
-        modal_dialog_title=inst.heartbeat.modal_dialog_title,
-        queue_depth=inst.heartbeat.queue_depth,
-        uptime_s=inst.heartbeat.uptime_s,
-        is_selected=is_selected,
-        handshake_path=str(inst.handshake_path),
-    )
+    return OriginInstanceSummary.model_validate(inst.to_brief_dict(is_selected=is_selected))
 
 
 def _status_from_instance(
@@ -522,7 +504,7 @@ def origin_status(
     report = client.discover_instances(
         include_status=True,
         prune_stale=not client.is_pinned_single_file,
-        status_timeout_s=min(timeout_s, 2.0),
+        status_timeout_s=timeout_s,
     )
     try:
         instance = client.resolve_target(report, target)
@@ -536,18 +518,22 @@ def origin_status(
                 details=exc.details,
                 hint=exc.hint,
             ) from exc
-        summaries = [_instance_to_summary(inst) for inst in report.instances]
+        summaries = [
+            _instance_to_summary(inst, is_selected=client.is_selected(inst))
+            for inst in report.candidates
+        ]
         if not summaries:
             raise
         return StatusResult(
-            connected=True,
-            ui_healthy=any(item.ui_healthy for item in summaries),
+            connected=bool(report.instances),
+            ui_healthy=any(item.compatible and item.ui_healthy for item in summaries),
             ui_blocked=all(item.ui_blocked for item in summaries),
             instance_count=len(summaries),
             selection_required=True,
             instances=summaries,
         )
 
+    instance.require_compatible()
     instance.require_status()
     if select:
         client.select_instance(instance)
@@ -555,7 +541,7 @@ def origin_status(
         instance,
         all_instances=[
             _instance_to_summary(inst, is_selected=client.is_selected(inst))
-            for inst in report.instances
+            for inst in report.candidates
         ],
         selected_target=client.selected_target,
     )

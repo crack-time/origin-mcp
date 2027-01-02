@@ -87,7 +87,7 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
             install_bridge_apps(apps_dir, replace=True)
     assert (res.app_dir / "autostart_bridge.py").read_text(encoding="utf-8") == startup_script
     assert (res.app_dir / "origin_mcp_bridge" / "runtime.py").is_file()
-    assert not list(apps_dir.glob(".origin-mcp-*"))
+    assert not list(apps_dir.glob(".origin-mcp-refresh-*"))
 
     root = ET.Element("OriginStorage")
     root.append(ET.Element("Package", {"Label": "Stats Advisor", "PkgID": "455"}))
@@ -293,6 +293,43 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     assert payload["activation"] == "next_origin_launch"
     assert payload["origin_user_files"] == str(uff)
     assert Path(payload["startup_event_path"]) == uff / EVENT_FILE
+    # Migration from the released manifest, which kept the port in the launcher.
+    app = apps / APP_NAME
+    launcher = app / "autostart_bridge.py"
+    launcher.write_text(launcher.read_text().replace('"47631"', '"48567"'), encoding="utf-8")
+    manifest = app / BRIDGE_MANIFEST
+    manifest.write_bytes(
+        manifest.read_text(encoding="utf-16").split("[Bridge]")[0].encode("utf-16")
+    )
+    extra = app / "user-calibration.ini"
+    extra.write_bytes(b"user calibration")
+    untouched = apps / ".origin-mcp-refresh-unowned"
+    untouched.mkdir()
+    (untouched / "notes").write_text("unrelated")
+    registered_ini = ini.read_bytes()
+    real_replace = os.replace
+
+    def interrupt_publish(src: Path, dst: Path) -> None:
+        if Path(dst) == app and Path(src).name == "stage":
+            assert (Path(src).parent / "backup" / extra.name).read_bytes() == b"user calibration"
+            raise SystemExit(78)
+        real_replace(src, dst)
+
+    repair = ["setup", "--origin-user-files", str(uff)]
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "replace", interrupt_publish)
+        with pytest.raises(SystemExit) as exited:
+            cli_main(repair)
+        assert exited.value.code == 78
+    assert not app.exists()
+    assert cli_main(repair) == 0
+    capsys.readouterr()
+    assert extra.read_bytes() == b"user calibration"
+    assert "Port=48567" in manifest.read_text(encoding="utf-16")
+    assert 'ORIGIN_MCP_BRIDGE_PORT", "48567"' in launcher.read_text()
+    assert ini.read_bytes() == registered_ini
+    assert list(apps.glob(".origin-mcp-refresh-*")) == [untouched]
+    extra.unlink()  # A separate uninstall test checks preservation of unknown files.
     assert cli_main(base) == 0
     assert json.loads(capsys.readouterr().out)["auto_start"] is None
     assert (uff / EVENT_FILE).exists()
@@ -779,10 +816,50 @@ def test_install_binds_one_profile_until_full_uninstall(
         profile.mkdir()
         (profile / "Origin.ini").write_bytes(original)
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setattr("origin_mcp.cli.origin_profile_apps_dir", lambda: apps)
     monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     base = ["install-bridge", "--replace", "--auto-start", "--apps-dir", str(apps)]
+    setup = ["setup", "--origin-user-files", str(a)]
+    apps.mkdir()
+    binding = apps / BINDING_FILE
+    binding.write_bytes(b"")  # Interrupted exclusive create by the released installer.
+    real_replace = os.replace
+
+    def interrupt_binding(src: Path, dst: Path) -> None:
+        if Path(dst) == binding:
+            assert Path(src).name == "binding"
+            Path(src).write_bytes(b'{"origin_user_files":')
+            raise SystemExit(77)
+        real_replace(src, dst)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "replace", interrupt_binding)
+        with pytest.raises(SystemExit) as exited:
+            cli_main(setup)
+        assert exited.value.code == 77
+    assert binding.read_bytes() == b""
+    assert not (apps / APP_NAME).exists() and not (a / EVENT_FILE).exists()
+    assert list(apps.glob(".origin-mcp-refresh-*"))
+    binding.write_bytes(b'{"origin_user_files":')
+    assert cli_main(setup) == 0
+    capsys.readouterr()
+    assert not list(apps.glob(".origin-mcp-refresh-*"))
+    assert cli_main(["uninstall-bridge", "--origin-user-files", str(a)]) == 0
+    capsys.readouterr()
+
+    foreign = apps / APP_NAME
+    foreign.mkdir()
+    user_data = foreign / "not-our-app.ini"
+    user_data.write_bytes(b"foreign")
+    assert cli_main(setup) == 1
+    assert "Cannot verify ownership" in json.loads(capsys.readouterr().err)["error"]["message"]
+    assert user_data.read_bytes() == b"foreign"
+    assert not binding.exists()
+    user_data.unlink()
+    foreign.rmdir()
+
     assert cli_main([*base, "--origin-user-files", str(a)]) == 0
     capsys.readouterr()
     # Equivalent spelling must satisfy filesystem identity, not string equality.

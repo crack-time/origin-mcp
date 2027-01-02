@@ -85,7 +85,7 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
         result = install_bridge_apps(
             apps_dir,
             replace=bool(args.replace),
-            port=int(args.port),
+            port=args.port,
             handshake_path=args.handshake,
             auto_start=args.auto_start,
             origin_user_files=user_files,
@@ -227,13 +227,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
 
     client = OriginBridgeClient(handshake_path=explicit_hs)
-    disc = client.discover_instances(include_status=True, prune_stale=True)
+    disc = client.discover_instances(include_status=True, prune_stale=True, status_timeout_s=4.0)
     report["pruned_stale_files"] = [str(p) for p in disc.pruned_files]
     report["pruned_stale_count"] = len(disc.pruned_files)
     report["unreachable_files"] = [str(p) for p in disc.unreachable_files]
     report["unreachable_details"] = [f.to_dict() for f in disc.unreachable_details]
-    report["instance_count"] = len(disc.instances)
-    report["instances"] = [inst.to_brief_dict() for inst in disc.instances]
+    report["instance_count"] = len(disc.candidates)
+    report["instances"] = [inst.to_brief_dict() for inst in disc.candidates]
     report["incompatible_candidates"] = [inst.to_brief_dict() for inst in disc.incompatible]
 
     try:
@@ -243,14 +243,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         if not selected.project_verified:
             info.update(project_name=None, project_path=None)
         report["selected_instance"] = info
+        selected.require_compatible()
         selected.require_status()
         if selected.bridge_version != BRIDGE_VERSION:
             warnings.append(
                 f"The running Bridge is v{selected.bridge_version}. "
                 f"This MCP installation bundles v{BRIDGE_VERSION}."
             )
-        if selected.heartbeat.methods is None:
-            warnings.append("The running Bridge did not advertise its RPC capabilities.")
         project = selected.project_path or "an untitled project"
         report["summary"] = (
             f"Origin {selected.origin_version} {selected.instance_id} has {project} open. "
@@ -304,7 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
         auto_start=True,
         replace=True,
         apps_dir=None,
-        port=DEFAULT_BRIDGE_PORT,
+        port=None,
     )
 
     p_install = sub.add_parser(
@@ -319,7 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--replace",
         action="store_true",
-        help="Remove any existing Origin MCP Bridge folders and legacy .opx files first.",
+        help="Refresh the existing Bridge and remove verified legacy App artifacts.",
     )
     p_install.add_argument(
         "--port",

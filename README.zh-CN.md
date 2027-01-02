@@ -23,7 +23,6 @@ User Files Folder 路径并填入下方命令。若需核实 Apps 目录，在�
 ```sh
 uv tool install --force git+https://github.com/crack-time/origin-mcp@RELEASE_TAG
 origin-mcp setup --origin-user-files "<已核实的 User Files Folder>"
-origin-mcp doctor
 ```
 
 在 MCP 客户端中配置一个 `origin-mcp` stdio 服务，命令指向已安装的
@@ -39,10 +38,12 @@ Origin 时会自动加载，无需点击 Apps Gallery。若 Origin 已打开，�
 
 ### 检查连接
 
-使用 MCP 服务的环境变量设置运行 `origin-mcp doctor`，查看选定窗口的 PID、当前项目、
+下次正常打开 Origin 并加载 Bridge 后，使用 MCP 服务的环境变量设置运行
+`origin-mcp doctor`，查看选定窗口的 PID、当前项目、
 版本和协议。若列出多个窗口，可用 `origin-mcp doctor --target pid:<PID>` 核实目标，
 再将同一目标传给 MCP 工具，或用 `origin_status(target="pid:<PID>", select=True)`
-设置会话默认目标。若诊断提示必须更新，请按报错指引安装配套组件后再继续。
+设置会话默认目标。若选定窗口暂时无法连接，请重试该窗口或明确选择另一窗口。
+若诊断提示必须更新，请按报错指引安装配套组件后再继续。
 
 ## 完整卸载 v0.6.0
 

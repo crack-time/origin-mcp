@@ -36,6 +36,12 @@ class OriginInstanceSummary(BaseModel):
     host: str = "127.0.0.1"
     origin_version: str = "unknown"
     bridge_version: str = "0.1.0"
+    protocol_version: int | None = None
+    connection_verified: bool = False
+    compatible: bool | None = None
+    project_verified: bool = False
+    error: dict[str, Any] | None = None
+    status_error: dict[str, Any] | None = None
     project_path: str = ""
     project_name: str = "(untitled)"
     active_window: str = ""

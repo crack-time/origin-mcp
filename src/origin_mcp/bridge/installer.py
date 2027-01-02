@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import codecs
+import configparser
+import contextlib
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -14,7 +17,7 @@ from pathlib import Path
 from xml.parsers import expat
 
 from origin_mcp.bridge.autostart import _atomic_write, prepare_autostart
-from origin_mcp.bridge.installation import Installation
+from origin_mcp.bridge.installation import Installation, installation_lock, plain_bytes
 from origin_mcp.bridge.wire import (
     BRIDGE_VERSION,
     DEFAULT_BRIDGE_PORT,
@@ -55,7 +58,7 @@ class InstallResult:
 BRIDGE_MANIFEST = "bridge.ini"
 
 
-def _render_bridge_manifest() -> bytes:
+def _render_bridge_manifest(port: int) -> bytes:
     """Ownership/version marker, deliberately not an Origin App package.ini."""
     content = (
         "[Package]\r\n"
@@ -63,6 +66,8 @@ def _render_bridge_manifest() -> bytes:
         f"Name={APP_NAME}\r\n"
         f"Version={BRIDGE_VERSION}\r\n"
         "Author=origin-mcp\r\n"
+        "\r\n[Bridge]\r\n"
+        f"Port={port}\r\n"
     )
     return content.encode("utf-16")
 
@@ -183,7 +188,9 @@ def _remove_package_ranges(original: bytes, managed: set[int], count: int) -> by
     return updated
 
 
-def remove_gallery_registration(apps_dir: Path, *, include_legacy: bool = False) -> Path | None:
+def remove_gallery_registration(
+    apps_dir: Path, *, include_legacy: bool = False, managed_labels: set[str] | None = None
+) -> Path | None:
     """Remove only origin-mcp Gallery registrations; never create or replay the registry."""
     opx = apps_dir / "OPXList.xml"
     try:
@@ -215,6 +222,8 @@ def remove_gallery_registration(apps_dir: Path, *, include_legacy: bool = False)
             ):
                 raise ValueError(f"Cannot verify ownership of Gallery registration {label!r}")
             managed.add(index)
+            if managed_labels is not None:
+                managed_labels.add(label)
         if not managed:
             return opx
         updated = _remove_package_ranges(original, managed, len(packages))
@@ -287,11 +296,168 @@ def revoke_bridge_autostart(origin_user_files: Path | None) -> tuple[Path, bool]
     return plan.event, retained
 
 
+_REFRESH_PREFIX = ".origin-mcp-refresh-"
+_REFRESH_MARKER = "origin-mcp-owner"
+
+
+def _directory_exists(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise OriginMCPError(ErrorCode.PATH_STAGING_ERROR, f"Unexpected directory: {path}")
+    return True
+
+
+def _app_manifest(app_dir: Path, *, recover_first_write: bool = False) -> configparser.ConfigParser:
+    raw = plain_bytes(app_dir / BRIDGE_MANIFEST)
+    if (
+        recover_first_write
+        and raw is not None
+        and tuple(p.name for p in app_dir.iterdir()) == (BRIDGE_MANIFEST,)
+    ):
+        initial = _render_bridge_manifest(DEFAULT_BRIDGE_PORT)
+        if len(raw) < len(initial) and initial.startswith(raw):
+            # A matching profile binding corroborates the incomplete managed marker.
+            return configparser.ConfigParser(interpolation=None)
+    if raw is None:
+        raw = plain_bytes(app_dir / "package.ini")
+    config = configparser.ConfigParser(interpolation=None)
+    if raw is not None:
+        encoding = (
+            "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+        )
+        config.read_string(raw.decode(encoding))
+    if (
+        config.get("Package", "ID", fallback="") != str(APP_PKG_ID)
+        or config.get("Package", "Name", fallback="") != APP_NAME
+        or config.get("Package", "Author", fallback="") != "origin-mcp"
+    ):
+        raise OriginMCPError(
+            ErrorCode.PATH_STAGING_ERROR,
+            f"Cannot verify ownership of Origin Bridge directory {app_dir}",
+        )
+    return config
+
+
+def _installed_port(app_dir: Path, config: configparser.ConfigParser) -> int:
+    # The released v0.6.0 launcher carried this value before bridge.ini did.
+    if config.has_option("Bridge", "Port"):
+        return validate_bridge_port(config.get("Bridge", "Port"))
+    script = plain_bytes(app_dir / "autostart_bridge.py") or b""
+    match = re.search(rb"""ORIGIN_MCP_BRIDGE_PORT["'],\s*["'](\d+)["']""", script)
+    return validate_bridge_port(match[1].decode("ascii")) if match else DEFAULT_BRIDGE_PORT
+
+
+def _refresh_marker(directory: Path) -> bytes:
+    return f"origin-mcp App refresh v1 {directory.name}\n".encode("ascii")
+
+
+def recover_app_refreshes(app_dir: Path) -> None:
+    """Restore an interrupted swap and retire only marked transaction paths."""
+    for work in app_dir.parent.glob(f"{_REFRESH_PREFIX}*"):
+        if work.is_symlink() or not work.is_dir():
+            continue
+        if plain_bytes(work / _REFRESH_MARKER) != _refresh_marker(work):
+            continue
+        _directory_exists(work)
+        if set(p.name for p in work.iterdir()) - {_REFRESH_MARKER, "stage", "backup", "binding"}:
+            raise OriginMCPError(
+                ErrorCode.PATH_STAGING_ERROR, f"Unexpected refresh entries in {work}"
+            )
+        backup = work / "backup"
+        stage = work / "stage"
+        if _directory_exists(backup):
+            if not _directory_exists(app_dir):
+                replace_file_with_retry(backup, app_dir)
+            else:
+                _app_manifest(app_dir)
+                if _directory_exists(stage):
+                    raise OriginMCPError(
+                        ErrorCode.PATH_STAGING_ERROR,
+                        f"App directory changed during publication. Backup preserved in {work}.",
+                    )
+        for name in ("stage", "backup", "binding"):
+            _remove_existing_path_with_retry(work / name)
+        (work / _REFRESH_MARKER).unlink()
+        work.rmdir()
+
+
+def _app_snapshot(root: Path) -> dict[Path, tuple[int, int, int, int]]:
+    """Detect changes to App files while the replacement is being prepared."""
+    snapshot = {}
+
+    def failed(error: OSError) -> None:
+        raise error
+
+    for directory, subdirs, files in os.walk(root, onerror=failed):
+        for name in (*subdirs, *files):
+            path = Path(directory) / name
+            info = path.lstat()
+            if getattr(
+                info, "st_file_attributes", 0
+            ) & stat.FILE_ATTRIBUTE_REPARSE_POINT and not stat.S_ISLNK(info.st_mode):
+                raise OSError(f"Unsupported reparse point in the Origin Bridge App: {path}")
+            snapshot[path.relative_to(root)] = (
+                info.st_mode,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+            )
+    return snapshot
+
+
+def _stage_app(app_dir: Path, stage: Path, *, port: int, exists: bool) -> list[Path]:
+    if exists:
+        shutil.copytree(app_dir, stage, symlinks=True)
+    else:
+        stage.mkdir()
+    package = stage / "origin_mcp_bridge"
+    if not _directory_exists(package):
+        package.mkdir()
+
+    files = {
+        Path(BRIDGE_MANIFEST): _render_bridge_manifest(port),
+        Path("autostart_bridge.py"): _render_autostart_script(port=port).encode(),
+    }
+    source = Path(__file__).resolve().parent
+    for name in _BRIDGE_MODULES:
+        files[Path("origin_mcp_bridge") / name] = _rewrite_bridge_imports(
+            (source / name).read_text(encoding="utf-8")
+        ).encode()
+    for relative, data in files.items():
+        path = stage / relative
+        plain_bytes(path)  # Refuse to overwrite reparse points or special files.
+        if relative.name == BRIDGE_MANIFEST:
+            path.write_bytes(data)
+        else:
+            path.write_text(data.decode(), encoding="utf-8", newline="")
+        if plain_bytes(path) != data:
+            raise OSError(f"Could not verify staged Bridge file {path}")
+    for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
+        path = stage / name
+        if plain_bytes(path) is not None:
+            path.unlink()
+    for directory in (stage, package):
+        cache = directory / "__pycache__"
+        if _directory_exists(cache):
+            for entry in cache.glob("*.pyc"):
+                if (
+                    entry.name.split(".", 1)[0] + ".py" in (*_BRIDGE_MODULES, "autostart_bridge.py")
+                    and plain_bytes(entry) is not None
+                ):
+                    entry.unlink()
+    return [app_dir / relative for relative in files]
+
+
 def install_bridge_apps(
     apps_dir: Path,
     *,
     replace: bool = False,
-    port: int = DEFAULT_BRIDGE_PORT,
+    port: int | None = DEFAULT_BRIDGE_PORT,
     handshake_path: str | None = None,
     auto_start: bool | None = None,
     origin_user_files: Path | None = None,
@@ -312,13 +478,9 @@ def install_bridge_apps(
             "Specify Origin's User Files Folder with --origin-user-files for auto-start changes.",
             hint="In Origin's Script Window, enter %Y= to locate the User Files Folder.",
         )
-    startup_plan = (
-        prepare_autostart(origin_user_files, enabled=True)
-        if auto_start is True and origin_user_files is not None
-        else None
-    )
     try:
-        port = validate_bridge_port(port)
+        if port is not None:
+            port = validate_bridge_port(port)
     except ValueError as exc:
         raise OriginMCPError(ErrorCode.INVALID_REQUEST, str(exc), details={"port": port}) from exc
     if handshake_path or (os.environ.get("ORIGIN_MCP_BRIDGE_HANDSHAKE") or "").strip():
@@ -329,6 +491,8 @@ def install_bridge_apps(
             "and MCP client configuration.",
         )
     if auto_start is True:
+        assert origin_user_files is not None
+        prepare_autostart(origin_user_files, enabled=True)
         confirmed_apps_dir = verify_origin_apps_dir(apps_dir)
         if (os.environ.get(ENV_APPS_DIR) or "").strip():
             verify_origin_apps_dir(default_apps_dir(), expected=confirmed_apps_dir)
@@ -336,91 +500,94 @@ def install_bridge_apps(
         # existing override was a filesystem alias of that directory.
         apps_dir = confirmed_apps_dir
         app_dir = apps_dir / APP_NAME
-    try:
-        installation = Installation(apps_dir, origin_user_files)
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    with installation_lock(apps_dir):
+        recover_app_refreshes(app_dir)
+        exists = _directory_exists(app_dir)
+        startup_plan = (
+            prepare_autostart(origin_user_files, enabled=True)
+            if auto_start is True and origin_user_files is not None
+            else None
+        )
+        installation = Installation(
+            apps_dir,
+            origin_user_files,
+            recover_first_write=not exists and startup_plan is not None,
+        )
         if installation.state is not None and installation.state.stopped:
             raise OriginMCPError(
                 ErrorCode.PATH_STAGING_ERROR,
                 "An uninstall is incomplete; retry uninstall-bridge before installing.",
             )
-    except OSError as exc:
-        raise OriginMCPError(
-            ErrorCode.PATH_STAGING_ERROR, f"Cannot verify installation: {exc}"
-        ) from exc
-    apps_dir.mkdir(parents=True, exist_ok=True)
-    candidates = [
-        app_dir,
-        apps_dir / f"{APP_NAME}.opx",
-        apps_dir / START_APP_NAME,
-        apps_dir / STOP_APP_NAME,
-        apps_dir / f"{START_APP_NAME}.opx",
-        apps_dir / f"{STOP_APP_NAME}.opx",
-    ]
-
-    existing = [p for p in candidates if p.exists()]
-    if existing and not replace:
-        raise OriginMCPError(
-            ErrorCode.PATH_STAGING_ERROR,
-            f"Origin bridge App files already exist in '{apps_dir}': "
-            + ", ".join(p.name for p in existing),
-            details={"existing": [str(p) for p in existing]},
-            hint=(
-                "Re-run with `replace=True` (or `origin-mcp install-bridge --replace`) "
-                "to replace cleanly."
-            ),
-        )
-
-    if auto_start is True and origin_user_files is not None:
-        try:
-            installation.reserve(origin_user_files)
-        except OSError as exc:
+        if exists and not replace:
             raise OriginMCPError(
-                ErrorCode.PATH_STAGING_ERROR, f"Cannot record Origin profile binding: {exc}"
+                ErrorCode.PATH_STAGING_ERROR,
+                f"Origin bridge App files already exist in {app_dir}",
+                hint="Use origin-mcp setup to refresh the installed Bridge.",
+            )
+        try:
+            manifest = (
+                _app_manifest(
+                    app_dir,
+                    recover_first_write=startup_plan is not None and installation.state is not None,
+                )
+                if exists
+                else None
+            )
+            if port is None:
+                port = _installed_port(app_dir, manifest) if manifest else DEFAULT_BRIDGE_PORT
+            work = Path(tempfile.mkdtemp(prefix=_REFRESH_PREFIX, dir=apps_dir))
+            (work / _REFRESH_MARKER).write_bytes(_refresh_marker(work))
+            stage = work / "stage"
+            snapshot = _app_snapshot(app_dir) if exists else None
+            created = _stage_app(app_dir, stage, port=port, exists=exists)
+            if auto_start is True and origin_user_files is not None:
+                installation.reserve(origin_user_files, stage=work / "binding")
+
+            managed_labels: set[str] = set()
+            opx_list_path = remove_gallery_registration(
+                apps_dir, include_legacy=replace, managed_labels=managed_labels
+            )
+            removed: list[Path] = []
+            if exists:
+                backup = work / "backup"
+                replace_file_with_retry(app_dir, backup)
+                if _app_snapshot(backup) != snapshot:
+                    raise OSError("The installed App changed during setup. Retry setup.")
+                removed.append(app_dir)
+            replace_file_with_retry(stage, app_dir)
+            for name in sorted(managed_labels):
+                legacy_paths = [apps_dir / f"{name}.opx"]
+                if name != APP_NAME:
+                    legacy_paths.append(apps_dir / name)
+                for path in legacy_paths:
+                    if path.exists():
+                        _remove_existing_path_with_retry(path)
+                        removed.append(path)
+            recover_app_refreshes(app_dir)
+        except (OSError, UnicodeError, ValueError, configparser.Error) as exc:
+            with contextlib.suppress(OSError, OriginMCPError, UnicodeError, configparser.Error):
+                recover_app_refreshes(app_dir)
+            raise OriginMCPError(
+                ErrorCode.PATH_STAGING_ERROR,
+                f"Could not stage or publish the Origin Bridge in {app_dir}: {exc}",
+                details={"path": str(app_dir)},
+                hint="Resolve the file or directory error, then rerun the same command.",
             ) from exc
-    removed: list[Path] = []
-    bridge_src_dir = Path(__file__).resolve().parent
-    try:
-        # Prepare the whole package before changing the existing installation.
-        # Publish the launcher and its modules together.
-        with tempfile.TemporaryDirectory(prefix=".origin-mcp-", dir=apps_dir) as staging:
-            staged_app = Path(staging) / APP_NAME
-            pkg_dir = staged_app / "origin_mcp_bridge"
-            pkg_dir.mkdir(parents=True)
-            manifest = staged_app / BRIDGE_MANIFEST
-            manifest.write_bytes(_render_bridge_manifest())
-            launcher = staged_app / "autostart_bridge.py"
-            launcher.write_text(_render_autostart_script(port=port), encoding="utf-8", newline="")
-            staged_files = [manifest, launcher]
-            for mod_name in _BRIDGE_MODULES:
-                src_file = bridge_src_dir / mod_name
-                rewritten = _rewrite_bridge_imports(src_file.read_text(encoding="utf-8"))
-                module = pkg_dir / mod_name
-                module.write_text(rewritten, encoding="utf-8", newline="")
-                staged_files.append(module)
+        except OriginMCPError:
+            with contextlib.suppress(OSError, OriginMCPError, UnicodeError, configparser.Error):
+                recover_app_refreshes(app_dir)
+            raise
 
-            opx_list_path = remove_gallery_registration(apps_dir, include_legacy=replace)
-            if replace:
-                for path in existing:
-                    _remove_existing_path_with_retry(path)
-                    removed.append(path)
-            replace_file_with_retry(staged_app, app_dir)
-    except OSError as exc:
-        raise OriginMCPError(
-            ErrorCode.PATH_STAGING_ERROR,
-            f"Could not stage or publish the Origin Bridge in '{app_dir}': {exc}",
-            details={"path": str(app_dir)},
-            hint="Resolve the file or directory error, then rerun the same command.",
-        ) from exc
-
-    if startup_plan is not None:
-        startup_plan.apply()
+        if startup_plan is not None:
+            startup_plan.apply()
 
     return InstallResult(
         apps_dir=apps_dir,
         app_dir=app_dir,
         opx_list_path=opx_list_path,
         removed_paths=removed,
-        created_files=[app_dir / path.relative_to(staged_app) for path in staged_files],
+        created_files=created,
         auto_start=auto_start,
         startup_event_path=startup_plan.event if startup_plan is not None else None,
     )

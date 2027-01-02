@@ -25,7 +25,6 @@ same window.
 ```sh
 uv tool install --force git+https://github.com/crack-time/origin-mcp@RELEASE_TAG
 origin-mcp setup --origin-user-files "<verified User Files Folder>"
-origin-mcp doctor
 ```
 
 Configure a single `origin-mcp` stdio server in your MCP client. Set its
@@ -46,11 +45,14 @@ the same setup command for that folder.
 
 ### Check your connection
 
-Run `origin-mcp doctor` with the MCP server's environment settings. It
+After Origin loads the Bridge on its next normal launch, run
+`origin-mcp doctor` with the MCP server's environment settings. It
 reports the selected PID, live project, versions, and protocol. If multiple
 windows are listed, run `origin-mcp doctor --target pid:<PID>` and pass the
 same target to MCP tools, or set a session default with
-`origin_status(target="pid:<PID>", select=True)`. If doctor reports a required
+`origin_status(target="pid:<PID>", select=True)`. If the selected window
+becomes unavailable, retry that window or explicitly select another.
+If doctor reports a required
 update, use the instructions in its error to install matching components
 before continuing.
 

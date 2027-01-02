@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import ntpath
 import time
 from typing import Any, Protocol
 
@@ -72,24 +73,30 @@ class EmbeddedOriginRuntime:
         except Exception:
             return "unknown"
 
-    def get_status(self) -> dict[str, Any]:
+    def get_project_path(self) -> str | None:
         op = self._get_op()
-        version = self.get_origin_version()
-        project_path: str | None = ""
-        active_window = ""
-        active_folder = ""
-        visible = True
         try:
             proj_dir = str(op.get_lt_str("%X") or "")
             proj_name = str(op.get_lt_str("%G") or "")
             if proj_dir and proj_name:
-                project_path = (
-                    f"{proj_dir}{proj_name}.opju"
-                    if not proj_name.lower().endswith((".opju", ".opj"))
-                    else f"{proj_dir}{proj_name}"
-                )
+                name = proj_name
+                if not name.lower().endswith((".opju", ".opj")):
+                    name += ".opju"
+                return ntpath.normpath(ntpath.join(proj_dir, name))
+            untitled_names = ("", "untitled", "untitled.opju", "untitled.opj")
+            if proj_dir or proj_name.lower() not in untitled_names:
+                return None
         except Exception:
-            project_path = None
+            return None
+        return ""
+
+    def get_status(self) -> dict[str, Any]:
+        op = self._get_op()
+        version = self.get_origin_version()
+        project_path = self.get_project_path()
+        active_window = ""
+        active_folder = ""
+        visible = True
         try:
             active_window = str(op.get_lt_str("%H") or "")
         except Exception:

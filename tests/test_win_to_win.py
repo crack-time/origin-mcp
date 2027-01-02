@@ -325,7 +325,7 @@ def test_windows_install_bridge_replace_and_atomic_retries(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["runtime_mode"] == "win-to-win"
-    assert not (apps_dir / START_APP_NAME).exists()
+    assert (apps_dir / START_APP_NAME).is_dir()  # No verified registration owns this folder.
     assert not (apps_dir / APP_NAME / "toggle_bridge.py").exists()
     assert not (apps_dir / APP_NAME / "AppIcon.png").exists()
     assert (apps_dir / APP_NAME / "bridge.ini").exists()

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import os
 import stat
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,6 +18,31 @@ from origin_mcp.paths import is_windows, to_local_path, to_origin_windows_path
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 BINDING_FILE = ".origin-mcp-installation.json"
+_INSTALL_LOCK = threading.Lock()
+
+
+@contextmanager
+def installation_lock(apps: Path) -> Iterator[None]:
+    """Serialize refresh, binding and uninstall for the same Apps directory."""
+    path = apps / ".origin-mcp-setup.lock"
+    if plain_bytes(path) not in (None, b""):
+        raise _error("Unexpected installer lock content", path)
+    with _INSTALL_LOCK, path.open("ab") as handle:
+        try:
+            if os.name == "nt":
+                msvcrt = importlib.import_module("msvcrt")
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
+        except OSError as exc:
+            raise OriginMCPError(
+                ErrorCode.PATH_STAGING_ERROR,
+                "The Origin MCP installation is busy. Retry the same command.",
+                details={"path": str(path)},
+            ) from exc
+        yield
 
 
 def portable_path(path: Path) -> str:
@@ -68,7 +97,7 @@ class InstallationState(BaseModel):
 
 
 class Installation:
-    def __init__(self, apps: Path, uff: Path | None) -> None:
+    def __init__(self, apps: Path, uff: Path | None, *, recover_first_write: bool = False) -> None:
         self.path = apps / BINDING_FILE
         self.original = plain_bytes(self.path)
         self.state: InstallationState | None = None
@@ -82,22 +111,43 @@ class Installation:
                         "fully uninstall the original installation first",
                         self.path,
                     )
-            except (ValidationError, OSError, ValueError) as exc:
+            except ValidationError as exc:
+                # Older installers wrote the reservation directly and could leave its
+                # exact JSON prefix. Recover only before there is an App to adopt.
+                if recover_first_write and uff is not None:
+                    expected = self._reservation(uff)
+                    if len(self.original) < len(expected) and expected.startswith(self.original):
+                        return
+                raise _error(
+                    f"Cannot verify existing installation binding: {exc}", self.path
+                ) from exc
+            except (OSError, ValueError) as exc:
                 raise _error(
                     f"Cannot verify existing installation binding: {exc}", self.path
                 ) from exc
 
-    def reserve(self, uff: Path) -> None:
+    @staticmethod
+    def _reservation(uff: Path) -> bytes:
+        return InstallationState(origin_user_files=portable_path(uff)).model_dump_json().encode()
+
+    def reserve(self, uff: Path, *, stage: Path | None = None) -> None:
         if self.state is not None:
             return
-        self.state = InstallationState(origin_user_files=portable_path(uff))
-        raw = self.state.model_dump_json().encode("utf-8")
-        # Exclusive create prevents two first-time installers claiming different
-        # profiles; a partial write fails closed rather than allowing rebinding.
-        with self.path.open("xb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
+        raw = self._reservation(uff)
+        if plain_bytes(self.path) != self.original:
+            raise _error("Installation state changed; refusing to overwrite", self.path)
+        if stage is None:
+            _atomic_write(self.path, raw, retry=False)
+        else:
+            with stage.open("xb") as handle:
+                if handle.write(raw) != len(raw):
+                    raise OSError("Short write while staging the Origin profile binding")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if plain_bytes(stage) != raw:
+                raise OSError("Could not verify the staged Origin profile binding")
+            os.replace(stage, self.path)
+        self.state = InstallationState.model_validate_json(raw)
         self.original = raw
 
     def save(self) -> None:

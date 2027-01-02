@@ -277,6 +277,8 @@ def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
             self.pe: _FakePE | None = _FakePE("/ResultsPE")
             self._z_buf = "previous_z"
             self._redir = 1
+            self.project_parts = {"%X": r"C:\proj\\", "%G": "demo"}
+            self.fail_project_read = False
 
         def lt_float(self, expr: str) -> float:
             return 10.40 if expr == "@V" else 0.0
@@ -288,6 +290,10 @@ def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
         def get_lt_str(self, name: str) -> str:
             if name == "%Z":
                 return self._z_buf
+            if name in ("%X", "%G"):
+                if self.fail_project_read:
+                    raise RuntimeError("fixture project read failed")
+                return self.project_parts.get(name, "")
             return {
                 "%H": "Graph7",
                 "%X": r"C:\proj\\",
@@ -323,6 +329,12 @@ def test_embedded_origin_runtime_register_z_capture_and_pe_search() -> None:
     assert st["origin_version"] == "10.40"
     assert st["active_window"] == "Graph7"
     assert st["active_folder"] == "/ResultsPE"
+    assert st["project_path"] == r"C:\proj\demo.opju"
+    fake_op.project_parts = {"%G": "Untitled"}
+    assert rt.get_status()["project_path"] == ""
+    fake_op.fail_project_read = True
+    assert rt.get_status()["project_path"] is None
+    fake_op.fail_project_read = False
 
     fake_op.pe = None
     assert rt.get_status()["active_folder"] == "/ResultsFallback"

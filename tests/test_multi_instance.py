@@ -650,11 +650,15 @@ def test_target_matching_precedence_and_duplicate_filename_disambiguation(
 
 def test_accidental_mutation_guard_sticky_selection_and_zero_silent_fallback(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Strict AMBIGUOUS refusal, sticky select=True, one-off override, and exit refusal."""
-    inst_dir = tmp_path / "instances"
-    inst_dir.mkdir()
-    legacy_hs = tmp_path / "bridge.json"
+    inst_dir = tmp_path / "origin-mcp" / "instances"
+    inst_dir.mkdir(parents=True)
+    legacy_hs = tmp_path / "origin-mcp" / "bridge.json"
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     staging_root = tmp_path / "staging"
 
     srv_a, rt_a, _da = _start_mock_instance(
@@ -717,14 +721,56 @@ def test_accidental_mutation_guard_sticky_selection_and_zero_silent_fallback(
         assert len(rt_b.executed_scripts) == 1
         assert client.selected_target == "pid:9101"
 
+        original_path = rt_a.project_path
+        rt_a.project_path = r"D:\manuscript\Replacement.opju"
+        raw_rpc = OriginBridgeClient._raw_rpc
+
+        def time_out(
+            bridge: OriginBridgeClient, hs: HandshakeInfo, method: str, *args: Any, **kwargs: Any
+        ) -> BridgeResponse:
+            if hs.pid == 9101 and method == fail_method:
+                raise TimeoutError(f"fixture {method} timeout")
+            return raw_rpc(bridge, hs, method, *args, **kwargs)
+
+        fail_method = "status"
+        with monkeypatch.context() as failing:
+            failing.setattr(OriginBridgeClient, "_raw_rpc", time_out)
+            for selector in (original_path, "电输运.opju", "manuscript/电输运"):
+                with pytest.raises(OriginMCPError) as error:
+                    impl.origin_run_labtalk(client, script='type "blocked";', target=selector)
+                assert error.value.code == ErrorCode.TIMEOUT
+            assert cli_main(["doctor", "--target", original_path]) == 1
+            assert json.loads(capsys.readouterr().out)["error"]["code"] == ErrorCode.TIMEOUT
+            fail_method = "heartbeat"
+            assert cli_main(["doctor", "--target", "pid:9101"]) == 1
+            assert json.loads(capsys.readouterr().out)["error"]["code"] == ErrorCode.TIMEOUT
+            assert cli_main(["doctor"]) == 1
+            assert json.loads(capsys.readouterr().out)["selected_instance"] is None
+            for _ in range(2):
+                with pytest.raises(OriginMCPError) as error:
+                    impl.origin_run_labtalk(client, script='type "blocked";')
+                assert error.value.code == ErrorCode.TIMEOUT
+                assert client.selected_target == "pid:9101"
+
+        # A change after successful status, but before execution, is refused on the UI thread.
+        rt_a.project_path = original_path
+        bound = client.for_target(original_path)
+        rt_a.project_path = r"D:\manuscript\Replacement.opju"
+        with pytest.raises(OriginMCPError, match="no longer open"):
+            bound.run_labtalk('type "blocked";')
+        assert len(rt_a.executed_scripts) == len(rt_b.executed_scripts) == 1
+
         # Closing the sticky target must never silently route a write elsewhere.
         srv_a.stop()
         with pytest.raises(OriginMCPError) as stale_exc:
             impl.origin_run_labtalk(client, script='type "must_not_hit_b";')
         assert stale_exc.value.code == ErrorCode.ORIGIN_TARGET_NOT_FOUND
-        assert client.selected_target is None
+        assert client.selected_target == "pid:9101"
         assert srv_b.is_running
         assert len(rt_b.executed_scripts) == 1
+        impl.origin_status(client, clear_selection=True)
+        impl.origin_run_labtalk(client, script='type "after_clear";')
+        assert len(rt_b.executed_scripts) == 2
     finally:
         srv_a.stop()
         srv_b.stop()
@@ -847,12 +893,11 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
 
     try:
         # 1. doctor (WSL/Linux mode) — L5 regression: discover_instances called exactly once!
-        disc_calls = 0
+        status_budgets: list[float] = []
         orig_disc = bridge_client_mod.OriginBridgeClient.discover_instances
 
         def _counting_disc(self_c: OriginBridgeClient, *args: Any, **kwargs: Any) -> Any:
-            nonlocal disc_calls
-            disc_calls += 1
+            status_budgets.append(kwargs["status_timeout_s"])
             return orig_disc(self_c, *args, **kwargs)
 
         monkeypatch.setattr(
@@ -861,7 +906,7 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
             _counting_disc,
         )
         assert cli_main(["doctor"]) == 1
-        assert disc_calls == 1
+        assert status_budgets == [4.0]
         doc = json.loads(capsys.readouterr().out)
         assert doc["healthy"] is False
         assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION
@@ -905,6 +950,8 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
 
         # Inherited pinned mode uses the same target selection.
         monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(s1.handshake_path))
+        assert impl.origin_status(OriginBridgeClient(), timeout_s=10.0).pid == 9501
+        assert status_budgets[-1] == 10.0
         assert cli_main(["doctor"]) == 0
         pinned_doc = json.loads(capsys.readouterr().out)
         assert pinned_doc["pinned_handshake_mode"]
@@ -990,7 +1037,7 @@ def test_doctor_and_tools_require_update_for_incompatible_bridge(
         assert cli_main(["doctor"]) == 1
         mismatch = json.loads(capsys.readouterr().out)
         assert mismatch["selected_instance"] is None
-        assert mismatch["instance_count"] == 0
+        assert mismatch["instance_count"] == 1
         assert mismatch["incompatible_candidates"][0]["project_verified"] is False
         assert mismatch["error"]["details"]["bridge_protocol_version"] == PROTOCOL_VERSION + 1
         assert mismatch["error"]["code"] == ErrorCode.INVALID_REQUEST
@@ -1011,6 +1058,11 @@ def test_doctor_and_tools_require_update_for_incompatible_bridge(
                 9510,
                 9511,
             }
+            status = impl.origin_status(client)
+            assert status.instance_count == 2 and status.selection_required
+            old, new = sorted(status.instances, key=lambda item: item.pid)
+            assert old.compatible is False and not old.project_verified and old.error
+            assert new.compatible is True and new.project_verified
             with pytest.raises(OriginMCPError) as err_ambiguous:
                 client.for_target()
             assert err_ambiguous.value.code == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
@@ -1033,6 +1085,40 @@ def test_doctor_and_tools_require_update_for_incompatible_bridge(
         with pytest.raises(OriginMCPError) as error:
             impl.origin_run_labtalk(client, script='type "must not run";')
         assert error.value.to_dict() == unsupported["error"]
+        assert runtime.executed_scripts == []
+
+        def unknown_rpc(req: dict[str, Any], request_id: str) -> tuple[dict[str, Any], bool]:
+            response, stop = dispatch(req, request_id)
+            if req["method"] == "heartbeat":
+                response["result"].pop("methods")
+            return response, stop
+
+        monkeypatch.setattr(bad, "_dispatch_request", unknown_rpc)
+        assert cli_main(["doctor"]) == 1
+        unknown = json.loads(capsys.readouterr().out)
+        assert unknown["healthy"] is False
+        assert "write_worksheet" in unknown["error"]["details"]["unverified_methods"]
+        with pytest.raises(OriginMCPError) as unknown_status:
+            impl.origin_status(client, target="pid:9510")
+        assert unknown_status.value.to_dict() == unknown["error"]
+        with pytest.raises(OriginMCPError) as unknown_write:
+            impl.origin_run_labtalk(client, script='type "must not run";')
+        assert unknown_write.value.to_dict() == unknown["error"]
+        assert runtime.executed_scripts == []
+
+        def no_project_guard(req: dict[str, Any], request_id: str) -> tuple[dict[str, Any], bool]:
+            response, stop = dispatch(req, request_id)
+            if req["method"] == "heartbeat":
+                response["result"].pop("project_guard")
+            return response, stop
+
+        monkeypatch.setattr(bad, "_dispatch_request", no_project_guard)
+        assert cli_main(["doctor"]) == 1
+        unguarded = json.loads(capsys.readouterr().out)
+        assert unguarded["error"]["details"]["unverified_capability"] == "project_guard"
+        with pytest.raises(OriginMCPError) as unguarded_write:
+            impl.origin_run_labtalk(client, script='type "must not run";', target="pid:9510")
+        assert unguarded_write.value.to_dict() == unguarded["error"]
         assert runtime.executed_scripts == []
     finally:
         bad.stop()
