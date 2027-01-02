@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import hashlib
-import importlib
 import os
+import secrets
+import socket
 import stat
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -18,31 +23,189 @@ from origin_mcp.paths import is_windows, to_local_path, to_origin_windows_path
 from origin_mcp.protocol import ErrorCode, OriginMCPError
 
 BINDING_FILE = ".origin-mcp-installation.json"
+LOCK_FILE = ".origin-mcp-setup.lock"
 _INSTALL_LOCK = threading.Lock()
+_LOCK_OPEN_FLAGS = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
 
 
-@contextmanager
-def installation_lock(apps: Path) -> Iterator[None]:
-    """Serialize refresh, binding and uninstall for the same Apps directory."""
-    path = apps / ".origin-mcp-setup.lock"
-    if plain_bytes(path) not in (None, b""):
-        raise _error("Unexpected installer lock content", path)
-    with _INSTALL_LOCK, path.open("ab") as handle:
+class _LockRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: int = 1
+    token: str = Field(pattern=r"^[0-9a-f]{32}$")
+    os: str
+    host: str
+    pid: int = Field(gt=0)
+    created_at: float
+
+
+def _pid_alive(lock_os: str, lock_host: str, pid: int) -> bool | None:
+    """Return True/False only for same-OS, same-host PIDs; None when cross-OS/host."""
+    if lock_os != os.name or lock_host != socket.gethostname():
+        return None
+    if os.name == "nt":
+        windll: Any = getattr(ctypes, "WinDLL", None)
+        if windll is None:
+            return None
+        kernel32 = windll("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            get_last_error: Any = getattr(ctypes, "get_last_error", None)
+            return True if get_last_error is None else bool(get_last_error() != 87)
         try:
-            if os.name == "nt":
-                msvcrt = importlib.import_module("msvcrt")
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+            exit_code = ctypes.c_uint32(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True
+            return bool(exit_code.value == 259)  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
-                fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
+
+def _write_all_and_sync(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        step = os.write(fd, view[written:])
+        if step <= 0:
+            raise OSError("Short write while creating installer lock file")
+        written += step
+    os.fsync(fd)
+
+
+def _acquire_lock_file(path: Path) -> _LockRecord:
+    record = _LockRecord(
+        token=secrets.token_hex(16),
+        os=os.name,
+        host=socket.gethostname(),
+        pid=os.getpid(),
+        created_at=time.time(),
+    )
+    payload = record.model_dump_json().encode("utf-8")
+    for _ in range(4):
+        try:
+            fd = os.open(path, _LOCK_OPEN_FLAGS, 0o600)
+        except FileExistsError:
+            try:
+                raw = plain_bytes(path)
+            except OSError as exc:
+                raise OriginMCPError(
+                    ErrorCode.PATH_STAGING_ERROR,
+                    "The Origin MCP installation is busy. Retry the same command.",
+                    details={"path": str(path), "reason": "unreadable", "detail": str(exc)},
+                ) from exc
+            if raw is None:
+                continue
+            if raw == b"":
+                # Never steal a fresh empty lock file still being initialized.
+                raise OriginMCPError(
+                    ErrorCode.PATH_STAGING_ERROR,
+                    "The Origin MCP installation is busy. Retry the same command.",
+                    details={"path": str(path), "reason": "initializing"},
+                ) from None
+            try:
+                holder = _LockRecord.model_validate_json(raw)
+            except ValidationError as exc:
+                raise _error("Unexpected installer lock content", path) from exc
+            alive = _pid_alive(holder.os, holder.host, holder.pid)
+            if alive is None:
+                raise OriginMCPError(
+                    ErrorCode.PATH_STAGING_ERROR,
+                    (
+                        f"The Origin MCP installation is locked by another environment "
+                        f"(os={holder.os}, pid={holder.pid}). Retry after it finishes."
+                    ),
+                    details={"path": str(path), "holder": holder.model_dump()},
+                ) from None
+            if alive:
+                raise OriginMCPError(
+                    ErrorCode.PATH_STAGING_ERROR,
+                    "The Origin MCP installation is busy. Retry the same command.",
+                    details={"path": str(path), "holder": holder.model_dump()},
+                ) from None
+            # Reclaim a dead same-OS lock via an ABA-immune claim keyed by its token.
+            claim = path.with_name(f".origin-mcp-setup.reclaim-{holder.token}")
+            try:
+                claim_fd = os.open(claim, _LOCK_OPEN_FLAGS, 0o600)
+            except FileExistsError as exc:
+                raise OriginMCPError(
+                    ErrorCode.PATH_STAGING_ERROR,
+                    "The Origin MCP installation is busy. Retry the same command.",
+                    details={"path": str(path), "holder": holder.model_dump()},
+                ) from exc
+            try:
+                os.close(claim_fd)
+                current_raw = plain_bytes(path)
+                if current_raw is not None:
+                    try:
+                        current = _LockRecord.model_validate_json(current_raw)
+                    except ValidationError:
+                        current = None
+                    if (
+                        current is not None
+                        and current.token == holder.token
+                        and _pid_alive(current.os, current.host, current.pid) is False
+                    ):
+                        path.unlink(missing_ok=True)
+            finally:
+                with contextlib.suppress(OSError):
+                    claim.unlink(missing_ok=True)
+            continue
         except OSError as exc:
             raise OriginMCPError(
                 ErrorCode.PATH_STAGING_ERROR,
                 "The Origin MCP installation is busy. Retry the same command.",
-                details={"path": str(path)},
+                details={"path": str(path), "detail": str(exc)},
             ) from exc
-        yield
+        try:
+            _write_all_and_sync(fd, payload)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            raise
+        os.close(fd)
+        return record
+    raise OriginMCPError(
+        ErrorCode.PATH_STAGING_ERROR,
+        "The Origin MCP installation is busy. Retry the same command.",
+        details={"path": str(path)},
+    )
+
+
+def _release_lock_file(path: Path, token: str) -> None:
+    with contextlib.suppress(OSError, OriginMCPError, ValidationError):
+        raw = plain_bytes(path)
+        if raw is None:
+            return
+        current = _LockRecord.model_validate_json(raw)
+        if current.token == token:
+            path.unlink(missing_ok=True)
+
+
+@contextmanager
+def installation_lock(apps: Path) -> Iterator[None]:
+    """Serialize refresh, binding, and uninstall across both WSL and Windows."""
+    path = apps / LOCK_FILE
+    with _INSTALL_LOCK:
+        record = _acquire_lock_file(path)
+        try:
+            yield
+        finally:
+            _release_lock_file(path, record.token)
 
 
 def portable_path(path: Path) -> str:

@@ -13,9 +13,10 @@ Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and 
 ## Install or update
 
 Run these commands where your MCP client launches servers (Windows or WSL).
-With Git and uv installed, replace `RELEASE_TAG` with a release tag that
-includes `setup`. For a local candidate, use
-`uv tool install --force "<checkout path>"` as the first command.
+With Git and uv installed, install the release tagged `v0.7.0` (or replace
+`v0.7.0` with a later release tag that includes `setup`). For a local
+candidate, use `uv tool install --force "<checkout path>"` as the first
+command.
 
 In the intended Origin profile, open the **Script Window**, type `%Y=` and
 press Enter to get the User Files Folder. Use that path below. If Origin or
@@ -23,7 +24,7 @@ the installer asks you to confirm the Apps directory, type `%@A=` in the
 same window.
 
 ```sh
-uv tool install --force git+https://github.com/crack-time/origin-mcp@RELEASE_TAG
+uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.7.0
 origin-mcp setup --origin-user-files "<verified User Files Folder>"
 ```
 
@@ -39,9 +40,12 @@ Reconnect the MCP client to load the updated executable.
 startup handler for the verified profile. The Bridge loads at the next
 normal Origin launch. If Origin is open, continue working and let the update
 take effect the next time you open Origin. The startup handler needs no
-Gallery click. Each Windows user can bind one User Files Folder. If setup
-is interrupted or files are locked, resolve the reported error and rerun
-the same setup command for that folder.
+Gallery click. Each Windows user can bind one User Files Folder. Origin 2026
+remains listed as supported; v0.7.0 was live-verified on Origin 2027 only.
+When relying on auto-start for multiple windows, launch Origin instances
+sequentially (a simultaneous 11 ms launch was observed to skip the first
+window). If setup is interrupted or files are locked, resolve the reported
+error and rerun the same setup command for that folder.
 
 ### Check your connection
 
@@ -59,12 +63,12 @@ If doctor reports a required
 update, use the instructions in its error to install matching components
 before continuing.
 
-## Uninstall v0.6.0
+## Uninstall v0.7.0
 
 Give this prompt to the AI that configured your MCP client:
 
 ```text
-Completely uninstall origin-mcp v0.6.0 from my machine.
+Completely uninstall origin-mcp v0.7.0 from my machine.
 Identify the actual installation method, MCP client configuration and Windows
 Origin User Files Folder (%Y) and Apps directory (%@A). Confirm the target
 profile and any other profiles sharing that Apps directory; do not guess.

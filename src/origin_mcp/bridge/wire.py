@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION: int = 1
-BRIDGE_VERSION: str = "0.6.0"
+BRIDGE_VERSION: str = "0.7.0"
 REQUIRED_METHODS = ("status", "run_labtalk", "eval_labtalk", "write_worksheet")
 DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
 DEFAULT_BRIDGE_PORT: int = 47631

@@ -128,7 +128,7 @@ def test_per_pid_registry_isolation_and_pinned_env_override(
         assert hs1.is_file()
         assert hs2.is_file()
         assert not legacy.exists()
-        assert info1["bridge_version"] == BRIDGE_VERSION == "0.6.0"
+        assert info1["bridge_version"] == BRIDGE_VERSION == "0.7.0"
         assert info1["instance_id"] == "pid:10101"
         assert info1["initial_project_path"] == r"D:\exp\A.opju"
         assert info2["port"] != info1["port"]

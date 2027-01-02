@@ -13,7 +13,7 @@
 ## 安装或更新
 
 在 MCP 客户端启动服务的环境（Windows 或 WSL）运行以下命令。需安装 Git 和 uv，
-并将 `RELEASE_TAG` 替换为包含 `setup` 命令的发布标签。验证本地候选版本时，将第一条命令
+安装 `v0.7.0` 发布标签（后续更新可替换为更高发布标签）。验证本地候选版本时，将第一条命令
 替换为 `uv tool install --force "<工作区路径>"`。
 
 在目标 Origin 配置中打开 **Script Window**，输入 `%Y=` 并按回车，获取
@@ -21,7 +21,7 @@ User Files Folder 路径并填入下方命令。若需核实 Apps 目录，在�
 `%@A=` 并按回车。
 
 ```sh
-uv tool install --force git+https://github.com/crack-time/origin-mcp@RELEASE_TAG
+uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.7.0
 origin-mcp setup --origin-user-files "<已核实的 User Files Folder>"
 ```
 
@@ -33,7 +33,9 @@ origin-mcp setup --origin-user-files "<已核实的 User Files Folder>"
 
 `setup` 安装同一发行版附带的 Bridge，并为已核实的配置注册启动脚本。下次正常打开
 Origin 时会自动加载，无需点击 Apps Gallery。若 Origin 已打开，可继续工作，更新
-将在下次打开时生效。每个 Windows 用户可绑定一个 User Files Folder。安装中断或文件
+将在下次打开时生效。每个 Windows 用户可绑定一个 User Files Folder。Origin 2026
+仍保留在支持列表中；v0.7.0 仅在 Origin 2027 上完成实机验证。依赖自启动打开多个
+Origin 窗口时建议顺序启动（实测相隔 11 ms 同时启动曾漏触发首个窗口）。安装中断或文件
 被锁时，处理报错后，对同一目录重新执行 setup 命令。
 
 ### 检查连接
@@ -45,12 +47,12 @@ Origin 时会自动加载，无需点击 Apps Gallery。若 Origin 已打开，�
 设置会话默认目标。按 `pid:<PID>` 或 `port:<PORT>` 选择会固定窗口本身，按项目名或路径选择会同时固定窗口和已核实的项目，直到重新选择或重新打开该项目。若选定窗口暂时无法连接，请重试该窗口或明确选择另一窗口。
 若诊断提示必须更新，请按报错指引安装配套组件后再继续。
 
-## 完整卸载 v0.6.0
+## 完整卸载 v0.7.0
 
 将以下提示词交给之前配置 MCP 客户端的 AI：
 
 ```text
-请完整卸载本机的 origin-mcp v0.6.0。
+请完整卸载本机的 origin-mcp v0.7.0。
 核实原安装方式、实际 MCP 客户端配置、Windows Origin 的 User Files Folder（%Y）
 和 Apps 目录（%@A）。确认目标配置及是否有其他配置共用 Apps 目录，不要猜测。
 使用安装时相同的 Windows/WSL 环境及注册表目录、临时目录设置。

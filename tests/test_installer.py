@@ -22,7 +22,7 @@ import pytest
 from origin_mcp import __version__
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
-from origin_mcp.bridge.installation import BINDING_FILE, Installation
+from origin_mcp.bridge.installation import BINDING_FILE, LOCK_FILE, Installation, installation_lock
 from origin_mcp.bridge.installer import (
     APP_NAME,
     BRIDGE_MANIFEST,
@@ -56,7 +56,7 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     assert raw_ini.startswith(codecs.BOM_UTF16_LE)
     ini_text = raw_ini.decode("utf-16")
     assert f"Name={APP_NAME}" in ini_text and f"Version={BRIDGE_VERSION}" in ini_text
-    assert BRIDGE_VERSION == __version__ == "0.6.0"
+    assert BRIDGE_VERSION == __version__ == "0.7.0"
     deployed_wire = runpy.run_path(str(res.app_dir / "origin_mcp_bridge" / "wire.py"))
     assert deployed_wire["BRIDGE_VERSION"] == BRIDGE_VERSION
     assert deployed_wire["PROTOCOL_VERSION"] == PROTOCOL_VERSION
@@ -308,7 +308,7 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     payload = json.loads(capsys.readouterr().out)
     assert payload["auto_start"] is True
     assert payload["opx_list_path"] is None
-    assert payload["mcp_version"] == payload["bridge_version"] == "0.6.0"
+    assert payload["mcp_version"] == payload["bridge_version"] == "0.7.0"
     assert payload["activation"] == "next_origin_launch"
     assert payload["origin_user_files"] == str(uff)
     assert Path(payload["startup_event_path"]) == uff / EVENT_FILE
@@ -893,6 +893,112 @@ def test_uninstall_preserves_unrecognized_app_content(
     assert user_file.read_bytes() == b"user content"
     assert (installed.app_dir / BRIDGE_MANIFEST).exists()
     assert ini.read_bytes() == original
+
+
+def test_installation_lock_ownership_and_crash_recovery(tmp_path: Path) -> None:
+    import signal
+    import socket
+
+    apps = tmp_path / "Apps"
+    apps.mkdir()
+    lock = apps / LOCK_FILE
+
+    # Normal acquire/release removes the lock file cleanly.
+    with installation_lock(apps):
+        assert lock.is_file()
+        holder = json.loads(lock.read_text(encoding="utf-8"))
+        assert holder["os"] == os.name and holder["pid"] == os.getpid()
+        # Contention from another acquirer fails cleanly with holder details.
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib, sys\n"
+                "from origin_mcp.bridge.installation import installation_lock\n"
+                "from origin_mcp.protocol import OriginMCPError\n"
+                "try:\n"
+                "    with installation_lock(pathlib.Path(sys.argv[1])): sys.exit(2)\n"
+                "except OriginMCPError as e:\n"
+                "    assert e.details['holder']['pid'] == int(sys.argv[2])\n",
+                str(apps),
+                str(os.getpid()),
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        )
+        assert proc.returncode == 0, proc.stderr
+    assert not lock.exists()
+
+    # Empty initializing lock file and invalid content must never be stolen.
+    lock.write_bytes(b"")
+    with pytest.raises(OriginMCPError, match="busy") as init_exc, installation_lock(apps):
+        pass
+    assert init_exc.value.details["reason"] == "initializing"
+    assert lock.read_bytes() == b""
+    lock.write_bytes(b"not-json")
+    with (
+        pytest.raises(OriginMCPError, match="Unexpected installer lock content"),
+        installation_lock(apps),
+    ):
+        pass
+    assert lock.read_bytes() == b"not-json"
+
+    # Cross-OS lock file must never be blindly stolen and reports holder details.
+    other_os = "nt" if os.name != "nt" else "posix"
+    cross_record = {
+        "version": 1,
+        "token": "a" * 32,
+        "os": other_os,
+        "host": socket.gethostname(),
+        "pid": 999999,
+        "created_at": 1.0,
+    }
+    lock.write_text(json.dumps(cross_record), encoding="utf-8")
+    with (
+        pytest.raises(OriginMCPError, match="another environment") as cross_exc,
+        installation_lock(apps),
+    ):
+        pass
+    assert cross_exc.value.details["holder"]["os"] == other_os
+    assert lock.exists()
+    lock.unlink()
+
+    # Release must never unlink a lock whose ownership token changed.
+    replacement = {
+        **cross_record,
+        "token": "b" * 32,
+        "os": os.name,
+        "pid": os.getpid(),
+    }
+    with installation_lock(apps):
+        lock.write_text(json.dumps(replacement), encoding="utf-8")
+    assert json.loads(lock.read_text(encoding="utf-8"))["token"] == "b" * 32
+    lock.unlink()
+
+    # Hard-killed same-OS owner (SIGKILL on POSIX) is reclaimed cleanly.
+    if os.name == "posix":
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib, sys, time; "
+                "from origin_mcp.bridge.installation import installation_lock\n"
+                "with installation_lock(pathlib.Path(sys.argv[1])):\n"
+                "    print('LOCKED', flush=True); time.sleep(30)\n",
+                str(apps),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        )
+        assert child.stdout is not None and child.stdout.readline().strip() == "LOCKED"
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+        assert lock.is_file()
+        with installation_lock(apps):
+            assert json.loads(lock.read_text(encoding="utf-8"))["pid"] == os.getpid()
+        assert not lock.exists()
 
 
 def test_install_binds_one_profile_until_full_uninstall(
