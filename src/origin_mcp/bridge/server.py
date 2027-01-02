@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import ntpath
 import os
 import socket
 import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -72,6 +74,16 @@ class OriginBridgeServer:
         port = validate_bridge_port(port)
         self._automatic = automatic
         self._runtime: OriginRuntime = runtime if runtime is not None else EmbeddedOriginRuntime()
+        self._methods = [
+            rpc
+            for rpc, attributes in (
+                ("status", ("get_status",)),
+                ("run_labtalk", ("run_labtalk",)),
+                ("eval_labtalk", ("eval_str", "eval_float")),
+                ("write_worksheet", ("write_worksheet",)),
+            )
+            if all(callable(getattr(self._runtime, attr, None)) for attr in attributes)
+        ]
         self._dispatcher: UiDispatcher = (
             dispatcher if dispatcher is not None else create_default_dispatcher()
         )
@@ -506,6 +518,8 @@ class OriginBridgeServer:
                         "uptime_s": uptime_s,
                         "origin_version": self._origin_version,
                         "bridge_version": BRIDGE_VERSION,
+                        "methods": self._methods,
+                        "project_guard": True,
                         "last_project_path": last_project_path,
                         "window_title": health.main_window_title,
                         "active_window": last_active_window,
@@ -538,6 +552,38 @@ class OriginBridgeServer:
         # 3. UI-thread RPC methods.
         ui_timeout = float(params.get("timeout", self._ui_timeout_s))
         ui_timeout = max(0.1, min(ui_timeout, 300.0))
+        expected = params.get("expected_project_path")
+
+        def submit(fn: Callable[[], Any]) -> Any:
+            if expected is None:
+                return self._dispatcher.submit(fn, timeout=ui_timeout)
+            if not isinstance(expected, str) or not expected:
+                raise WireError("INVALID_REQUEST", "Invalid expected project path.")
+
+            def guarded() -> Any:
+                read_path = getattr(self._runtime, "get_project_path", None)
+                actual = (
+                    read_path()
+                    if callable(read_path)
+                    else self._runtime.get_status().get("project_path")
+                )
+                if (
+                    not isinstance(actual, str)
+                    or not actual
+                    or (
+                        ntpath.normcase(ntpath.normpath(actual))
+                        != ntpath.normcase(ntpath.normpath(expected))
+                    )
+                ):
+                    raise WireError(
+                        "ORIGIN_TARGET_NOT_FOUND",
+                        "The verified Origin project is no longer open or could not be read.",
+                        details={"expected_project_path": expected, "actual_project_path": actual},
+                        hint="Check the open project and select it again before retrying.",
+                    )
+                return fn()
+
+            return self._dispatcher.submit(guarded, timeout=ui_timeout)
 
         try:
             if method in ("ping", "status"):
@@ -555,11 +601,10 @@ class OriginBridgeServer:
                     raise WireError("INVALID_REQUEST", "'script' must be a string.")
                 capture_log = bool(params.get("capture_log", True))
                 read_only = bool(params.get("read_only", False))
-                result = self._dispatcher.submit(
+                result = submit(
                     lambda: self._run_labtalk_on_runtime(
                         script, capture_log=capture_log, read_only=read_only
                     ),
-                    timeout=ui_timeout,
                 )
                 if isinstance(result, dict) and result.get("active_window"):
                     self._update_cached_meta(active_window=str(result["active_window"]))
@@ -596,7 +641,7 @@ class OriginBridgeServer:
                         "Origin runtime does not support native 'write_worksheet'.",
                     )
                 try:
-                    result = self._dispatcher.submit(
+                    result = submit(
                         lambda: write_fn(
                             book_name=book_name,
                             columns=columns,
@@ -605,7 +650,6 @@ class OriginBridgeServer:
                             start_row=start_row,
                             tail_policy=tail_policy,
                         ),
-                        timeout=ui_timeout,
                     )
                 except ValueError as exc:
                     raise WireError("INVALID_REQUEST", str(exc)) from exc
@@ -619,15 +663,9 @@ class OriginBridgeServer:
                 if not isinstance(expr, str):
                     raise WireError("INVALID_REQUEST", "'expr' must be a string.")
                 if kind == "float":
-                    val: Any = self._dispatcher.submit(
-                        lambda: self._runtime.eval_float(expr),
-                        timeout=ui_timeout,
-                    )
+                    val: Any = submit(lambda: self._runtime.eval_float(expr))
                 else:
-                    val = self._dispatcher.submit(
-                        lambda: self._runtime.eval_str(expr),
-                        timeout=ui_timeout,
-                    )
+                    val = submit(lambda: self._runtime.eval_str(expr))
                 return self._ok_response(request_id, {"value": val}), False
         except TimeoutError as exc:
             health = self._dispatcher.ui_health()

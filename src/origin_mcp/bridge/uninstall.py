@@ -6,19 +6,29 @@ import codecs
 import configparser
 import os
 import stat
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from origin_mcp.bridge.installation import Installation, StopReceipt, plain_bytes, portable_path
+from origin_mcp.bridge.installation import (
+    Installation,
+    StopReceipt,
+    installation_lock,
+    plain_bytes,
+    portable_path,
+)
 from origin_mcp.bridge.installer import (
     _BRIDGE_MODULES,
+    _PAYLOAD_MARKER,
     APP_NAME,
     APP_PKG_ID,
     BRIDGE_MANIFEST,
     START_APP_NAME,
     STOP_APP_NAME,
+    _payload_owned,
+    recover_app_refreshes,
     remove_gallery_registration,
     revoke_bridge_autostart,
 )
@@ -242,6 +252,7 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
 
     files: list[Path] = []
     dirs: list[Path] = []
+    payloads: list[Path] = []
     top_scripts = {"autostart_bridge.py"}
     legacy_files: set[str] = set()
     if manifest.name == "package.ini":
@@ -258,6 +269,17 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
                 _require_plain(child, directory=True)
                 scan(child, set(_BRIDGE_MODULES), set(_BRIDGE_MODULES))
                 dirs.append(child)
+            elif top and _payload_owned(child):
+                if set(path.name for path in child.iterdir()) - {
+                    _PAYLOAD_MARKER,
+                    "origin_mcp_bridge",
+                }:
+                    raise _failure("Unrecognized Bridge payload file retained", path=str(child))
+                package_dir = child / "origin_mcp_bridge"
+                if _require_plain(package_dir, directory=True):
+                    scan(package_dir, set(_BRIDGE_MODULES), set(_BRIDGE_MODULES))
+                    dirs.append(package_dir)
+                payloads.append(child)
             elif child.name == "__pycache__":
                 _require_plain(child, directory=True)
                 for cache in child.iterdir():
@@ -278,6 +300,10 @@ def _remove_bridge_files(apps_dir: Path, removed: list[str]) -> None:
             path.unlink()
             removed.append(str(path))
     for path in dirs:
+        path.rmdir()
+        removed.append(str(path))
+    for path in payloads:
+        (path / _PAYLOAD_MARKER).unlink()
         path.rmdir()
         removed.append(str(path))
     # Recheck ownership marker before deleting it; retry can use it after any
@@ -309,12 +335,15 @@ def uninstall_bridge_apps(
         "mcp_package": "pending",
     }
     step = "scope"
+    locks = ExitStack()
     try:
         apps_dir = verify_origin_apps_dir(apps_dir)
         if (os.environ.get(ENV_APPS_DIR) or "").strip():
             verify_origin_apps_dir(default_apps_dir(), expected=apps_dir)
         report["apps_dir"] = str(apps_dir)
-        _require_plain(apps_dir, directory=True)
+        if _require_plain(apps_dir, directory=True):
+            locks.enter_context(installation_lock(apps_dir))
+            recover_app_refreshes(apps_dir / APP_NAME)
         origin_user_files = origin_user_files.resolve(strict=True)
         report["origin_user_files"] = str(origin_user_files)
         if not _require_plain(origin_user_files / "Origin.ini", directory=False):
@@ -374,4 +403,6 @@ def uninstall_bridge_apps(
         error = exc if isinstance(exc, OriginMCPError) else _failure(str(exc))
         report["error"] = error.to_dict()
         report["retry_hint"] = _RETRY_HINT
+    finally:
+        locks.close()
     return report

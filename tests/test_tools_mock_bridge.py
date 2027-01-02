@@ -2014,20 +2014,28 @@ def test_origin_edit_worksheet_bulk_write_and_sheet_validation(
     assert "int __orig_active = page.active;" in runtime.executed_scripts[-1]
     assert "page.active = __orig_active;" in runtime.executed_scripts[-1]
 
-    # 5. Clear upgrade error against an older bridge lacking write_worksheet RPC.
-    def _legacy_unknown(*args: Any, **kwargs: Any) -> Any:
-        raise OriginMCPError(
-            ErrorCode.INVALID_REQUEST,
-            "Unknown bridge RPC method: 'write_worksheet'.",
-        )
+    # 5. Missing capability advertisement prevents dispatch to the Bridge.
+    server = mock_bridge_env[3]
+    dispatch = server._dispatch_request
 
-    monkeypatch.setattr(OriginBridgeClient, "write_worksheet", _legacy_unknown)
-    with pytest.raises(OriginMCPError, match="Upgrade the Windows Bridge"):
+    def reject_write(req: dict[str, Any], request_id: str) -> tuple[dict[str, Any], bool]:
+        if req["method"] == "write_worksheet":
+            pytest.fail("An unverified write reached the Bridge")
+        result, stop = dispatch(req, request_id)
+        if req["method"] == "heartbeat":
+            result["result"].pop("methods")
+        return result, stop
+
+    monkeypatch.setattr(server, "_dispatch_request", reject_write)
+    with pytest.raises(OriginMCPError, match="did not advertise") as incompatible:
         impl.origin_edit_worksheet(
             client,
             book_name="Book24",
             write_columns=[WriteColumnSpec(column="A", values=[1.0])],
         )
+    assert incompatible.value.details["update_component"] == "bridge"
+    assert incompatible.value.details["update_required"] is True
+    assert "origin-mcp setup" in (incompatible.value.hint or "")
 
 
 def test_inspect_graph_phase_a_readback_and_bounds_warnings() -> None:

@@ -13,12 +13,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from origin_mcp.bridge_client import (
+    BridgeCandidate,
     DiscoveredInstance,
-    DiscoveryReport,
     OriginBridgeClient,
-    build_no_live_instances_error,
-    extract_project_name,
-    match_target,
 )
 from origin_mcp.labtalk import (
     COLORMAP_PLOT_TYPES,
@@ -449,30 +446,11 @@ def _prune_preview_dir(preview_dir: Path, *, max_files: int = _PREVIEW_MAX_FILES
 
 
 def _instance_to_summary(
-    inst: DiscoveredInstance,
+    inst: BridgeCandidate,
     *,
     is_selected: bool = False,
 ) -> OriginInstanceSummary:
-    return OriginInstanceSummary(
-        instance_id=inst.instance_id,
-        pid=inst.pid,
-        port=inst.port,
-        host=inst.host,
-        origin_version=inst.origin_version,
-        bridge_version=inst.bridge_version,
-        project_path=inst.project_path,
-        project_name=inst.project_name,
-        active_window=inst.active_window,
-        active_folder=inst.active_folder,
-        visible=inst.visible,
-        ui_healthy=not inst.heartbeat.ui_blocked,
-        ui_blocked=inst.heartbeat.ui_blocked,
-        modal_dialog_title=inst.heartbeat.modal_dialog_title,
-        queue_depth=inst.heartbeat.queue_depth,
-        uptime_s=inst.heartbeat.uptime_s,
-        is_selected=is_selected,
-        handshake_path=str(inst.handshake_path),
-    )
+    return OriginInstanceSummary.model_validate(inst.to_brief_dict(is_selected=is_selected))
 
 
 def _status_from_instance(
@@ -480,7 +458,8 @@ def _status_from_instance(
     *,
     all_instances: Sequence[OriginInstanceSummary],
     selected_target: str | None,
-    selection_required: bool = False,
+    selected_project_path: str | None,
+    pruned_stale_details: list[dict[str, Any]],
 ) -> StatusResult:
     return StatusResult(
         connected=True,
@@ -503,7 +482,8 @@ def _status_from_instance(
         handshake_path=str(inst.handshake_path),
         instance_count=len(all_instances),
         selected_target=selected_target,
-        selection_required=selection_required,
+        selected_project_path=selected_project_path,
+        pruned_stale_details=pruned_stale_details,
         instances=list(all_instances),
     )
 
@@ -525,210 +505,53 @@ def origin_status(
     if clear_selection:
         client.clear_selection()
 
-    # Fast single-file path when explicitly pinned (--handshake / ORIGIN_MCP_BRIDGE_HANDSHAKE)
-    # and no explicit target selector was requested.
-    if client.is_pinned_single_file and target is None:
-        handshake = client.load_handshake()
-        hb = client.heartbeat(timeout=min(timeout_s, 2.0))
-        inst_id = f"pid:{hb.pid}"
-
-        if hb.ui_blocked:
-            raise OriginMCPError(
-                ErrorCode.ORIGIN_UI_BLOCKED,
-                (
-                    "Origin's UI thread is currently blocked by a modal dialog"
-                    + (f": {hb.modal_dialog_title!r}" if hb.modal_dialog_title else ".")
-                ),
-                details={"heartbeat": hb.model_dump(mode="json")},
-                hint="Dismiss the modal dialog inside Origin, then retry.",
-            )
-
-        st = client.status(timeout=timeout_s)
-        proj_path = str(st.get("project_path") or "")
-        proj_name = extract_project_name(proj_path, window_title=hb.window_title)
-        version = str(st.get("origin_version") or hb.origin_version)
-        active_win = str(st.get("active_window") or "")
-        active_folder = str(st.get("active_folder") or "")
-        visible = bool(st.get("visible", True))
-        summary = OriginInstanceSummary(
-            instance_id=inst_id,
-            pid=hb.pid,
-            port=handshake.port,
-            host=handshake.host,
-            origin_version=version,
-            bridge_version=hb.bridge_version,
-            project_path=proj_path,
-            project_name=proj_name,
-            active_window=active_win,
-            active_folder=active_folder,
-            visible=visible,
-            ui_healthy=not hb.ui_blocked,
-            ui_blocked=hb.ui_blocked,
-            modal_dialog_title=hb.modal_dialog_title,
-            queue_depth=hb.queue_depth,
-            uptime_s=hb.uptime_s,
-            is_selected=False,
-            handshake_path=str(client.handshake_path),
-        )
-        return StatusResult(
-            connected=True,
-            stopped=False,
-            instance_id=inst_id,
-            origin_version=version,
-            project_path=proj_path,
-            project_name=proj_name,
-            active_window=active_win,
-            active_folder=active_folder,
-            visible=visible,
-            ui_healthy=not hb.ui_blocked,
-            ui_blocked=hb.ui_blocked,
-            modal_dialog_title=hb.modal_dialog_title,
-            queue_depth=hb.queue_depth,
-            uptime_s=hb.uptime_s,
-            host=handshake.host,
-            port=handshake.port,
-            pid=hb.pid,
-            handshake_path=str(client.handshake_path),
-            instance_count=1,
-            selected_target=client.selected_target,
-            selection_required=False,
-            instances=[summary],
-        )
-
-    # Multi-instance discovery (or explicit target selector)
     report = client.discover_instances(
         include_status=True,
         prune_stale=not client.is_pinned_single_file,
-        status_timeout_s=min(timeout_s, 2.0),
+        status_timeout_s=timeout_s,
     )
-    if not report.instances:
-        raise build_no_live_instances_error(
-            client,
-            report,
-            hint=(
-                "Open Origin using the registered User Files Folder, "
-                "or check the installation with origin-mcp doctor."
-            )
-            if not report.unreachable_files
-            else None,
-        )
-
-    # Read-only status / instance listing / sticky target selection
-    if target is not None:
-        matched = match_target(report.instances, target)
-        if matched.heartbeat.ui_blocked:
-            summaries = [
-                _instance_to_summary(inst, is_selected=client.is_selected(inst))
-                for inst in report.instances
-            ]
-            raise OriginMCPError(
-                ErrorCode.ORIGIN_UI_BLOCKED,
-                (
-                    f"Origin instance '{matched.instance_id}' ({matched.project_name}) UI thread "
-                    "is currently blocked by a modal dialog"
-                    + (
-                        f": {matched.heartbeat.modal_dialog_title!r}"
-                        if matched.heartbeat.modal_dialog_title
-                        else "."
-                    )
-                ),
-                details={
-                    "instance_id": matched.instance_id,
-                    "pid": matched.pid,
-                    "project_name": matched.project_name,
-                    "heartbeat": matched.heartbeat.model_dump(mode="json"),
-                    "instances": [s.model_dump(mode="json") for s in summaries],
-                },
-                hint="Dismiss the modal dialog inside Origin, then retry.",
-            )
+    pruned_stale_details = [f.to_dict() for f in report.pruned_details]
+    try:
+        instance = client.resolve_target(report, target)
+    except OriginMCPError as exc:
+        if target is not None or exc.code != ErrorCode.AMBIGUOUS_ORIGIN_TARGET:
+            raise
         if select:
-            client.select_instance(matched)
+            raise OriginMCPError(
+                ErrorCode.INVALID_REQUEST,
+                "select=True requires an explicit target when multiple candidates exist.",
+                details=exc.details,
+                hint=exc.hint,
+            ) from exc
         summaries = [
             _instance_to_summary(inst, is_selected=client.is_selected(inst))
-            for inst in report.instances
+            for inst in report.candidates
         ]
-        return _status_from_instance(
-            matched,
-            all_instances=summaries,
-            selected_target=client.selected_target,
-            selection_required=False,
+        if not summaries:
+            raise
+        return StatusResult(
+            connected=bool(report.instances),
+            ui_healthy=any(item.compatible and item.ui_healthy for item in summaries),
+            ui_blocked=all(item.ui_blocked for item in summaries),
+            instance_count=len(summaries),
+            selection_required=True,
+            pruned_stale_details=pruned_stale_details,
+            instances=summaries,
         )
 
-    return status_from_discovery(client, report, select=select)
-
-
-def status_from_discovery(
-    client: OriginBridgeClient,
-    report: DiscoveryReport,
-    *,
-    select: bool = False,
-) -> StatusResult:
-    """Build a ``StatusResult`` from an existing ``DiscoveryReport`` (no extra RPCs)."""
-    selected, _stale_cleared = client.resolve_selected(report.instances)
-
-    if len(report.instances) == 1:
-        only = report.instances[0]
-        if only.heartbeat.ui_blocked:
-            summaries = [_instance_to_summary(only, is_selected=client.is_selected(only))]
-            raise OriginMCPError(
-                ErrorCode.ORIGIN_UI_BLOCKED,
-                (
-                    "Origin's UI thread is currently blocked by a modal dialog"
-                    + (
-                        f": {only.heartbeat.modal_dialog_title!r}"
-                        if only.heartbeat.modal_dialog_title
-                        else "."
-                    )
-                ),
-                details={
-                    "instance_id": only.instance_id,
-                    "heartbeat": only.heartbeat.model_dump(mode="json"),
-                    "instances": [s.model_dump(mode="json") for s in summaries],
-                },
-                hint="Dismiss the modal dialog inside Origin, then retry.",
-            )
-        if select:
-            client.select_instance(only)
-        summaries = [_instance_to_summary(only, is_selected=client.is_selected(only))]
-        return _status_from_instance(
-            only,
-            all_instances=summaries,
-            selected_target=client.selected_target,
-            selection_required=False,
-        )
-
-    # 2+ live instances and target is omitted
+    instance.require_compatible()
+    instance.require_status()
     if select:
-        raise OriginMCPError(
-            ErrorCode.INVALID_REQUEST,
-            "select=True requires an explicit target when multiple Origin instances are running.",
-            details={
-                "instances": [inst.to_brief_dict() for inst in report.instances],
-            },
-            hint="Call origin_status(target='<project_name|pid:N>', select=True).",
-        )
-
-    summaries = [
-        _instance_to_summary(inst, is_selected=client.is_selected(inst))
-        for inst in report.instances
-    ]
-    if selected is not None:
-        return _status_from_instance(
-            selected,
-            all_instances=summaries,
-            selected_target=selected.instance_id,
-            selection_required=False,
-        )
-
-    return StatusResult(
-        connected=True,
-        stopped=False,
-        ui_healthy=any(not inst.heartbeat.ui_blocked for inst in report.instances),
-        ui_blocked=all(inst.heartbeat.ui_blocked for inst in report.instances),
-        instance_count=len(summaries),
-        selected_target=None,
-        selection_required=True,
-        instances=summaries,
+        client.select_instance(instance)
+    return _status_from_instance(
+        instance,
+        all_instances=[
+            _instance_to_summary(inst, is_selected=client.is_selected(inst))
+            for inst in report.candidates
+        ],
+        selected_target=client.selected_target,
+        selected_project_path=client.selected_project_path,
+        pruned_stale_details=pruned_stale_details,
     )
 
 
@@ -1851,32 +1674,14 @@ def origin_edit_worksheet(
 
     # 1. Native in-place bulk write RPC (preserves curve references, avoids LabTalk escaping).
     if write_payload:
-        try:
-            write_res = bound.write_worksheet(
-                book_name=book_name,
-                columns=write_payload,
-                sheet_index=sheet_index,
-                sheet_name=sheet_name,
-                start_row=start_row,
-                tail_policy=tail_policy,
-            )
-        except OriginMCPError as exc:
-            if (
-                exc.code == ErrorCode.INVALID_REQUEST
-                and "Unknown bridge RPC method" in exc.message
-                and "write_worksheet" in exc.message
-            ):
-                raise OriginMCPError(
-                    ErrorCode.INVALID_REQUEST,
-                    (
-                        "Connected Origin bridge does not support the native 'write_worksheet' "
-                        "RPC. Upgrade the Windows Bridge together with origin-mcp and reopen "
-                        "Origin."
-                    ),
-                    details={"method": "write_worksheet", "bridge_error": exc.message},
-                    hint="Reinstall the matching Windows Origin Bridge version.",
-                ) from exc
-            raise
+        write_res = bound.write_worksheet(
+            book_name=book_name,
+            columns=write_payload,
+            sheet_index=sheet_index,
+            sheet_name=sheet_name,
+            start_row=start_row,
+            tail_policy=tail_policy,
+        )
 
         actual_book = str(write_res.get("book_name") or book_name)
         _assert_active_window_matches(actual_book, book_name, kind="workbook")

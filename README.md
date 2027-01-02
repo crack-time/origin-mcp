@@ -10,85 +10,65 @@
 
 Clean-room, publication-grade **Origin / OriginPro (2026/2027) MCP server** and **Windows embedded automatic Bridge (`Origin MCP Bridge`)**, engineered for deterministic scientific plotting in both **Native Windows (Win-to-Win)** and **WSL-to-Windows (WSL-to-Win)** setups.
 
-## Install v0.6.0 (recommended)
+## Install or update
 
-Paste the following into an AI assistant that can install tools locally. The AI
-installs and configures both components once. Afterward, opening Origin
-automatically starts its Bridge, without an Apps Gallery click.
+Run these commands where your MCP client launches servers (Windows or WSL).
+With Git and uv installed, install the release tagged `v0.7.0` (or replace
+`v0.7.0` with a later release tag that includes `setup`). For a local
+candidate, use `uv tool install --force "<checkout path>"` as the first
+command.
 
-> The tag-based command is for the published v0.6.0 release. Before the tag is
-> created, test from the reviewed local checkout using
-> `uv tool install --force "<checkout path>"` in the client's launch environment.
-> Install the MCP and Bridge from the same version.
+In the intended Origin profile, open the **Script Window**, type `%Y=` and
+press Enter to get the User Files Folder. Use that path below. If Origin or
+the installer asks you to confirm the Apps directory, type `%@A=` in the
+same window.
 
-```text
-Install origin-mcp v0.6.0 on this machine and enable automatic Bridge startup.
-Identify my MCP client and where it launches stdio servers (Windows or WSL).
-Install missing Git, uv and Python 3.11+ where possible, ensure PATH resolves
-the installed executable, and run in that environment:
-uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.6.0
-origin-mcp --version
-
-Identify the intended Windows Origin User Files Folder (%Y) and Apps directory (%@A).
-Ask if the profile is ambiguous; do not guess another user's directory.
-One Windows user can bind one User Files Folder. If already bound to another,
-complete the original uninstall before switching.
-Inspect the origin-mcp entry in my actual MCP client configuration. Remove any
-legacy --handshake <path> or --handshake=<path> argument and
-ORIGIN_MCP_BRIDGE_HANDSHAKE environment variable (including inherited Windows/WSL
-values). Preserve other args, environment and unrelated client settings.
-Configure origin-mcp serve with per-PID discovery; read back and verify its path.
-
-Using the same installed version, run this as ONE command with the verified path:
-origin-mcp install-bridge --replace --auto-start --origin-user-files "<verified User Files Folder>"
-Check ok=true, mcp_version=0.6.0, bridge_version=0.6.0, auto_start=true,
-activation=next_origin_launch, the event file and bridge.ini. Verify no old
-origin-mcp Gallery registration or manual launch files remain.
-Run origin-mcp doctor; verify the expected Bridge version is 0.6.0.
-BRIDGE_UNREACHABLE (or an old already-running Bridge) is expected until the next launch.
-Do not close/restart Origin, save or alter an open project, or manually activate
-its current Bridge. If files are locked, report the blocker instead of forcing a restart.
-Tell me which profile was registered. New Origin windows using that profile
-start their Bridge automatically; if Origin is already open it takes effect next time.
-When connected, verify the intended project's path and PID before writing.
-If an explicit target is unavailable, report the error rather than falling back.
+```sh
+uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.7.0
+origin-mcp setup --origin-user-files "<verified User Files Folder>"
 ```
 
-## How it works
+Configure a single `origin-mcp` stdio server in your MCP client. Set its
+command to the installed `origin-mcp` executable and its arguments to
+`serve`. On updates, reuse that entry. If migrating from fixed-handshake
+mode, remove only the old `--handshake` argument and
+`ORIGIN_MCP_BRIDGE_HANDSHAKE` setting from the client and its launch
+environment. Preserve the other arguments, environment, and settings.
+Reconnect the MCP client to load the updated executable.
 
-The recommended installation opts in with `--auto-start`; MCP and the embedded
-Windows Bridge are normally installed from v0.6.0. Origin starts a Bridge in each new window
-using the registered User Files Folder after startup, on its UI thread when idle.
-Existing Origin.ini settings and other startup handlers are preserved.
-The installer checks the actual per-Windows-user LocalApplicationData/OriginLab/Apps
-directory and rejects inconsistent `--apps-dir` or `ORIGIN_MCP_APPS_DIR` overrides
-before registration. Closing one window clears only its own handshake; the
-automatic floating pill is informational. No Gallery icon or manual toggle is
-installed. Upgrades remove old origin-mcp Gallery registrations and files,
-without changing unrelated Apps. The recorded installation binding
-allows repeated installation for the same directory only. Status is read-only;
-there is no public Bridge pause command.
+`setup` installs the Bridge bundled with that MCP release and registers its
+startup handler for the verified profile. The Bridge loads at the next
+normal Origin launch. If Origin is open, continue working and let the update
+take effect the next time you open Origin. The startup handler needs no
+Gallery click. Each Windows user can bind one User Files Folder. Origin 2026
+remains listed as supported; v0.7.0 was live-verified on Origin 2027 only.
+When relying on auto-start for multiple windows, launch Origin instances
+sequentially (a simultaneous 11 ms launch was observed to skip the first
+window). If setup is interrupted or files are locked, resolve the reported
+error and rerun the same setup command for that folder.
 
-## Upgrade from an older installation
+### Check your connection
 
-Install the v0.6.0 MCP CLI using the command above. An existing Bridge v0.5.0 or
-v0.5.1 is wire-compatible, and upgrading it is optional. The release uses the
-existing Bridge RPCs and wire protocol 1. To update the Bridge or upgrade from
-v0.4.0 or earlier, run `install-bridge --replace --auto-start` with the verified
-User Files Folder and reopen Origin when convenient. This provides the native
-`write_worksheet` RPC introduced in v0.5.0.
+After Origin loads the Bridge on its next normal launch, run
+`origin-mcp doctor` with the MCP server's environment settings. It
+reports the selected PID, live project, versions, and protocol. If multiple
+windows are listed, run `origin-mcp doctor --target pid:<PID>` and pass the
+same target to MCP tools, or set a session default with
+`origin_status(target="pid:<PID>", select=True)`. Selecting by `pid:<PID>` or
+`port:<PORT>` pins that window, whereas selecting by project name or path pins
+both the window and that verified project until you reselect or reopen it. If
+the selected window becomes unavailable, retry that window or explicitly select
+another.
+If doctor reports a required
+update, use the instructions in its error to install matching components
+before continuing.
 
-Automatic startup uses per-PID discovery. Remove legacy fixed-handshake client
-arguments and environment variables while preserving other settings.
-`origin-mcp doctor` reports detectable fixed-handshake configuration and
-whether a detected Bridge upgrade is optional.
-
-## Uninstall v0.6.0
+## Uninstall v0.7.0
 
 Give this prompt to the AI that configured your MCP client:
 
 ```text
-Completely uninstall origin-mcp v0.6.0 from my machine.
+Completely uninstall origin-mcp v0.7.0 from my machine.
 Identify the actual installation method, MCP client configuration and Windows
 Origin User Files Folder (%Y) and Apps directory (%@A). Confirm the target
 profile and any other profiles sharing that Apps directory; do not guess.
@@ -130,8 +110,9 @@ See [structured plotting](docs/typed-plotting.md) for native XY and univariate
 types, pre-binned polar bar charts, virtual-matrix heatmaps, colormap editing,
 and font-preserving canvas resize.
 
-See the [v0.6.0 release notes](docs/release-notes-v0.6.0.md) for the new tool
-options and the symbol-size inspection field migration. Earlier notes are in
+See the [v0.7.0 release notes](docs/release-notes-v0.7.0.md) for unified
+setup, cross-OS installation locking, and target-safety changes. Earlier notes
+are in [v0.6.0](docs/release-notes-v0.6.0.md),
 [v0.5.1](docs/release-notes-v0.5.1.md),
 [v0.5.0](docs/release-notes-v0.5.0.md), and
 [v0.4.0](docs/release-notes-v0.4.0.md).

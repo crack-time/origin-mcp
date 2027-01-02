@@ -16,9 +16,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from origin_mcp.bridge.wire import PROTOCOL_VERSION as PROTOCOL_VERSION
 from origin_mcp.bridge.wire import replace_file_with_retry
 
-PROTOCOL_VERSION: int = 1
 DEFAULT_BRIDGE_HOST: str = "127.0.0.1"
 DEFAULT_BRIDGE_PORT: int = 47631
 MAX_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
@@ -265,7 +265,37 @@ def write_handshake_atomic(path: Path, info: HandshakeInfo) -> None:
         raise
 
 
-def read_handshake(path: Path) -> HandshakeInfo:
+def update_required(message: str, *, component: str, **details: Any) -> OriginMCPError:
+    action = (
+        "Update the MCP executable in the client's launch environment, then run "
+        '`origin-mcp setup --origin-user-files "<verified User Files Folder>"` '
+        "from that release and reconnect the MCP client."
+        if component == "mcp"
+        else 'Run `origin-mcp setup --origin-user-files "<verified User Files Folder>"` '
+        "from the matching MCP release. Open Origin normally with that profile "
+        "to load the updated Bridge."
+    )
+    return OriginMCPError(
+        ErrorCode.INVALID_REQUEST,
+        message,
+        details={"update_required": True, "update_component": component, **details},
+        hint=action,
+    )
+
+
+def protocol_mismatch(info: HandshakeInfo, bridge_protocol: int) -> OriginMCPError:
+    return update_required(
+        f"Protocol version mismatch: Bridge uses v{bridge_protocol}, "
+        f"MCP expects v{PROTOCOL_VERSION}. Update is required.",
+        component="mcp" if bridge_protocol > PROTOCOL_VERSION else "bridge",
+        bridge_protocol_version=bridge_protocol,
+        expected_protocol_version=PROTOCOL_VERSION,
+        bridge_version=info.bridge_version,
+        pid=info.pid,
+    )
+
+
+def read_handshake(path: Path, *, check_protocol: bool = True) -> HandshakeInfo:
     """Read and validate a bridge handshake file."""
     if not path.exists():
         raise OriginMCPError(
@@ -289,17 +319,6 @@ def read_handshake(path: Path) -> HandshakeInfo:
             hint="Restart the Origin MCP Bridge in Origin to regenerate a clean handshake file.",
         ) from exc
 
-    if info.protocol_version != PROTOCOL_VERSION:
-        raise OriginMCPError(
-            ErrorCode.INVALID_REQUEST,
-            (
-                f"Protocol version mismatch: bridge uses v{info.protocol_version}, "
-                f"server expects v{PROTOCOL_VERSION}."
-            ),
-            details={
-                "bridge_protocol_version": info.protocol_version,
-                "expected_protocol_version": PROTOCOL_VERSION,
-            },
-            hint="Reinstall the Origin bridge App using `origin-mcp install-bridge --replace`.",
-        )
+    if check_protocol and info.protocol_version != PROTOCOL_VERSION:
+        raise protocol_mismatch(info, info.protocol_version)
     return info

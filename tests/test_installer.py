@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import base64
 import codecs
 import contextlib
 import ctypes
 import json
 import os
 import runpy
+import subprocess
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
@@ -20,7 +22,7 @@ import pytest
 from origin_mcp import __version__
 from origin_mcp import paths as paths_mod
 from origin_mcp.bridge.autostart import EVENT_FILE, EVENT_NAME
-from origin_mcp.bridge.installation import BINDING_FILE
+from origin_mcp.bridge.installation import BINDING_FILE, LOCK_FILE, Installation, installation_lock
 from origin_mcp.bridge.installer import (
     APP_NAME,
     BRIDGE_MANIFEST,
@@ -54,7 +56,7 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     assert raw_ini.startswith(codecs.BOM_UTF16_LE)
     ini_text = raw_ini.decode("utf-16")
     assert f"Name={APP_NAME}" in ini_text and f"Version={BRIDGE_VERSION}" in ini_text
-    assert BRIDGE_VERSION == __version__ == "0.6.0"
+    assert BRIDGE_VERSION == __version__ == "0.7.0"
     deployed_wire = runpy.run_path(str(res.app_dir / "origin_mcp_bridge" / "wire.py"))
     assert deployed_wire["BRIDGE_VERSION"] == BRIDGE_VERSION
     assert deployed_wire["PROTOCOL_VERSION"] == PROTOCOL_VERSION
@@ -73,18 +75,48 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
         install_bridge_apps(apps_dir, replace=False)
     assert exc_info.value.code == ErrorCode.PATH_STAGING_ERROR
 
+    # A failed payload write must leave the running release's files available.
+    import origin_mcp.bridge.installer as installer_mod
+
+    real_write = installer_mod._write_synced
+
+    def fail_staged_write(path: Path, data: bytes) -> None:
+        if path.name == "runtime.py":
+            raise OSError("fixture staging error")
+        real_write(path, data)
+
+    with monkeypatch.context() as staging:
+        staging.setattr(installer_mod, "_write_synced", fail_staged_write)
+        with pytest.raises(OriginMCPError, match="fixture staging error"):
+            install_bridge_apps(apps_dir, replace=True)
+    assert (res.app_dir / "autostart_bridge.py").read_text(encoding="utf-8") == startup_script
+    assert (res.app_dir / "origin_mcp_bridge" / "runtime.py").is_file()
+    assert not list(apps_dir.glob(".origin-mcp-refresh-*"))
+
     root = ET.Element("OriginStorage")
     root.append(ET.Element("Package", {"Label": "Stats Advisor", "PkgID": "455"}))
     for label, pid in ((APP_NAME, 98700), (START_APP_NAME, 98701), (STOP_APP_NAME, 98702)):
-        root.append(_legacy_package(label, pid))
+        package = _legacy_package(label, pid)
+        if label != APP_NAME:
+            entries = [f"{label}.opx"]
+            if label == START_APP_NAME:
+                entries.append(f"{label}/origin_mcp_bridge/server.py")
+            ET.SubElement(package, "FileNameList").text = base64.b64encode(
+                ("\0".join(entries) + "\0\0").encode()
+            ).decode()
+        root.append(package)
     ET.ElementTree(root).write(opx, encoding="utf-8", xml_declaration=True)
     for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
         (res.app_dir / name).write_text("legacy")
     for name in (START_APP_NAME, STOP_APP_NAME):
         (apps_dir / name).mkdir()
         (apps_dir / f"{name}.opx").write_bytes(b"old-opx")
-    # A sharing conflict must leave old Gallery registration and files intact;
-    # a concurrent unrelated package must survive the explicit retry.
+    start_pkg = apps_dir / START_APP_NAME / "origin_mcp_bridge"
+    start_pkg.mkdir()
+    (start_pkg / "server.py").write_text("# legacy module")
+    (apps_dir / START_APP_NAME / "notes.txt").write_text("user notes")
+    # The registry remains as ownership evidence if publication stops.
+    # A concurrent unrelated package must survive the explicit retry.
     real_replace = os.replace
 
     def fail_registry_replace(src: Path, dst: Path) -> None:
@@ -103,11 +135,14 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     assert "Concurrent" in opx.read_text()
     res2 = install_bridge_apps(apps_dir, replace=True, port=47631)
     assert res2.opx_list_path == opx
-    assert len(res2.removed_paths) == 5
-    for name in (START_APP_NAME, STOP_APP_NAME):
-        assert not (apps_dir / name).exists() and not (apps_dir / f"{name}.opx").exists()
+    assert len(res2.removed_paths) == 0  # The first attempt already retired inventoried files.
+    assert not (apps_dir / STOP_APP_NAME).exists()
+    assert not (apps_dir / f"{START_APP_NAME}.opx").exists()
+    assert not (apps_dir / f"{STOP_APP_NAME}.opx").exists()
+    assert not start_pkg.exists()
+    assert (apps_dir / START_APP_NAME / "notes.txt").read_text() == "user notes"
     for name in ("package.ini", "AppIcon.png", "Launch.ogs", "toggle_bridge.py"):
-        assert not (res2.app_dir / name).exists()
+        assert (res2.app_dir / name).read_text() == "legacy"  # Not owned by the modern App.
     after = ET.parse(opx)
     assert [p.attrib["Label"] for p in after.getroot().findall("Package")] == [
         "Stats Advisor",
@@ -260,6 +295,7 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
 ) -> None:
     apps = tmp_path / "Apps"
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setattr("origin_mcp.cli.origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
@@ -268,17 +304,120 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     ini = uff / "Origin.ini"
     ini.write_text("[Config]\nOgs1=Existing\n", encoding="utf-8")
     base = ["install-bridge", "--apps-dir", str(tmp_path / "Apps"), "--replace"]
-    assert cli_main([*base, "--auto-start", "--origin-user-files", str(uff)]) == 0
+    assert cli_main(["setup", "--origin-user-files", str(uff)]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["auto_start"] is True
     assert payload["opx_list_path"] is None
-    assert payload["mcp_version"] == payload["bridge_version"] == "0.6.0"
+    assert payload["mcp_version"] == payload["bridge_version"] == "0.7.0"
     assert payload["activation"] == "next_origin_launch"
     assert payload["origin_user_files"] == str(uff)
     assert Path(payload["startup_event_path"]) == uff / EVENT_FILE
+    # Migration from the released manifest, which kept the port in the launcher.
+    app = apps / APP_NAME
+    launcher = app / "autostart_bridge.py"
+    launcher.write_text(launcher.read_text().replace('"47631"', '"48567"'), encoding="utf-8")
+    manifest = app / BRIDGE_MANIFEST
+    manifest.write_bytes(
+        manifest.read_text(encoding="utf-16").split("[Bridge]")[0].encode("utf-16")
+    )
+    extra = app / "user-calibration.ini"
+    extra.write_bytes(b"user calibration")
+    user_launch = app / "Launch.ogs"
+    user_launch.write_bytes(b"user-owned Launch.ogs")
+    untouched = apps / ".origin-mcp-refresh-unowned"
+    untouched.mkdir()
+    (untouched / "notes").write_text("unrelated")
+    registered_ini = ini.read_bytes()
+    previous_launcher = launcher.read_bytes()
+    previous_manifest = manifest.read_bytes()
+    # Force a new generation while retaining the complete previous package.
+    (app / "origin_mcp_bridge" / "runtime.py").write_bytes(
+        (app / "origin_mcp_bridge" / "runtime.py").read_bytes() + b"\n# previous release\n"
+    )
+    real_replace = os.replace
+    repair = ["setup", "--origin-user-files", str(uff)]
+
+    def probe_startup() -> dict[str, Any]:
+        # Run autostart_bridge.py in a fresh interpreter (no repo src on sys.path)
+        # to confirm Origin finds a complete, importable package after each interrupt.
+        code = (
+            "import json, pathlib, runpy, sys\n"
+            "app = pathlib.Path(sys.argv[1])\n"
+            "ns = runpy.run_path(str(app / 'autostart_bridge.py'), run_name='probe')\n"
+            "import origin_mcp_bridge.runtime as rt\n"
+            "import origin_mcp_bridge.server as srv\n"
+            "import origin_mcp_bridge.ux as ux\n"
+            "import origin_mcp_bridge.wire as wire\n"
+            "probe = {}\n"
+            "def start_bridge(*, port, handshake_path, automatic):\n"
+            "    probe.update(port=port, automatic=automatic, "
+            "runtime=str(pathlib.Path(rt.__file__)), "
+            "server=str(pathlib.Path(srv.__file__)), "
+            "legacy='previous release' in pathlib.Path(rt.__file__).read_text())\n"
+            "    return {'port': port}\n"
+            "srv.start_bridge = start_bridge\n"
+            "ns['main']()\n"
+            "print(json.dumps(probe))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", code, str(app)],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={
+                "ORIGIN_MCP_TEMP_DIR": str(tmp_path / "Temp"),
+                "PATH": os.environ.get("PATH", ""),
+            },
+        )
+        result: dict[str, Any] = json.loads(proc.stdout)
+        return result
+
+    for stop_at, expect_legacy in (
+        ("payload", True),
+        ("launcher", True),
+        ("manifest", False),
+    ):
+
+        def interrupt_publish(src: Path, dst: Path, _stop: str = stop_at) -> None:
+            dst_path = Path(dst)
+            if _stop == "payload" and dst_path.name.startswith(".origin-mcp-payload-"):
+                raise SystemExit(78)
+            if _stop == "launcher" and dst_path == launcher:
+                assert any(app.glob(".origin-mcp-payload-*"))
+                raise SystemExit(78)
+            if _stop == "manifest" and dst_path == manifest:
+                raise SystemExit(78)
+            real_replace(src, dst)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(os, "replace", interrupt_publish)
+            with pytest.raises(SystemExit) as exited:
+                cli_main(repair)
+            assert exited.value.code == 78
+        if stop_at != "manifest":
+            assert launcher.read_bytes() == previous_launcher
+            assert manifest.read_bytes() == previous_manifest
+        else:
+            assert manifest.read_bytes() == previous_manifest
+        assert ini.read_bytes() == registered_ini
+        assert (uff / EVENT_FILE).exists()
+        started = probe_startup()
+        assert started["port"] == 48567
+        assert started["legacy"] is expect_legacy
+    assert cli_main(repair) == 0
+    capsys.readouterr()
+    assert probe_startup()["legacy"] is False
+    assert extra.read_bytes() == b"user calibration"
+    assert user_launch.read_bytes() == b"user-owned Launch.ogs"
+    assert "Port=48567" in manifest.read_text(encoding="utf-16")
+    assert 'ORIGIN_MCP_BRIDGE_PORT", "48567"' in launcher.read_text()
+    assert ini.read_bytes() == registered_ini
+    assert list(apps.glob(".origin-mcp-refresh-*")) == [untouched]
+    extra.unlink()  # Verify modern App Launch.ogs is retained by uninstall-bridge too.
     assert cli_main(base) == 0
     assert json.loads(capsys.readouterr().out)["auto_start"] is None
     assert (uff / EVENT_FILE).exists()
+    assert user_launch.read_bytes() == b"user-owned Launch.ogs"
     # The safe INI revocation is independent of the Gallery registry. A partial
     # uninstall reports failure and keeps the CLI available for retry.
     opx = apps / "OPXList.xml"
@@ -298,8 +437,12 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     assert (apps / APP_NAME).exists()
 
     # Repair the registry and retry. Unrelated Gallery registration and files
-    # remain, the managed App is gone, and another uninstall is idempotent.
+    # remain; modern App Launch.ogs must stop uninstall until removed by the user.
     opx.write_bytes(saved_opx)
+    assert cli_main(cmd) == 1
+    assert json.loads(capsys.readouterr().err)["failed_step"] == "bridge_files"
+    assert user_launch.read_bytes() == b"user-owned Launch.ogs"
+    user_launch.unlink()
     tree = ET.parse(opx)
     tree.getroot().append(ET.Element("Package", {"Label": "OtherApp", "PkgID": "455"}))
     tree.write(opx, encoding="utf-8")
@@ -447,6 +590,7 @@ def test_enable_reports_ini_sharing_conflict_without_replaying_snapshot(
     concurrent_ini = original_ini + b"Ogs7=ConcurrentUserEvent\n"
     event = uff / EVENT_FILE
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setattr("origin_mcp.cli.origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
@@ -464,15 +608,7 @@ def test_enable_reports_ini_sharing_conflict_without_replaying_snapshot(
                 raise PermissionError("INI sharing violation")
         original_replace(src, dst)
 
-    cmd = [
-        "install-bridge",
-        "--apps-dir",
-        str(apps),
-        "--replace",
-        "--auto-start",
-        "--origin-user-files",
-        str(uff),
-    ]
+    cmd = ["setup", "--origin-user-files", str(uff)]
     with monkeypatch.context() as locked:
         locked.setattr(os, "replace", fail_first_ini_replace)
         assert cli_main(cmd) == 1
@@ -638,8 +774,9 @@ def test_release_metadata_and_cli_versions_match(capsys: pytest.CaptureFixture[s
     assert project["project"]["version"] == locked["version"] == __version__ == BRIDGE_VERSION
     for name in ("README.md", "README.zh-CN.md"):
         readme = (root / name).read_text(encoding="utf-8")
-        assert f"git+https://github.com/crack-time/origin-mcp@v{__version__}" in readme
-        assert "install-bridge --replace --auto-start" in readme
+        assert "uv tool install --force git+https://github.com/crack-time/origin-mcp@" in readme
+        assert "origin-mcp setup --origin-user-files" in readme
+        assert "origin-mcp doctor" in readme
     with pytest.raises(SystemExit) as version_exit:
         cli_main(["--version"])
     assert version_exit.value.code == 0
@@ -758,6 +895,112 @@ def test_uninstall_preserves_unrecognized_app_content(
     assert ini.read_bytes() == original
 
 
+def test_installation_lock_ownership_and_crash_recovery(tmp_path: Path) -> None:
+    import signal
+    import socket
+
+    apps = tmp_path / "Apps"
+    apps.mkdir()
+    lock = apps / LOCK_FILE
+
+    # Normal acquire/release removes the lock file cleanly.
+    with installation_lock(apps):
+        assert lock.is_file()
+        holder = json.loads(lock.read_text(encoding="utf-8"))
+        assert holder["os"] == os.name and holder["pid"] == os.getpid()
+        # Contention from another acquirer fails cleanly with holder details.
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib, sys\n"
+                "from origin_mcp.bridge.installation import installation_lock\n"
+                "from origin_mcp.protocol import OriginMCPError\n"
+                "try:\n"
+                "    with installation_lock(pathlib.Path(sys.argv[1])): sys.exit(2)\n"
+                "except OriginMCPError as e:\n"
+                "    assert e.details['holder']['pid'] == int(sys.argv[2])\n",
+                str(apps),
+                str(os.getpid()),
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        )
+        assert proc.returncode == 0, proc.stderr
+    assert not lock.exists()
+
+    # Empty initializing lock file and invalid content must never be stolen.
+    lock.write_bytes(b"")
+    with pytest.raises(OriginMCPError, match="busy") as init_exc, installation_lock(apps):
+        pass
+    assert init_exc.value.details["reason"] == "initializing"
+    assert lock.read_bytes() == b""
+    lock.write_bytes(b"not-json")
+    with (
+        pytest.raises(OriginMCPError, match="Unexpected installer lock content"),
+        installation_lock(apps),
+    ):
+        pass
+    assert lock.read_bytes() == b"not-json"
+
+    # Cross-OS lock file must never be blindly stolen and reports holder details.
+    other_os = "nt" if os.name != "nt" else "posix"
+    cross_record = {
+        "version": 1,
+        "token": "a" * 32,
+        "os": other_os,
+        "host": socket.gethostname(),
+        "pid": 999999,
+        "created_at": 1.0,
+    }
+    lock.write_text(json.dumps(cross_record), encoding="utf-8")
+    with (
+        pytest.raises(OriginMCPError, match="another environment") as cross_exc,
+        installation_lock(apps),
+    ):
+        pass
+    assert cross_exc.value.details["holder"]["os"] == other_os
+    assert lock.exists()
+    lock.unlink()
+
+    # Release must never unlink a lock whose ownership token changed.
+    replacement = {
+        **cross_record,
+        "token": "b" * 32,
+        "os": os.name,
+        "pid": os.getpid(),
+    }
+    with installation_lock(apps):
+        lock.write_text(json.dumps(replacement), encoding="utf-8")
+    assert json.loads(lock.read_text(encoding="utf-8"))["token"] == "b" * 32
+    lock.unlink()
+
+    # Hard-killed same-OS owner (SIGKILL on POSIX) is reclaimed cleanly.
+    if os.name == "posix":
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib, sys, time; "
+                "from origin_mcp.bridge.installation import installation_lock\n"
+                "with installation_lock(pathlib.Path(sys.argv[1])):\n"
+                "    print('LOCKED', flush=True); time.sleep(30)\n",
+                str(apps),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        )
+        assert child.stdout is not None and child.stdout.readline().strip() == "LOCKED"
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+        assert lock.is_file()
+        with installation_lock(apps):
+            assert json.loads(lock.read_text(encoding="utf-8"))["pid"] == os.getpid()
+        assert not lock.exists()
+
+
 def test_install_binds_one_profile_until_full_uninstall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -768,10 +1011,93 @@ def test_install_binds_one_profile_until_full_uninstall(
         profile.mkdir()
         (profile / "Origin.ini").write_bytes(original)
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setattr("origin_mcp.cli.origin_profile_apps_dir", lambda: apps)
     monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     base = ["install-bridge", "--replace", "--auto-start", "--apps-dir", str(apps)]
+    setup = ["setup", "--origin-user-files", str(a)]
+    apps.mkdir()
+    binding = apps / BINDING_FILE
+    binding.write_bytes(b"")  # Interrupted exclusive create by the released installer.
+    real_replace = os.replace
+
+    def interrupt_binding(src: Path, dst: Path) -> None:
+        if Path(dst) == binding:
+            assert Path(src).name == "binding"
+            Path(src).write_bytes(b'{"origin_user_files":')
+            raise SystemExit(77)
+        real_replace(src, dst)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "replace", interrupt_binding)
+        with pytest.raises(SystemExit) as exited:
+            cli_main(setup)
+        assert exited.value.code == 77
+    assert binding.read_bytes() == b""
+    assert not (apps / APP_NAME).exists() and not (a / EVENT_FILE).exists()
+    assert list(apps.glob(".origin-mcp-refresh-*"))
+    binding.write_bytes(b'{"origin_user_files":')
+    assert cli_main(setup) == 0
+    capsys.readouterr()
+    assert not list(apps.glob(".origin-mcp-refresh-*"))
+    # The installed App and registered handler corroborate this short old reservation.
+    binding.write_bytes(b'{"origin_user_files":')
+    assert cli_main(["setup", "--origin-user-files", str(b)]) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == ErrorCode.PATH_STAGING_ERROR
+    assert binding.read_bytes() == b'{"origin_user_files":'
+    assert not (b / EVENT_FILE).exists()
+    assert cli_main(setup) == 0
+    capsys.readouterr()
+    assert json.loads(binding.read_bytes())["origin_user_files"] == str(a)
+    assert cli_main(["uninstall-bridge", "--origin-user-files", str(a)]) == 0
+    capsys.readouterr()
+
+    # Pre-autostart modern App (no Origin.ini registration yet): short prefix is
+    # ambiguous and must fail closed; complete quoted path prefix recovers only for A.
+    install_bridge_apps(apps)
+    binding.write_bytes(b'{"origin_user_files":')
+    assert cli_main(setup) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == ErrorCode.PATH_STAGING_ERROR
+    assert binding.read_bytes() == b'{"origin_user_files":'
+    assert not (a / EVENT_FILE).exists()
+    path_prefix = Installation._reservation(a).rsplit(b',"stopped":', 1)[0]
+    binding.write_bytes(path_prefix)
+    assert cli_main(["setup", "--origin-user-files", str(b)]) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == ErrorCode.PATH_STAGING_ERROR
+    assert binding.read_bytes() == path_prefix and not (b / EVENT_FILE).exists()
+    assert cli_main(setup) == 0
+    capsys.readouterr()
+    assert json.loads(binding.read_bytes())["origin_user_files"] == str(a)
+    assert cli_main(["uninstall-bridge", "--origin-user-files", str(a)]) == 0
+    capsys.readouterr()
+
+    # Legacy package.ini App with truncated binding cannot be safely associated.
+    legacy = apps / APP_NAME
+    legacy.mkdir()
+    (legacy / "package.ini").write_text(
+        "[Package]\nID=98700\nName=Origin MCP Bridge\nAuthor=origin-mcp\n",
+        encoding="utf-8",
+    )
+    binding.write_bytes(path_prefix)
+    assert cli_main(setup) == 1
+    assert "legacy Gallery App" in json.loads(capsys.readouterr().err)["error"]["message"]
+    assert binding.read_bytes() == path_prefix
+    (legacy / "package.ini").unlink()
+    legacy.rmdir()
+    binding.unlink()
+
+    foreign = apps / APP_NAME
+    foreign.mkdir()
+    user_data = foreign / "not-our-app.ini"
+    user_data.write_bytes(b"foreign")
+    assert cli_main(setup) == 1
+    assert "Cannot verify ownership" in json.loads(capsys.readouterr().err)["error"]["message"]
+    assert user_data.read_bytes() == b"foreign"
+    assert not binding.exists()
+    user_data.unlink()
+    foreign.rmdir()
+
     assert cli_main([*base, "--origin-user-files", str(a)]) == 0
     capsys.readouterr()
     # Equivalent spelling must satisfy filesystem identity, not string equality.

@@ -10,72 +10,49 @@
 
 从零设计、面向论文发表级的 **Origin / OriginPro (2026/2027) MCP 服务器**与 **Windows 内置自启动桥接（`Origin MCP Bridge`）**，专为 **原生 Windows（Win-to-Win）** 与 **WSL-to-Windows（WSL-to-Win）** 环境下的确定性科研绘图打造。
 
-## 安装 v0.6.0（推荐）
+## 安装或更新
 
-把以下提示词交给能够运行本机命令的 AI。AI 一次完成 MCP、Bridge 安装和配置；
-以后用户正常打开 Origin，Bridge 随窗口自动启动，无需点击 Apps Gallery。
+在 MCP 客户端启动服务的环境（Windows 或 WSL）运行以下命令。需安装 Git 和 uv，
+安装 `v0.7.0` 发布标签（后续更新可替换为更高发布标签）。验证本地候选版本时，将第一条命令
+替换为 `uv tool install --force "<工作区路径>"`。
 
-> 下方按标签安装的命令适用于正式发布的 v0.6.0。标签创建前，从已审查的本地
-> 工作区执行 `uv tool install --force "<工作区路径>"` 验证候选包，不要尝试尚未创建的标签。
-> 建议 MCP 和 Bridge 使用同一版本。
+在目标 Origin 配置中打开 **Script Window**，输入 `%Y=` 并按回车，获取
+User Files Folder 路径并填入下方命令。若需核实 Apps 目录，在同一窗口输入
+`%@A=` 并按回车。
 
-```text
-为我安装 origin-mcp v0.6.0，并开启 Bridge 自启动。
-识别实际 MCP 客户端以及 stdio 服务运行的环境（Windows 或 WSL）。
-在该环境安装缺少的 Git、uv 和 Python 3.11+，确保 PATH 解析到安装的可执行文件，
-然后执行：
-uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.6.0
-origin-mcp --version
-
-核实目标 Windows Origin 的 User Files Folder（%Y）和实际 Apps 目录（%@A）。
-若配置文件不明确，询问我，不要猜测其他用户的目录。
-同一个 Windows 用户只绑定一个 User Files Folder；若已绑定其他目录，先完整卸载原安装。
-检查实际 MCP 客户端中 origin-mcp 的配置，仅去掉旧 --handshake <path> 或
---handshake=<path> 参数及 ORIGIN_MCP_BRIDGE_HANDSHAKE 环境变量（含 Windows/WSL
-继承值），保留其他参数、环境和无关配置。
-配置 origin-mcp serve 使用按 PID 发现，回读配置并验证可执行文件。
-
-使用同一次安装的新版 MCP 执行此完整命令（替换为已核实的目录）：
-origin-mcp install-bridge --replace --auto-start --origin-user-files "<已核实的 User Files Folder>"
-核对 ok=true、mcp_version=0.6.0、bridge_version=0.6.0、auto_start=true、
-activation=next_origin_launch、启动事件和 bridge.ini。确认旧 origin-mcp Gallery 注册
-及手动启动文件均已移除。
-运行 origin-mcp doctor，核对预期 Bridge 版本 0.6.0。
-下次打开 Origin 之前如果 BRIDGE_UNREACHABLE，或仍有旧 Bridge 实例运行，属于预期。
-不要关闭或重启 Origin，不保存、修改正在打开的项目，不手动启动当前窗口的 Bridge。
-遇到文件锁定时，报告具体阻塞，不要强制重启。
-告知我注册的配置文件。今后使用该配置打开 Origin 窗口将自动启动 Bridge；如果 Origin
-当前已经打开，下次打开时生效。
-绘图写入前确认目标项目的路径及 PID；显式目标不可用应报错，不得回退到其他窗口。
+```sh
+uv tool install --force git+https://github.com/crack-time/origin-mcp@v0.7.0
+origin-mcp setup --origin-user-files "<已核实的 User Files Folder>"
 ```
 
-## 工作方式
+在 MCP 客户端中配置一个 `origin-mcp` stdio 服务，命令指向已安装的
+`origin-mcp` 可执行文件，参数为 `serve`。更新时沿用该服务项。从固定握手模式
+迁移时，只移除客户端及其启动环境中的旧 `--handshake` 参数和
+`ORIGIN_MCP_BRIDGE_HANDSHAKE` 设置，保留其他参数、环境变量和配置。
+重新连接 MCP 客户端以加载更新后的可执行文件。
 
-推荐安装显式传入 `--auto-start`，建议 MCP 和 Windows 内嵌 Bridge 使用同一版本 v0.6.0。
-使用已注册 User Files Folder 新打开的 Origin 窗口，启动完成后在 UI 空闲时静默开启
-Bridge，保留 Origin.ini 和其他启动事件。安装器核对当前 Windows 用户实际使用的
-LocalApplicationData/OriginLab/Apps 目录，不一致的 `--apps-dir` 或
-`ORIGIN_MCP_APPS_DIR` 在注册前报错。各窗口使用按 PID 隔离的认证握手；
-关闭一个窗口只清理该窗口的握手。浮标仅显示状态，不安装 Gallery 图标或手动开关。
-升级会清理旧 origin-mcp Gallery 注册和文件，保留其他 Origin App。
-安装记录只允许同一实际目录重复安装；status 仅用于查询，不提供公开暂停功能。
+`setup` 安装同一发行版附带的 Bridge，并为已核实的配置注册启动脚本。下次正常打开
+Origin 时会自动加载，无需点击 Apps Gallery。若 Origin 已打开，可继续工作，更新
+将在下次打开时生效。每个 Windows 用户可绑定一个 User Files Folder。Origin 2026
+仍保留在支持列表中；v0.7.0 仅在 Origin 2027 上完成实机验证。依赖自启动打开多个
+Origin 窗口时建议顺序启动（实测相隔 11 ms 同时启动曾漏触发首个窗口）。安装中断或文件
+被锁时，处理报错后，对同一目录重新执行 setup 命令。
 
-## 从旧版替换升级
+### 检查连接
 
-按上方命令安装 v0.6.0 MCP。现有 Bridge v0.5.0 或 v0.5.1 与新版兼容，可按需更新。
-本版沿用 wire protocol 1 和现有 RPC。若要更新 Bridge，或从 v0.4.0 及更早版本升级，
-请用核实的 User Files Folder 路径运行 `install-bridge --replace --auto-start`，
-并在方便时重新打开 Origin，即可使用 v0.5.0 引入的原生 `write_worksheet` RPC。
+下次正常打开 Origin 并加载 Bridge 后，使用 MCP 服务的环境变量设置运行
+`origin-mcp doctor`，查看选定窗口的 PID、当前项目、
+版本和协议。若列出多个窗口，可用 `origin-mcp doctor --target pid:<PID>` 核实目标，
+再将同一目标传给 MCP 工具，或用 `origin_status(target="pid:<PID>", select=True)`
+设置会话默认目标。按 `pid:<PID>` 或 `port:<PORT>` 选择会固定窗口本身，按项目名或路径选择会同时固定窗口和已核实的项目，直到重新选择或重新打开该项目。若选定窗口暂时无法连接，请重试该窗口或明确选择另一窗口。
+若诊断提示必须更新，请按报错指引安装配套组件后再继续。
 
-自启动使用按 PID 发现。请移除客户端遗留的固定握手参数和环境变量，保留其他配置。
-`origin-mcp doctor` 会提示检测到的固定握手配置，并说明 Bridge 升级是否可选。
-
-## 完整卸载 v0.6.0
+## 完整卸载 v0.7.0
 
 将以下提示词交给之前配置 MCP 客户端的 AI：
 
 ```text
-请完整卸载本机的 origin-mcp v0.6.0。
+请完整卸载本机的 origin-mcp v0.7.0。
 核实原安装方式、实际 MCP 客户端配置、Windows Origin 的 User Files Folder（%Y）
 和 Apps 目录（%@A）。确认目标配置及是否有其他配置共用 Apps 目录，不要猜测。
 使用安装时相同的 Windows/WSL 环境及注册表目录、临时目录设置。
@@ -106,7 +83,9 @@ INI 或 Gallery 注册文件被锁时不会重放旧快照；启动脚本或无�
 普通 XY 图、单变量图、预分箱极坐标柱图、虚拟矩阵热图、色板调整和保字号画布缩放见
 [结构化绘图说明](docs/typed-plotting.md)。
 
-功能变更、检查结果字段迁移和升级步骤参见 [v0.6.0 发布说明](docs/release-notes-v0.6.0.md)。
-早期说明见 [v0.5.1](docs/release-notes-v0.5.1.md)、[v0.5.0](docs/release-notes-v0.5.0.md)
+统一安装、跨系统安装锁与目标安全变更及升级步骤参见
+[v0.7.0 发布说明](docs/release-notes-v0.7.0.md)。早期说明见
+[v0.6.0](docs/release-notes-v0.6.0.md)、
+[v0.5.1](docs/release-notes-v0.5.1.md)、[v0.5.0](docs/release-notes-v0.5.0.md)
 和 [v0.4.0](docs/release-notes-v0.4.0.md)。
 Origin 官方事件机制见 [On Starting or Exiting Origin](https://docs.originlab.com/labtalk/guide/on-starting-origin/)。
