@@ -76,15 +76,17 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
     assert exc_info.value.code == ErrorCode.PATH_STAGING_ERROR
 
     # A failed payload write must leave the running release's files available.
-    real_write = Path.write_text
+    import origin_mcp.bridge.installer as installer_mod
 
-    def fail_staged_write(path: Path, text: str, **kwargs: Any) -> int:
+    real_write = installer_mod._write_synced
+
+    def fail_staged_write(path: Path, data: bytes) -> None:
         if path.name == "runtime.py":
             raise OSError("fixture staging error")
-        return real_write(path, text, **kwargs)
+        real_write(path, data)
 
     with monkeypatch.context() as staging:
-        staging.setattr(Path, "write_text", fail_staged_write)
+        staging.setattr(installer_mod, "_write_synced", fail_staged_write)
         with pytest.raises(OriginMCPError, match="fixture staging error"):
             install_bridge_apps(apps_dir, replace=True)
     assert (res.app_dir / "autostart_bridge.py").read_text(encoding="utf-8") == startup_script

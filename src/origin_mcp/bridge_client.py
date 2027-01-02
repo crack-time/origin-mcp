@@ -1159,13 +1159,29 @@ class OriginBridgeClient:
                 raw_data = json.loads(raw_text)
                 info = HandshakeInfo.model_validate(raw_data)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
+                reason = "unreadable" if isinstance(exc, OSError) else "malformed_response"
                 # Only prune corrupt/truncated files older than 1.0s to avoid mid-write races.
+                # Never unlink unreadable files (e.g. sharing lock / permission error).
                 try:
                     st_chk = cand_path.stat()
                     age = now - st_chk.st_mtime
-                except OSError:
+                except FileNotFoundError:
                     continue
-                if prune_stale and age >= _CORRUPT_PRUNE_MIN_AGE_S:
+                except OSError as stat_exc:
+                    unreachable.append(cand_path)
+                    unreachable_details.append(
+                        DiscoveryFailure(
+                            path=cand_path,
+                            reason="unreadable",
+                            detail=str(stat_exc),
+                        )
+                    )
+                    continue
+                if (
+                    prune_stale
+                    and reason == "malformed_response"
+                    and age >= _CORRUPT_PRUNE_MIN_AGE_S
+                ):
                     if _safe_unlink_if_unchanged(
                         cand_path,
                         expected_mtime_ns=st_chk.st_mtime_ns,
@@ -1177,7 +1193,7 @@ class OriginBridgeClient:
                     unreachable_details.append(
                         DiscoveryFailure(
                             path=cand_path,
-                            reason="malformed_response",
+                            reason=reason,
                             detail=str(exc),
                         )
                     )
@@ -1311,15 +1327,16 @@ class OriginBridgeClient:
                 matched = require_supported(match_target(candidates, target))
                 matched.require_status()
 
-            unresolved: list[BridgeCandidate] = [
-                inst for inst in refreshed if not inst.project_verified
+            unresolved: list[dict[str, Any]] = [
+                inst.to_brief_dict() for inst in refreshed if not inst.project_verified
             ]
-            unresolved.extend(
-                failure.candidate
-                for failure in report.unreachable_details
-                if failure.candidate is not None
-                and failure.reason not in ("connection_refused", "auth_failed", "pid_mismatch")
-            )
+            for failure in report.unreachable_details:
+                if failure.reason in ("connection_refused", "auth_failed", "pid_mismatch"):
+                    continue
+                if failure.candidate is not None:
+                    unresolved.append(failure.candidate.to_brief_dict())
+                else:
+                    unresolved.append(failure.to_dict())
             if unresolved:
                 raise OriginMCPError(
                     ErrorCode.AMBIGUOUS_ORIGIN_TARGET,
@@ -1328,7 +1345,7 @@ class OriginBridgeClient:
                         "target": target,
                         "matched_instances": [matched.to_brief_dict()],
                         "instances": [inst.to_brief_dict() for inst in candidates],
-                        "unresolved_instances": [inst.to_brief_dict() for inst in unresolved],
+                        "unresolved_instances": unresolved,
                     },
                     hint="Wait for project status or select the intended PID or port explicitly.",
                 )

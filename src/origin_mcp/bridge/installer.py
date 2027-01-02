@@ -411,6 +411,16 @@ def _payload_owned(payload: Path) -> bool:
     )
 
 
+def _write_synced(path: Path, data: bytes) -> None:
+    with path.open("wb") as handle:
+        if handle.write(data) != len(data):
+            raise OSError(f"Short write while staging Bridge file {path}")
+        handle.flush()
+        os.fsync(handle.fileno())
+    if plain_bytes(path) != data:
+        raise OSError(f"Could not verify staged Bridge file {path}")
+
+
 def _stage_runtime(stage: Path) -> tuple[str, dict[str, bytes]]:
     source = Path(__file__).resolve().parent
     package = stage / "origin_mcp_bridge"
@@ -419,11 +429,8 @@ def _stage_runtime(stage: Path) -> tuple[str, dict[str, bytes]]:
     digest = hashlib.sha256()
     for name in _BRIDGE_MODULES:
         script = _rewrite_bridge_imports((source / name).read_text(encoding="utf-8"))
-        path = package / name
-        path.write_text(script, encoding="utf-8", newline="")
-        data = script.encode()
-        if plain_bytes(path) != data:
-            raise OSError(f"Could not verify staged Bridge file {path}")
+        data = script.encode("utf-8")
+        _write_synced(package / name, data)
         modules[name] = data
         digest.update(hashlib.sha256(data).digest())
     return digest.hexdigest(), modules
@@ -450,7 +457,7 @@ def _select_payload(
         raise OSError(f"Unexpected Bridge payload at {payload}")
     pending = work / "payload"
     pending.mkdir()
-    (pending / _PAYLOAD_MARKER).write_bytes(payload.name.encode("ascii"))
+    _write_synced(pending / _PAYLOAD_MARKER, payload.name.encode("ascii"))
     os.rename(work / "stage" / "origin_mcp_bridge", pending / "origin_mcp_bridge")
     return payload, pending
 
@@ -632,8 +639,7 @@ def install_bridge_apps(
                     ).encode(),
                 ),
             ):
-                if path.write_bytes(data) != len(data) or plain_bytes(path) != data:
-                    raise OSError(f"Could not verify staged Bridge file {path}")
+                _write_synced(path, data)
             if auto_start is True and origin_user_files is not None:
                 installation.reserve(origin_user_files, stage=work / "binding")
 

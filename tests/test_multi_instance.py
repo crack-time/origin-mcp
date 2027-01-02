@@ -887,6 +887,74 @@ def test_project_selectors_require_status_from_all_eligible_instances(
         assert client_noprune.resolve_target(no_prune_report, r"D:\a\Same.opju").pid == 9121
         for target in (r"D:\a\Same.opju", "a/Same"):
             assert _call_mcp_tool(mcp, "origin_status", {"target": target})["data"]["pid"] == 9121
+        # Fresh malformed and unreadable (PermissionError) peer handshakes must
+        # block project selectors while explicit PID/port targets keep working.
+        runtime_b.project_path = r"D:\b\Old.opju"
+        malformed_hs = registry / "bridge-9123.json"
+        malformed_hs.write_text('{"pid":', encoding="utf-8")
+        try:
+            for target in ("Same.opju", r"D:\a\Same.opju", "a/Same"):
+                assert cli_main(["doctor", "--target", target]) == 1
+                doc_bad = json.loads(capsys.readouterr().out)
+                assert doc_bad["unreachable_details"][0]["reason"] == "malformed_response"
+                peer = doc_bad["error"]["details"]["unresolved_instances"][0]
+                assert peer["path"] == str(malformed_hs)
+                assert peer["reason"] == "malformed_response"
+                status_bad = _call_mcp_tool(mcp, "origin_status", {"target": target})
+                assert status_bad["error"]["code"] == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+                assert status_bad["error"]["details"]["unresolved_instances"][0]["path"] == str(
+                    malformed_hs
+                )
+            assert _call_mcp_tool(mcp, "origin_status", {"target": "pid:9121"})["data"]["pid"] == (
+                9121
+            )
+            assert (
+                _call_mcp_tool(mcp, "origin_status", {"target": f"port:{a.port}"})["data"]["pid"]
+                == 9121
+            )
+        finally:
+            malformed_hs.unlink(missing_ok=True)
+
+        unreadable_hs = registry / "bridge-9124.json"
+        unreadable_hs.write_text("{}", encoding="utf-8")
+        old_time = time.time() - 10.0
+        os.utime(unreadable_hs, (old_time, old_time))
+        real_read_text = Path.read_text
+
+        def deny_peer(self_p: Path, *args: Any, **kwargs: Any) -> str:
+            if self_p == unreadable_hs:
+                raise PermissionError("fixture access denied")
+            return real_read_text(self_p, *args, **kwargs)
+
+        try:
+            with monkeypatch.context() as denied:
+                denied.setattr(Path, "read_text", deny_peer)
+                for target in ("Same.opju", r"D:\a\Same.opju", "a/Same"):
+                    assert cli_main(["doctor", "--target", target]) == 1
+                    doc_deny = json.loads(capsys.readouterr().out)
+                    assert doc_deny["unreachable_details"][0]["reason"] == "unreadable"
+                    peer = doc_deny["error"]["details"]["unresolved_instances"][0]
+                    assert peer["path"] == str(unreadable_hs)
+                    assert peer["reason"] == "unreadable"
+                    status_deny = _call_mcp_tool(mcp, "origin_status", {"target": target})
+                    assert status_deny["error"]["code"] == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+                    assert (
+                        status_deny["error"]["details"]["unresolved_instances"][0]["reason"]
+                        == "unreadable"
+                    )
+                assert unreadable_hs.exists()
+                assert (
+                    _call_mcp_tool(mcp, "origin_status", {"target": "pid:9121"})["data"]["pid"]
+                    == 9121
+                )
+                assert (
+                    _call_mcp_tool(mcp, "origin_status", {"target": f"port:{a.port}"})["data"][
+                        "pid"
+                    ]
+                    == 9121
+                )
+        finally:
+            unreadable_hs.unlink(missing_ok=True)
         assert len(runtime_a.executed_scripts) == 2 and runtime_b.executed_scripts == []
     finally:
         a.stop()
