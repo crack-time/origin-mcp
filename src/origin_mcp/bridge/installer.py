@@ -6,6 +6,7 @@ import codecs
 import os
 import shutil
 import stat
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from origin_mcp.bridge.installation import Installation
 from origin_mcp.bridge.wire import (
     BRIDGE_VERSION,
     DEFAULT_BRIDGE_PORT,
+    replace_file_with_retry,
     validate_bridge_port,
 )
 from origin_mcp.paths import (
@@ -256,10 +258,7 @@ def _remove_existing_path_with_retry(
                     ErrorCode.PATH_STAGING_ERROR,
                     f"Failed to remove existing Origin bridge path '{path}': {exc}",
                     details={"path": str(path)},
-                    hint=(
-                        "Stop Origin MCP Bridge or close Origin before re-running "
-                        "install-bridge --replace."
-                    ),
+                    hint="Retry the same command once Origin releases the locked files.",
                 ) from exc
         except OSError as exc:
             winerror = getattr(exc, "winerror", None)
@@ -270,10 +269,7 @@ def _remove_existing_path_with_retry(
                     ErrorCode.PATH_STAGING_ERROR,
                     f"Failed to remove existing Origin bridge path '{path}': {exc}",
                     details={"path": str(path)},
-                    hint=(
-                        "Stop Origin MCP Bridge or close Origin before re-running "
-                        "install-bridge --replace."
-                    ),
+                    hint="Resolve the file or directory error, then rerun the same command.",
                 ) from exc
         time.sleep(retry_delay_s * (attempt + 1))
 
@@ -381,62 +377,40 @@ def install_bridge_apps(
             raise OriginMCPError(
                 ErrorCode.PATH_STAGING_ERROR, f"Cannot record Origin profile binding: {exc}"
             ) from exc
-    opx_list_path = remove_gallery_registration(apps_dir, include_legacy=replace)
-
     removed: list[Path] = []
-    if replace:
-        for path in existing:
-            _remove_existing_path_with_retry(path)
-            removed.append(path)
-
     bridge_src_dir = Path(__file__).resolve().parent
-    created: list[Path] = []
+    try:
+        # Prepare the whole package before changing the existing installation.
+        # Publish the launcher and its modules together.
+        with tempfile.TemporaryDirectory(prefix=".origin-mcp-", dir=apps_dir) as staging:
+            staged_app = Path(staging) / APP_NAME
+            pkg_dir = staged_app / "origin_mcp_bridge"
+            pkg_dir.mkdir(parents=True)
+            manifest = staged_app / BRIDGE_MANIFEST
+            manifest.write_bytes(_render_bridge_manifest())
+            launcher = staged_app / "autostart_bridge.py"
+            launcher.write_text(_render_autostart_script(port=port), encoding="utf-8", newline="")
+            staged_files = [manifest, launcher]
+            for mod_name in _BRIDGE_MODULES:
+                src_file = bridge_src_dir / mod_name
+                rewritten = _rewrite_bridge_imports(src_file.read_text(encoding="utf-8"))
+                module = pkg_dir / mod_name
+                module.write_text(rewritten, encoding="utf-8", newline="")
+                staged_files.append(module)
 
-    def _write_bytes(path: Path, data: bytes) -> None:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        except OSError as exc:
-            raise OriginMCPError(
-                ErrorCode.PATH_STAGING_ERROR,
-                f"Failed to write Origin bridge file '{path}': {exc}",
-                details={"path": str(path)},
-                hint=(
-                    "Stop Origin MCP Bridge or close Origin before re-running "
-                    "install-bridge --replace."
-                ),
-            ) from exc
-        created.append(path)
-
-    def _write_text(path: Path, text: str) -> None:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8", newline="")
-        except OSError as exc:
-            raise OriginMCPError(
-                ErrorCode.PATH_STAGING_ERROR,
-                f"Failed to write Origin bridge file '{path}': {exc}",
-                details={"path": str(path)},
-                hint=(
-                    "Stop Origin MCP Bridge or close Origin before re-running "
-                    "install-bridge --replace."
-                ),
-            ) from exc
-        created.append(path)
-
-    app_dir.mkdir(parents=True, exist_ok=True)
-    _write_bytes(app_dir / BRIDGE_MANIFEST, _render_bridge_manifest())
-    _write_text(
-        app_dir / "autostart_bridge.py",
-        _render_autostart_script(port=port),
-    )
-
-    pkg_dir = app_dir / "origin_mcp_bridge"
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    for mod_name in _BRIDGE_MODULES:
-        src_file = bridge_src_dir / mod_name
-        rewritten = _rewrite_bridge_imports(src_file.read_text(encoding="utf-8"))
-        _write_text(pkg_dir / mod_name, rewritten)
+            opx_list_path = remove_gallery_registration(apps_dir, include_legacy=replace)
+            if replace:
+                for path in existing:
+                    _remove_existing_path_with_retry(path)
+                    removed.append(path)
+            replace_file_with_retry(staged_app, app_dir)
+    except OSError as exc:
+        raise OriginMCPError(
+            ErrorCode.PATH_STAGING_ERROR,
+            f"Could not stage or publish the Origin Bridge in '{app_dir}': {exc}",
+            details={"path": str(app_dir)},
+            hint="Resolve the file or directory error, then rerun the same command.",
+        ) from exc
 
     if startup_plan is not None:
         startup_plan.apply()
@@ -446,7 +420,7 @@ def install_bridge_apps(
         app_dir=app_dir,
         opx_list_path=opx_list_path,
         removed_paths=removed,
-        created_files=created,
+        created_files=[app_dir / path.relative_to(staged_app) for path in staged_files],
         auto_start=auto_start,
         startup_event_path=startup_plan.event if startup_plan is not None else None,
     )

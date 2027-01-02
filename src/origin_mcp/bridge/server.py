@@ -72,6 +72,16 @@ class OriginBridgeServer:
         port = validate_bridge_port(port)
         self._automatic = automatic
         self._runtime: OriginRuntime = runtime if runtime is not None else EmbeddedOriginRuntime()
+        self._methods = [
+            rpc
+            for rpc, attributes in (
+                ("status", ("get_status",)),
+                ("run_labtalk", ("run_labtalk",)),
+                ("eval_labtalk", ("eval_str", "eval_float")),
+                ("write_worksheet", ("write_worksheet",)),
+            )
+            if all(callable(getattr(self._runtime, attr, None)) for attr in attributes)
+        ]
         self._dispatcher: UiDispatcher = (
             dispatcher if dispatcher is not None else create_default_dispatcher()
         )
@@ -506,6 +516,7 @@ class OriginBridgeServer:
                         "uptime_s": uptime_s,
                         "origin_version": self._origin_version,
                         "bridge_version": BRIDGE_VERSION,
+                        "methods": self._methods,
                         "last_project_path": last_project_path,
                         "window_title": health.main_window_title,
                         "active_window": last_active_window,

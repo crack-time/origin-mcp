@@ -73,6 +73,22 @@ def test_install_automatic_runtime_without_gallery_and_legacy_cleanup(
         install_bridge_apps(apps_dir, replace=False)
     assert exc_info.value.code == ErrorCode.PATH_STAGING_ERROR
 
+    # A failed payload write must leave the running release's files available.
+    real_write = Path.write_text
+
+    def fail_staged_write(path: Path, text: str, **kwargs: Any) -> int:
+        if path.name == "runtime.py":
+            raise OSError("fixture staging error")
+        return real_write(path, text, **kwargs)
+
+    with monkeypatch.context() as staging:
+        staging.setattr(Path, "write_text", fail_staged_write)
+        with pytest.raises(OriginMCPError, match="fixture staging error"):
+            install_bridge_apps(apps_dir, replace=True)
+    assert (res.app_dir / "autostart_bridge.py").read_text(encoding="utf-8") == startup_script
+    assert (res.app_dir / "origin_mcp_bridge" / "runtime.py").is_file()
+    assert not list(apps_dir.glob(".origin-mcp-*"))
+
     root = ET.Element("OriginStorage")
     root.append(ET.Element("Package", {"Label": "Stats Advisor", "PkgID": "455"}))
     for label, pid in ((APP_NAME, 98700), (START_APP_NAME, 98701), (STOP_APP_NAME, 98702)):
@@ -260,6 +276,7 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
 ) -> None:
     apps = tmp_path / "Apps"
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setattr("origin_mcp.cli.origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
@@ -268,7 +285,7 @@ def test_cli_auto_start_and_uninstall_recovers_from_broken_opx(
     ini = uff / "Origin.ini"
     ini.write_text("[Config]\nOgs1=Existing\n", encoding="utf-8")
     base = ["install-bridge", "--apps-dir", str(tmp_path / "Apps"), "--replace"]
-    assert cli_main([*base, "--auto-start", "--origin-user-files", str(uff)]) == 0
+    assert cli_main(["setup", "--origin-user-files", str(uff)]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["auto_start"] is True
     assert payload["opx_list_path"] is None
@@ -447,6 +464,7 @@ def test_enable_reports_ini_sharing_conflict_without_replaying_snapshot(
     concurrent_ini = original_ini + b"Ogs7=ConcurrentUserEvent\n"
     event = uff / EVENT_FILE
     monkeypatch.setattr(paths_mod, "origin_profile_apps_dir", lambda: apps)
+    monkeypatch.setattr("origin_mcp.cli.origin_profile_apps_dir", lambda: apps)
     monkeypatch.delenv("ORIGIN_MCP_APPS_DIR", raising=False)
     monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
     monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path / "Temp"))
@@ -464,15 +482,7 @@ def test_enable_reports_ini_sharing_conflict_without_replaying_snapshot(
                 raise PermissionError("INI sharing violation")
         original_replace(src, dst)
 
-    cmd = [
-        "install-bridge",
-        "--apps-dir",
-        str(apps),
-        "--replace",
-        "--auto-start",
-        "--origin-user-files",
-        str(uff),
-    ]
+    cmd = ["setup", "--origin-user-files", str(uff)]
     with monkeypatch.context() as locked:
         locked.setattr(os, "replace", fail_first_ini_replace)
         assert cli_main(cmd) == 1
@@ -638,8 +648,9 @@ def test_release_metadata_and_cli_versions_match(capsys: pytest.CaptureFixture[s
     assert project["project"]["version"] == locked["version"] == __version__ == BRIDGE_VERSION
     for name in ("README.md", "README.zh-CN.md"):
         readme = (root / name).read_text(encoding="utf-8")
-        assert f"git+https://github.com/crack-time/origin-mcp@v{__version__}" in readme
-        assert "install-bridge --replace --auto-start" in readme
+        assert "uv tool install --force git+https://github.com/crack-time/origin-mcp@" in readme
+        assert "origin-mcp setup --origin-user-files" in readme
+        assert "origin-mcp doctor" in readme
     with pytest.raises(SystemExit) as version_exit:
         cli_main(["--version"])
     assert version_exit.value.code == 0

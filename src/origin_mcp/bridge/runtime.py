@@ -75,7 +75,7 @@ class EmbeddedOriginRuntime:
     def get_status(self) -> dict[str, Any]:
         op = self._get_op()
         version = self.get_origin_version()
-        project_path = ""
+        project_path: str | None = ""
         active_window = ""
         active_folder = ""
         visible = True
@@ -88,10 +88,8 @@ class EmbeddedOriginRuntime:
                     if not proj_name.lower().endswith((".opju", ".opj"))
                     else f"{proj_dir}{proj_name}"
                 )
-            elif proj_dir:
-                project_path = proj_dir
         except Exception:
-            project_path = ""
+            project_path = None
         try:
             active_window = str(op.get_lt_str("%H") or "")
         except Exception:

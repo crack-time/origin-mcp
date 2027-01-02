@@ -805,7 +805,7 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """CLI parser, doctor single-discovery (L5), legacy warning, and multi-instance stop."""
+    """Doctor and MCP resolve live saved and untitled projects with the same selection rules."""
     parser = build_parser()
     for subcmd in ("serve", "status", "doctor", "install-bridge"):
         assert parser.parse_args(["--handshake", "/tmp/custom.json", subcmd]).handshake == (
@@ -822,37 +822,8 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
     inst_dir.mkdir(parents=True)
     legacy_hs = tmp_path / "origin-mcp" / "bridge.json"
 
-    # Both mock transports advertise the wire-compatible 0.5.0 runtime.
-    monkeypatch.setattr(bridge_server_mod, "BRIDGE_VERSION", "0.5.0")
-    s1, _, _ = _start_mock_instance(inst_dir, pid=9501, project_path=r"D:\exp\projA.opju")
-    s2, _, _ = _start_mock_instance(
-        inst_dir,
-        pid=9502,
-        project_path=r"D:\exp\projB.opju",
-        handshake_path=legacy_hs,
-    )
-    # Mark s2 as legacy 0.1.0 in heartbeat so doctor emits upgrade warning
-    orig_hb = bridge_client_mod.OriginBridgeClient._probe_single_candidate
-    legacy_ver_override = True
-
-    def _patched_probe(self_c: OriginBridgeClient, **kwargs: Any) -> Any:
-        live, pruned, unreach = orig_hb(self_c, **kwargs)
-        if live is not None and live.pid == 9502 and legacy_ver_override:
-            hb_legacy = live.heartbeat.model_copy(update={"bridge_version": "0.1.0"})
-            live = bridge_client_mod.DiscoveredInstance(
-                handshake=live.handshake.model_copy(update={"bridge_version": "0.1.0"}),
-                handshake_path=live.handshake_path,
-                heartbeat=hb_legacy,
-                status=live.status,
-                is_legacy=live.is_legacy,
-            )
-        return live, pruned, unreach
-
-    monkeypatch.setattr(
-        bridge_client_mod.OriginBridgeClient,
-        "_probe_single_candidate",
-        _patched_probe,
-    )
+    s1, rt1, disp1 = _start_mock_instance(inst_dir, pid=9501, project_path=r"D:\exp\projA.opju")
+    s2, _, _ = _start_mock_instance(inst_dir, pid=9502, project_path="", handshake_path=legacy_hs)
 
     # Plant 1 stale file that doctor should prune and report
     tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -889,36 +860,63 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
             "discover_instances",
             _counting_disc,
         )
-        rc_doc = cli_main(["doctor"])
-        assert rc_doc == 0
+        assert cli_main(["doctor"]) == 1
         assert disc_calls == 1
         doc = json.loads(capsys.readouterr().out)
-        assert doc["healthy"] is True
-        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION == "0.6.0"
+        assert doc["healthy"] is False
+        assert doc["version"] == doc["expected_bridge_version"] == BRIDGE_VERSION
         assert doc["instance_count"] == 2
         assert doc["pruned_stale_count"] == 1
         assert not stale_hs.exists()
-        assert any("Legacy Origin bridge v0.1.0" in w for w in doc["warnings"])
-        assert any("v0.5.0 on pid:9501" in w and "optional" in w for w in doc["warnings"])
-        # The actual legacy launch settings produce an actionable migration warning.
+        assert doc["selected_instance"] is None
+        assert doc["error"]["code"] == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+        assert "doctor --target pid:" in doc["selection_hint"]
+        assert {item["pid"] for item in doc["instances"]} == {9501, 9502}
+
+        # Change the live project after the handshake and verify doctor reads the new path.
+        rt1.project_path = r"D:\exp\新的项目.opju"
+        assert cli_main(["doctor", "--target", "pid:9501"]) == 0
+        chosen = json.loads(capsys.readouterr().out)["selected_instance"]
+        assert chosen["pid"] == 9501
+        assert chosen["project_path"] == rt1.project_path
+        assert chosen["project_verified"]
+        assert chosen["origin_version"] == "10.40"
+        assert chosen["protocol_version"] == PROTOCOL_VERSION
+
+        # Version text alone leaves the matching wire and methods usable.
+        with monkeypatch.context() as versions:
+            versions.setattr(bridge_server_mod, "BRIDGE_VERSION", "99.0.0")
+            assert cli_main(["doctor", "--target", "pid:9501"]) == 0
+        different = json.loads(capsys.readouterr().out)
+        assert different["selected_instance"]["bridge_version"] == "99.0.0"
+        assert "bundles" in different["warnings"][0]
+
+        # UI-blocked is separate from transport and compatibility errors.
+        disp1.pause(modal_dialog_title="Save Changes?")
+        try:
+            assert cli_main(["doctor", "--target", "pid:9501"]) == 1
+            blocked = json.loads(capsys.readouterr().out)
+            assert blocked["error"]["code"] == ErrorCode.ORIGIN_UI_BLOCKED
+            assert blocked["selected_instance"]["project_path"] is None
+            assert blocked["selected_instance"]["project_verified"] is False
+            assert "Save Changes?" in blocked["summary"]
+        finally:
+            disp1.resume()
+
+        # Inherited pinned mode uses the same target selection.
         monkeypatch.setenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", str(s1.handshake_path))
         assert cli_main(["doctor"]) == 0
         pinned_doc = json.loads(capsys.readouterr().out)
         assert pinned_doc["pinned_handshake_mode"]
-        assert pinned_doc["bridge_heartbeat"]["bridge_version"] == "0.5.0"
-        assert any("v0.5.0 on pid:9501" in w and "optional" in w for w in pinned_doc["warnings"])
+        assert pinned_doc["selected_instance"]["pid"] == 9501
         assert any(
             "--handshake" in warning and "ORIGIN_MCP_BRIDGE_HANDSHAKE" in warning
             for warning in pinned_doc["warnings"]
         )
-        monkeypatch.setattr(bridge_server_mod, "BRIDGE_VERSION", "0.5.1")
-        assert cli_main(["doctor"]) == 0
-        pinned_previous = json.loads(capsys.readouterr().out)
-        assert any(
-            "v0.5.1 on pid:9501" in w and "v0.6.0 is optional" in w
-            for w in pinned_previous["warnings"]
-        )
-        monkeypatch.setattr(bridge_server_mod, "BRIDGE_VERSION", "0.5.0")
+        assert cli_main(["doctor", "--target", "pid:9502"]) == 1
+        pinned_error = json.loads(capsys.readouterr().out)
+        assert pinned_error["error"]["code"] == ErrorCode.ORIGIN_TARGET_NOT_FOUND
+        assert pinned_error["selected_instance"] is None
         monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE")
 
         # 2. status (no target -> lists both)
@@ -930,7 +928,7 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
         assert st_out["data"]["selection_required"] is True
 
         # 3. status --target
-        rc_t = cli_main(["status", "--target", "projA.opju"])
+        rc_t = cli_main(["status", "--target", rt1.project_path])
         assert rc_t == 0
         t_out = json.loads(capsys.readouterr().out)
         assert t_out["data"]["pid"] == 9501
@@ -944,16 +942,100 @@ def test_cli_status_and_doctor_multi_instance_wsl_and_mocked_windows(
 
         # 5. Mocked native Windows doctor check (no wslpath)
         monkeypatch.setattr(sys, "platform", "win32")
-        rc_win_doc = cli_main(["doctor"])
+        rc_win_doc = cli_main(["doctor", "--target", "pid:9502"])
         assert rc_win_doc == 0
         win_doc = json.loads(capsys.readouterr().out)
         assert win_doc["runtime_mode"] == "win-to-win"
         assert win_doc["instance_count"] == 2
         assert win_doc["healthy"] is True
+        assert win_doc["selected_instance"]["pid"] == 9502
+        assert win_doc["selected_instance"]["project_path"] == ""
+        assert win_doc["selected_instance"]["project_name"] == "(untitled)"
+        assert win_doc["selected_instance"]["project_verified"]
 
     finally:
         s1.stop()
         s2.stop()
+
+
+def test_doctor_and_tools_require_update_for_incompatible_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("ORIGIN_MCP_BRIDGE_HANDSHAKE", raising=False)
+    monkeypatch.setenv("ORIGIN_MCP_TEMP_DIR", str(tmp_path))
+    instances = tmp_path / "origin-mcp" / "instances"
+    bad, runtime, _ = _start_mock_instance(
+        instances, pid=9510, project_path=r"D:\exp\incompatible.opju"
+    )
+    dispatch = bad._dispatch_request
+
+    def incompatible_wire(req: dict[str, Any], request_id: str) -> tuple[dict[str, Any], bool]:
+        response, stop = dispatch(req, request_id)
+        response["protocol_version"] = PROTOCOL_VERSION + 1
+        return response, stop
+
+    def missing_rpc(req: dict[str, Any], request_id: str) -> tuple[dict[str, Any], bool]:
+        response, stop = dispatch(req, request_id)
+        if req["method"] == "heartbeat":
+            response["result"]["methods"] = [
+                method for method in response["result"]["methods"] if method != "write_worksheet"
+            ]
+        return response, stop
+
+    try:
+        client = OriginBridgeClient()
+        monkeypatch.setattr(bad, "_dispatch_request", incompatible_wire)
+        assert cli_main(["doctor"]) == 1
+        mismatch = json.loads(capsys.readouterr().out)
+        assert mismatch["selected_instance"] is None
+        assert mismatch["instance_count"] == 0
+        assert mismatch["incompatible_candidates"][0]["project_verified"] is False
+        assert mismatch["error"]["details"]["bridge_protocol_version"] == PROTOCOL_VERSION + 1
+        assert mismatch["error"]["code"] == ErrorCode.INVALID_REQUEST
+        assert mismatch["error"]["details"]["update_required"] is True
+        assert mismatch["error"]["details"]["update_component"] == "mcp"
+        assert "origin-mcp setup" in mismatch["error"]["hint"]
+        with pytest.raises(OriginMCPError) as error:
+            impl.origin_run_labtalk(client, script='type "must not run";')
+        assert error.value.to_dict() == mismatch["error"]
+
+        healthy, healthy_rt, _ = _start_mock_instance(instances, pid=9511, project_path="")
+        try:
+            assert cli_main(["doctor"]) == 1
+            ambiguous = json.loads(capsys.readouterr().out)
+            assert ambiguous["error"]["code"] == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+            assert ambiguous["selected_instance"] is None
+            assert {item["pid"] for item in ambiguous["error"]["details"]["instances"]} == {
+                9510,
+                9511,
+            }
+            with pytest.raises(OriginMCPError) as err_ambiguous:
+                client.for_target()
+            assert err_ambiguous.value.code == ErrorCode.AMBIGUOUS_ORIGIN_TARGET
+            assert cli_main(["doctor", "--target", "pid:9511"]) == 0
+            assert json.loads(capsys.readouterr().out)["selected_instance"]["pid"] == 9511
+            for target in ("pid:9510", "incompatible.opju"):
+                assert cli_main(["doctor", "--target", target]) == 1
+                explicit = json.loads(capsys.readouterr().out)
+                assert explicit["error"] == mismatch["error"]
+            assert healthy_rt.executed_scripts == []
+        finally:
+            healthy.stop()
+
+        monkeypatch.setattr(bad, "_dispatch_request", missing_rpc)
+        assert cli_main(["doctor"]) == 1
+        unsupported = json.loads(capsys.readouterr().out)
+        assert unsupported["selected_instance"]["project_path"] == runtime.project_path
+        assert unsupported["error"]["details"]["update_component"] == "bridge"
+        assert unsupported["error"]["details"]["missing_methods"] == ["write_worksheet"]
+        with pytest.raises(OriginMCPError) as error:
+            impl.origin_run_labtalk(client, script='type "must not run";')
+        assert error.value.to_dict() == unsupported["error"]
+        assert runtime.executed_scripts == []
+    finally:
+        bad.stop()
 
 
 def test_automatic_startup_is_silent_idempotent_and_pid_isolated(
