@@ -83,7 +83,9 @@ INI 或 Gallery 注册文件被锁时不会重放旧快照；启动脚本或无�
 普通 XY 图、单变量图、预分箱极坐标柱图、虚拟矩阵热图、色板调整和保字号画布缩放见
 [结构化绘图说明](docs/typed-plotting.md)。
 
-功能变更、检查结果字段迁移和升级步骤参见 [v0.6.0 发布说明](docs/release-notes-v0.6.0.md)。
-早期说明见 [v0.5.1](docs/release-notes-v0.5.1.md)、[v0.5.0](docs/release-notes-v0.5.0.md)
+统一安装、跨系统安装锁与目标安全变更及升级步骤参见
+[v0.7.0 发布说明](docs/release-notes-v0.7.0.md)。早期说明见
+[v0.6.0](docs/release-notes-v0.6.0.md)、
+[v0.5.1](docs/release-notes-v0.5.1.md)、[v0.5.0](docs/release-notes-v0.5.0.md)
 和 [v0.4.0](docs/release-notes-v0.4.0.md)。
 Origin 官方事件机制见 [On Starting or Exiting Origin](https://docs.originlab.com/labtalk/guide/on-starting-origin/)。

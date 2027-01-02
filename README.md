@@ -110,8 +110,9 @@ See [structured plotting](docs/typed-plotting.md) for native XY and univariate
 types, pre-binned polar bar charts, virtual-matrix heatmaps, colormap editing,
 and font-preserving canvas resize.
 
-See the [v0.6.0 release notes](docs/release-notes-v0.6.0.md) for the new tool
-options and the symbol-size inspection field migration. Earlier notes are in
+See the [v0.7.0 release notes](docs/release-notes-v0.7.0.md) for unified
+setup, cross-OS installation locking, and target-safety changes. Earlier notes
+are in [v0.6.0](docs/release-notes-v0.6.0.md),
 [v0.5.1](docs/release-notes-v0.5.1.md),
 [v0.5.0](docs/release-notes-v0.5.0.md), and
 [v0.4.0](docs/release-notes-v0.4.0.md).
